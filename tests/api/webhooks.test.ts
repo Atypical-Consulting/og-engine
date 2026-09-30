@@ -394,6 +394,48 @@ describe('POST /webhooks/stripe', () => {
     });
   });
 
+  // A branch that answers 200 without provisioning is invisible to Stripe — it
+  // never retries a 2xx. These assert the drop leaves a trace naming the event.
+  // (An unmapped price id is covered separately below: it fails the delivery
+  // rather than dropping it, because a retry can actually fix that one.)
+  describe('silent-drop branches are logged', () => {
+    it('logs when no local account is linked to a cancelled subscription', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_orphan',
+        type: 'customer.subscription.deleted',
+        data: { object: { id: 'sub_no_such_user' } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining('evt_orphan'),
+        expect.objectContaining({ subId: 'sub_no_such_user' }),
+      );
+      errSpy.mockRestore();
+    });
+
+    it('logs when a paid invoice belongs to a subscription we have no account for', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_orphan_invoice',
+        type: 'invoice.paid',
+        data: { object: { parent: { subscription_details: { subscription: 'sub_unknown' } } } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining('evt_orphan_invoice'),
+        expect.objectContaining({ subId: 'sub_unknown' }),
+      );
+      errSpy.mockRestore();
+    });
+  });
+
   it('returns 500 when Stripe is not configured', async () => {
     // No vi.resetModules(): the handler reads STRIPE_SECRET_KEY per request, and
     // resetting would give the route a second `file::memory:` database.
