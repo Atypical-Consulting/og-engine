@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import Stripe from 'stripe';
-import { getPlanFromPriceId } from '../billing/prices';
+import { getPlanFromPriceId, planRank } from '../billing/prices';
 import {
   applySubscriptionTransition,
   claimStripeEvent,
@@ -240,10 +240,31 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
         );
         break;
       }
-      if (applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
-        defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
-      } else {
+
+      // Read the entitlement we are about to replace before the transition
+      // writes the new one: it is the only thing that tells an upgrade from a
+      // mid-period downgrade.
+      const previousPlan = user.plan;
+
+      if (!applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
+        // Stale or out of order: nothing was written, so there is nothing to
+        // announce either. Replaying this delivery must not mail the customer.
         stale(event, { subId, plan });
+        break;
+      }
+
+      // Only congratulate an actual upgrade. A mid-period downgrade (Pro →
+      // Starter) also arrives as customer.subscription.updated, and telling that
+      // customer "Plan upgraded!" is simply false. There is no downgrade-
+      // confirmation copy yet, so log the change and send nothing rather than
+      // send the wrong thing.
+      if (planRank(plan) > planRank(previousPlan)) {
+        defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
+      } else if (planRank(plan) < planRank(previousPlan)) {
+        console.info(
+          `[webhooks] ${event.type} (${event.id}): downgraded ${user.id} ${previousPlan} -> ${plan}; ` +
+            `no email sent (no downgrade copy)`,
+        );
       }
       break;
     }

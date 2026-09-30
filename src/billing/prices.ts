@@ -18,6 +18,21 @@ export const PAID_PLANS = ['starter', 'pro', 'scale'] as const;
 
 export type PaidPlan = (typeof PAID_PLANS)[number];
 
+/** Every tier in ascending order of entitlement; `free` is the floor. */
+const PLAN_ORDER: readonly Plan[] = ['free', ...PAID_PLANS];
+
+/**
+ * Where a plan sits in `PLAN_ORDER`, so a caller can tell an upgrade from a
+ * downgrade — `customer.subscription.updated` fires for both, and the two owe
+ * the customer different messages.
+ *
+ * Derived from `PAID_PLANS` rather than hand-listed, so a tier added there
+ * cannot end up ranked somewhere else.
+ */
+export function planRank(plan: Plan): number {
+  return PLAN_ORDER.indexOf(plan);
+}
+
 /**
  * What each tier is actually sold for, per docs/analysis/DECISIONS.md.
  * The admin diagnostic asserts Stripe agrees; a Price that resolves but costs
