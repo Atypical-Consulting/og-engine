@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 /**
  * Canonical form of an email address for identity purposes.
  *
@@ -19,4 +21,16 @@
  */
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
+}
+
+/**
+ * A Zod field that normalizes before it validates.
+ *
+ * Order matters: `z.string().email()` rejects `" dev@example.com "`, so a
+ * trailing space from a paste or an autofill would be reported to the user as an
+ * invalid address. Normalizing first means validation — and everything
+ * downstream — only ever sees the canonical form.
+ */
+export function emailField(message: string) {
+  return z.preprocess((v) => (typeof v === 'string' ? normalizeEmail(v) : v), z.string().email(message));
 }
