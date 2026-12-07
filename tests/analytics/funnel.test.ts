@@ -191,7 +191,8 @@ describe('signup attribution', () => {
     await view('/quick-start/');
     await register('once@example.com');
     const second = await register('once@example.com', { src: '/pricing/' });
-    expect(second.status).toBe(200);
+    // A duplicate registration is refused (409 account_exists) before any write.
+    expect(second.status).toBe(409);
 
     const rows = analyticsDb().prepare('SELECT COUNT(*) AS n FROM signup_attribution').get() as { n: number };
     expect(rows.n).toBe(1);

@@ -16,6 +16,12 @@ RUN bun install --frozen-lockfile
 COPY docs/site/ ./
 # AvailableFontsTable.tsx imports from ../../../../src/engine/font-catalog
 COPY src/engine /app/src/engine
+# Analytics is off unless a website id is supplied at build time:
+#   fly deploy --build-arg PUBLIC_UMAMI_WEBSITE_ID=<id>
+ARG PUBLIC_UMAMI_WEBSITE_ID=""
+ARG PUBLIC_UMAMI_SRC=""
+ENV PUBLIC_UMAMI_WEBSITE_ID=$PUBLIC_UMAMI_WEBSITE_ID
+ENV PUBLIC_UMAMI_SRC=$PUBLIC_UMAMI_SRC
 RUN bun run build
 
 # Runner stage — no build tools needed
@@ -34,6 +40,13 @@ COPY --from=docs /app/docs/site/dist ./docs-dist
 
 # Create data directory for SQLite
 RUN mkdir -p /data
+
+# Build identifier surfaced on GET /health, so "is my fix live?" is one curl:
+#   fly deploy --build-arg GIT_SHA=$(git rev-parse --short HEAD)
+# Leaving it unset is fine — /health falls back to Fly's own per-deploy
+# FLY_IMAGE_REF, which also changes on every deploy.
+ARG GIT_SHA=""
+ENV GIT_SHA=$GIT_SHA
 
 ENV NODE_ENV=production
 ENV PORT=3000

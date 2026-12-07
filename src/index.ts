@@ -13,15 +13,19 @@ import { renderRoute } from './api/render';
 import { renderFromUrlRoute } from './api/render-from-url';
 import { templatesRoute } from './api/templates';
 import { triggersRoute } from './api/triggers';
+import { upgradeRoute } from './api/upgrade';
 import { usageRoute } from './api/usage';
 import { validateRoute } from './api/validate';
 import { webhooksRoute } from './api/webhooks';
+import { warnIfBaseUrlUnset } from './auth/base-url';
 import { csrfMiddleware, sessionMiddleware } from './auth/middleware';
 import { authRoutes } from './auth/routes';
+import { reportStripePriceConfig } from './billing/prices';
 import { dashboardRoutes } from './dashboard/routes';
 import { registerFonts } from './engine/fonts';
 import { pageViewTracking } from './middleware/analytics';
 import { authMiddleware, optionalAuthMiddleware, planGate, usageTracking } from './middleware/auth';
+import { errorHandler } from './middleware/error-handler';
 import { rateLimit } from './middleware/rate-limit';
 import { openapiRoutes } from './openapi/swagger';
 
@@ -53,6 +57,15 @@ app.use('/render', rateLimit());
 app.use('/render/batch', rateLimit());
 app.use('/render/from-url', rateLimit());
 app.use('/validate', rateLimit());
+
+// Rate limiting on the unauthenticated auth endpoints. Keyed per IP (the
+// middleware reads x-forwarded-for / x-real-ip), deliberately loose at 20/hour:
+// signups can share a corporate NAT, so this bounds abuse without throttling
+// the activation path. /auth/send-link needs it too — its own limit is
+// per-email (3 per 10 min, src/auth/magic-link.ts) and so does not bound an
+// attacker walking a list of addresses.
+app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20 }));
+app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20 }));
 
 // Auth middleware — conditionally applied based on AUTH_ENABLED env var
 // This allows running without a database in development
@@ -126,6 +139,9 @@ app.route('/', registerRoute);
 app.route('/', webhooksRoute);
 app.route('/', adminRoute);
 app.route('/', analyticsRoute);
+// Must stay above the `serveStatic('*')` mount below: /upgrade/:plan is the
+// identity-carrying hop behind every purchase CTA on the static docs site.
+app.route('/', upgradeRoute);
 
 // ─── API routes ──────────────────────────────────────────────
 app.route('/', validateRoute);
@@ -178,18 +194,8 @@ app.notFound(async (c) => {
   );
 });
 
-// Global error handler
-app.onError((err, c) => {
-  console.error('Unhandled error:', err);
-  return c.json(
-    {
-      error: 'server_error',
-      message: 'An unexpected error occurred.',
-      docs: 'https://og-engine.com/api-reference/errors#server_error',
-    },
-    500,
-  );
-});
+// Global error handler — persists to error_log and returns a correlation id.
+app.onError(errorHandler);
 
 // Start
 const PORT = Number(process.env.PORT ?? 3000);
@@ -197,6 +203,8 @@ const FONTS_DIR = join(import.meta.dir, '..', 'fonts');
 
 async function start() {
   await registerFonts(FONTS_DIR);
+  reportStripePriceConfig();
+  warnIfBaseUrlUnset();
   console.log(`OG Engine listening on http://localhost:${PORT}`);
   if (authEnabled) {
     console.log('Auth: enabled (set AUTH_ENABLED=false to disable)');
