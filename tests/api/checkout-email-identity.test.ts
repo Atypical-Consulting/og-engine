@@ -174,9 +174,9 @@ describe('checkout.session.completed — email is the join key', () => {
 });
 
 describe('the other writers of the join key', () => {
-  it('POST /auth/register returns the existing key for a differently-cased email', async () => {
+  it('POST /auth/register recognises the existing account at a different casing', async () => {
     const existing = createUser('reg@example.com', 'free');
-    const existingKey = createApiKey(existing.id);
+    createApiKey(existing.id);
 
     const app = await importRegisterRoute();
     const res = await app.request('/auth/register', {
@@ -185,21 +185,23 @@ describe('the other writers of the join key', () => {
       body: JSON.stringify({ email: 'REG@Example.com' }),
     });
 
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { apiKey: string };
-    expect(body.apiKey).toBe(existingKey.key);
+    // Same account, so the duplicate path (409, no credential) and no second row.
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.error).toBe('account_exists');
+    expect(body).not.toHaveProperty('apiKey');
     expect(countUsers()).toBe(1);
     expect(countApiKeys()).toBe(1);
 
-    // A pasted address with stray whitespace signs in, rather than 400-ing on
-    // Zod's .email() before normalisation ever gets a chance to run.
+    // A pasted address with stray whitespace is normalised to the same account,
+    // rather than 400-ing on Zod's .email() before normalisation gets to run.
     const padded = await app.request('/auth/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: '  reg@example.com  ' }),
     });
-    expect(padded.status).toBe(200);
-    expect(((await padded.json()) as { apiKey: string }).apiKey).toBe(existingKey.key);
+    expect(padded.status).toBe(409);
+    expect(((await padded.json()) as Record<string, unknown>).error).toBe('account_exists');
     expect(countUsers()).toBe(1);
   });
 
