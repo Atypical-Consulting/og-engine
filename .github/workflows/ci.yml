@@ -35,6 +35,26 @@ jobs:
         env:
           AUTH_ENABLED: "false"
 
+  docs:
+    name: Build docs site
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs/site
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
   publish-sdk:
     name: Publish SDK to GitHub Packages
     runs-on: ubuntu-latest
@@ -144,6 +164,48 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      # The DB lives on a mounted volume, so a release that converges the schema
+      # rewrites data the image does not own. Snapshot before the new machine can
+      # boot against it. This blocks the deploy on purpose: shipping a migration
+      # with no restore point is the one failure we cannot walk back.
+      - name: Snapshot data volume before deploy
+        run: |
+          set -euo pipefail
+          ids=$(flyctl volumes list -a og-engine --json \
+            | jq -r '.[] | select(.name == "og_engine_data") | .id')
+          if [ -z "$ids" ]; then
+            echo "::error::no og_engine_data volume found for app og-engine — refusing to deploy without a restore point"
+            exit 1
+          fi
+          for id in $ids; do
+            echo "Snapshotting volume $id"
+            flyctl volumes snapshots create "$id"
+          done
+          for id in $ids; do
+            echo "Snapshots now held for $id:"
+            flyctl volumes snapshots list "$id"
+          done
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+
+      # ERROR_LOG_TOKEN authenticates GET /admin/errors, the only way this team
+      # can read a production stack trace without Fly log access (ATY-123).
+      # Staged, not released on its own: the deploy below picks it up, so this
+      # costs no extra machine restart. The value is never echoed.
+      - name: Sync ERROR_LOG_TOKEN to Fly
+        run: |
+          set -euo pipefail
+          # The `secrets` context is not usable in a step `if:`, so guard here.
+          if [ -z "${ERROR_LOG_TOKEN:-}" ]; then
+            echo "::warning::ERROR_LOG_TOKEN repo secret is unset — GET /admin/errors will 500 until it is set"
+            exit 0
+          fi
+          printf '%s' "$ERROR_LOG_TOKEN" \
+            | flyctl secrets set ERROR_LOG_TOKEN=- --stage -a og-engine
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          ERROR_LOG_TOKEN: ${{ secrets.ERROR_LOG_TOKEN }}
 
       - name: Deploy to Fly.io
         run: flyctl deploy --remote-only

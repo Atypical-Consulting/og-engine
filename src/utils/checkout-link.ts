@@ -1,26 +1,98 @@
+import type { Plan, UserRecord } from '../db/index';
+
 /**
- * Self-serve checkout links — the single source of truth.
+ * Building a checkout link for an authenticated user.
  *
- * Two separate problems live here on purpose:
+ * Checkout is started by static Stripe Payment Links, so the only identity that
+ * crosses into `checkout.session.completed` is whatever we put on the URL. A
+ * bare link means the webhook can only join on the email the buyer typed into
+ * Stripe's form — and a developer who signed up as `dev@acme.com` but pays with
+ * the company card on `billing@acme.com` then gets a *second* account on the
+ * paid plan while the key already deployed in their production stays on `free`.
  *
- *  1. **Where the Payment Links are.** Before this module they existed only as
- *     literal hrefs inside `docs/site/src/content/docs/*.mdx`, which meant the
- *     only way to change a checkout target was to rebuild the Docker image.
- *     `buy.stripe.com` now appears in exactly one place in the repo: here.
- *
- *  2. **Who is clicking.** `pricing.mdx` is static Astro markdown rendered at
- *     image build time — there is no user at build time, so a markdown href
- *     can never carry identity. Every marketing CTA therefore points at
- *     `GET /upgrade/:plan` (see `src/api/upgrade.ts`), which runs per request
- *     on the same origin as the docs site and so still has the `oge_session`
- *     cookie in hand. That is the only moment we can attach identity to an
- *     outbound checkout.
- *
- * `client_reference_id` is what the Stripe webhook resolves back to a
- * `users.id` on the return leg; `prefilled_email` just saves the buyer a typed
- * field. Both are plain Payment Link query params — Stripe ignores params it
- * does not recognise, so adding them can never break an anonymous purchase.
+ * Every authenticated upgrade surface must therefore go through this module.
+ * `client_reference_id` comes back verbatim as `session.client_reference_id`,
+ * which `src/api/webhooks.ts` prefers over the email join.
  */
+
+/** Plans that can be bought self-serve through a Stripe Payment Link. */
+export type PurchasablePlan = Exclude<Plan, 'free'>;
+
+/**
+ * Payment Link per purchasable plan. Read from the environment rather than
+ * hard-coded so a link can be rotated (or a surface turned off) without a
+ * deploy of new code, and so test mode and live mode can differ.
+ */
+export const PAYMENT_LINK_ENV_KEYS: Record<PurchasablePlan, string> = {
+  starter: 'STRIPE_PAYMENT_LINK_STARTER',
+  pro: 'STRIPE_PAYMENT_LINK_PRO',
+  scale: 'STRIPE_PAYMENT_LINK_SCALE',
+};
+
+/**
+ * Stripe rejects a `client_reference_id` that is not alphanumeric plus `-`/`_`,
+ * or that is longer than 200 characters. Our ids are `crypto.randomUUID()` and
+ * always fit; the guard stops a hand-written or migrated id from producing a
+ * link Stripe refuses to open — better to lose the attribution than the sale.
+ */
+const CLIENT_REFERENCE_ID = /^[A-Za-z0-9_-]{1,200}$/;
+
+/** The fields of a user that checkout needs. */
+export type CheckoutIdentity = Pick<UserRecord, 'id' | 'email'>;
+
+/**
+ * Appends our account identity to a Stripe Payment Link.
+ *
+ * Throws on a URL that cannot be parsed — callers reading operator-supplied
+ * configuration should use {@link checkoutLinkForPlan}, which reports instead.
+ */
+export function withAccountIdentity(paymentLink: string, user: CheckoutIdentity): string {
+  const url = new URL(paymentLink);
+  if (CLIENT_REFERENCE_ID.test(user.id)) {
+    url.searchParams.set('client_reference_id', user.id);
+  }
+  url.searchParams.set('prefilled_email', user.email);
+  return url.toString();
+}
+
+/**
+ * The checkout link to show an authenticated user for `plan`, or `null` when no
+ * usable Payment Link is configured.
+ *
+ * `null` is a normal state, not an error: the caller renders no upgrade CTA. An
+ * unset env var is how a surface stays off, so it is intentionally quiet; a set
+ * but unusable value is logged, because that one is a misconfiguration.
+ */
+export function checkoutLinkForPlan(plan: PurchasablePlan, user: CheckoutIdentity): string | null {
+  const envVar = PAYMENT_LINK_ENV_KEYS[plan];
+  const configured = process.env[envVar];
+  if (!configured) return null;
+
+  let link: string;
+  try {
+    link = withAccountIdentity(configured, user);
+  } catch {
+    console.error(`[checkout-link] ${envVar} is not a valid URL; no ${plan} checkout link will be shown.`);
+    return null;
+  }
+
+  // An in-product payment link is a phishing surface if the env var is wrong, so
+  // refuse anything that is not plain HTTPS.
+  if (!link.startsWith('https://')) {
+    console.error(`[checkout-link] ${envVar} is not an https URL; no ${plan} checkout link will be shown.`);
+    return null;
+  }
+
+  return link;
+}
+
+// ─── Marketing CTAs: GET /upgrade/:plan ─────────────────────────
+//
+// `pricing.mdx` is static Astro markdown rendered at image build time, so a
+// markdown href can never carry identity. Every marketing CTA therefore points at
+// `GET /upgrade/:plan` (src/api/upgrade.ts), which runs per request on the same
+// origin and still has the `oge_session` cookie in hand. Unlike
+// checkoutLinkForPlan above, these links fall back to built-in Payment Links.
 
 /** The plans a visitor can buy without talking to sales. */
 export const UPGRADE_PLANS = ['starter', 'pro', 'scale'] as const;
@@ -40,19 +112,6 @@ const DEFAULT_PAYMENT_LINKS: Record<UpgradePlan, string | null> = {
   pro: 'https://buy.stripe.com/7sY5kDcH26sI73IafFfAc01',
   scale: null,
 };
-
-/** Env var that overrides (or, for `scale`, supplies) each plan's Payment Link. */
-export const PAYMENT_LINK_ENV_KEYS: Record<UpgradePlan, string> = {
-  starter: 'STRIPE_PAYMENT_LINK_STARTER',
-  pro: 'STRIPE_PAYMENT_LINK_PRO',
-  scale: 'STRIPE_PAYMENT_LINK_SCALE',
-};
-
-/** The minimum of a user we need to carry identity into checkout. */
-export interface CheckoutIdentity {
-  id: string;
-  email: string;
-}
 
 /** Narrows an arbitrary path segment to a known plan. */
 export function isUpgradePlan(value: string): value is UpgradePlan {
@@ -87,20 +146,10 @@ function isUsableCheckoutUrl(value: string): boolean {
 }
 
 /**
- * Attaches a signed-in user's identity to a Payment Link.
- *
- * With no user we return the link untouched, byte for byte — anonymous
- * purchase has to keep working exactly as it did, and it still falls back to
- * matching the Stripe customer by email on the webhook side.
- *
- * `URLSearchParams` percent-encodes the value, so `a+tag@example.com` arrives
- * as `a%2Btag%40example.com` — the same shape `encodeURIComponent` produces.
+ * Attaches a signed-in user's identity to a Payment Link, or returns the link
+ * untouched, byte for byte, when there is no user: anonymous purchase keeps
+ * working and falls back to the email join on the webhook side.
  */
 export function buildCheckoutUrl(paymentLink: string, user?: CheckoutIdentity | null): string {
-  if (!user) return paymentLink;
-
-  const url = new URL(paymentLink);
-  url.searchParams.set('client_reference_id', user.id);
-  url.searchParams.set('prefilled_email', user.email);
-  return url.toString();
+  return user ? withAccountIdentity(paymentLink, user) : paymentLink;
 }
