@@ -1,7 +1,9 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { attributeSignup } from '../analytics/attribution';
 import { createApiKey, createUser, findApiKeyByEmail } from '../db';
 import { sendWelcomeEmail } from '../email/send';
+import { analyticsEnabled } from '../middleware/analytics';
 import { normalizeEmail } from '../utils/email';
 
 export const registerRoute = new Hono();
@@ -78,6 +80,12 @@ registerRoute.post('/auth/register', async (c) => {
 
     stage = 'create_key';
     const record = createApiKey(user.id);
+
+    // Only new users are attributed: a repeat registration returned 409 above,
+    // so replaying this request can never double-count the funnel. Never throws.
+    if (analyticsEnabled()) {
+      attributeSignup(c, user.id, record.id);
+    }
 
     // Deliberately off the critical path: the account exists the moment the key
     // row is written, and a mail-provider outage must not fail the request or
