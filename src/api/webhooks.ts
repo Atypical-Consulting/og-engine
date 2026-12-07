@@ -16,6 +16,7 @@ import {
   updateStripeInfo,
 } from '../db';
 import { sendDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
+import { normalizeEmail } from '../utils/email';
 
 export const webhooksRoute = new Hono();
 
@@ -100,7 +101,13 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
   switch (event.type) {
     case 'checkout.session.completed': {
       const session = event.data.object as Stripe.Checkout.Session;
-      const stripeEmail = session.customer_email ?? session.customer_details?.email ?? null;
+      // Canonicalise the email Stripe reports before it touches the database, or
+      // `Dev@Example.com` provisions a second account and the developer stays on
+      // `free` holding a key that was never upgraded. It is the join key whenever
+      // the purchase carries no client_reference_id (anonymous pricing-page buy,
+      // stale link).
+      const rawEmail = session.customer_email ?? session.customer_details?.email ?? null;
+      const stripeEmail = rawEmail ? normalizeEmail(rawEmail) : null;
       const customerId = session.customer as string;
       const subscriptionId = session.subscription as string;
 
