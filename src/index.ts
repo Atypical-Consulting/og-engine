@@ -20,6 +20,7 @@ import { authRoutes } from './auth/routes';
 import { dashboardRoutes } from './dashboard/routes';
 import { registerFonts } from './engine/fonts';
 import { authMiddleware, optionalAuthMiddleware, planGate, usageTracking } from './middleware/auth';
+import { errorHandler } from './middleware/error-handler';
 import { rateLimit } from './middleware/rate-limit';
 import { openapiRoutes } from './openapi/swagger';
 
@@ -51,6 +52,15 @@ app.use('/render', rateLimit());
 app.use('/render/batch', rateLimit());
 app.use('/render/from-url', rateLimit());
 app.use('/validate', rateLimit());
+
+// Rate limiting on the unauthenticated auth endpoints. Keyed per IP (the
+// middleware reads x-forwarded-for / x-real-ip), deliberately loose at 20/hour:
+// signups can share a corporate NAT, so this bounds abuse without throttling
+// the activation path. /auth/send-link needs it too — its own limit is
+// per-email (3 per 10 min, src/auth/magic-link.ts) and so does not bound an
+// attacker walking a list of addresses.
+app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20 }));
+app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20 }));
 
 // Auth middleware — conditionally applied based on AUTH_ENABLED env var
 // This allows running without a database in development
@@ -170,18 +180,8 @@ app.notFound(async (c) => {
   );
 });
 
-// Global error handler
-app.onError((err, c) => {
-  console.error('Unhandled error:', err);
-  return c.json(
-    {
-      error: 'server_error',
-      message: 'An unexpected error occurred.',
-      docs: 'https://og-engine.com/api-reference/errors#server_error',
-    },
-    500,
-  );
-});
+// Global error handler — persists to error_log and returns a correlation id.
+app.onError(errorHandler);
 
 // Start
 const PORT = Number(process.env.PORT ?? 3000);

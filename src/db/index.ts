@@ -67,18 +67,41 @@ export interface RenderHistoryRecord {
   created_at: string;
 }
 
+export interface ErrorLogRecord {
+  id: string;
+  created_at: string;
+  method: string;
+  path: string;
+  status: number;
+  message: string;
+  stack: string | null;
+  request_id: string | null;
+}
+
 let db: SqliteDatabase | null = null;
 
 export function getDb(): SqliteDatabase {
   if (!db) {
     const raw = process.env.DATABASE_URL?.replace('file:', '') ?? join(process.cwd(), 'data', 'og-engine.db');
-    db = openDatabase(raw);
-    migrate(db);
+    const opened = openDatabase(raw);
+    // Assign only after migrate() succeeds. Caching a half-migrated handle hides
+    // the failure behind a generic 500 on the next request instead of retrying
+    // (and is exactly how ATY-78 stayed invisible for so long).
+    migrate(opened);
+    db = opened;
   }
   return db;
 }
 
 function migrate(d: SqliteDatabase): void {
+  createTables(d);
+  // Must run before createIndexes(): an index over a column that a legacy
+  // database is missing aborts the whole migration part-way through.
+  convergeSchema(d);
+  createIndexes(d);
+}
+
+function createTables(d: SqliteDatabase): void {
   d.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -93,8 +116,6 @@ function migrate(d: SqliteDatabase): void {
       active INTEGER NOT NULL DEFAULT 1
     );
 
-    CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-
     CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY,
       key TEXT UNIQUE NOT NULL,
@@ -103,8 +124,6 @@ function migrate(d: SqliteDatabase): void {
       created_at TEXT NOT NULL,
       active INTEGER NOT NULL DEFAULT 1
     );
-
-    CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id);
 
     CREATE TABLE IF NOT EXISTS render_history (
       id TEXT PRIMARY KEY,
@@ -118,11 +137,6 @@ function migrate(d: SqliteDatabase): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
-    CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key);
-    CREATE INDEX IF NOT EXISTS idx_api_keys_email ON api_keys(email);
-    CREATE INDEX IF NOT EXISTS idx_render_history_user_id ON render_history(user_id);
-    CREATE INDEX IF NOT EXISTS idx_render_history_created_at ON render_history(created_at);
-
     CREATE TABLE IF NOT EXISTS custom_templates (
       id TEXT PRIMARY KEY,
       api_key_id TEXT NOT NULL,
@@ -131,9 +145,6 @@ function migrate(d: SqliteDatabase): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
-
-    CREATE INDEX IF NOT EXISTS idx_custom_templates_api_key ON custom_templates(api_key_id);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_templates_name_owner ON custom_templates(api_key_id, name);
 
     CREATE TABLE IF NOT EXISTS webhooks (
       id TEXT PRIMARY KEY,
@@ -145,8 +156,6 @@ function migrate(d: SqliteDatabase): void {
       created_at TEXT NOT NULL
     );
 
-    CREATE INDEX IF NOT EXISTS idx_webhooks_api_key ON webhooks(api_key_id);
-
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -155,8 +164,6 @@ function migrate(d: SqliteDatabase): void {
       expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
-    CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
-    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 
     CREATE TABLE IF NOT EXISTS magic_links (
       id TEXT PRIMARY KEY,
@@ -166,8 +173,36 @@ function migrate(d: SqliteDatabase): void {
       used INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS error_log (
+      id TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL,
+      method TEXT NOT NULL,
+      path TEXT NOT NULL,
+      status INTEGER NOT NULL,
+      message TEXT NOT NULL,
+      stack TEXT,
+      request_id TEXT
+    );
+  `);
+}
+
+function createIndexes(d: SqliteDatabase): void {
+  d.exec(`
+    CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+    CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id);
+    CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key);
+    CREATE INDEX IF NOT EXISTS idx_api_keys_email ON api_keys(email);
+    CREATE INDEX IF NOT EXISTS idx_render_history_user_id ON render_history(user_id);
+    CREATE INDEX IF NOT EXISTS idx_render_history_created_at ON render_history(created_at);
+    CREATE INDEX IF NOT EXISTS idx_custom_templates_api_key ON custom_templates(api_key_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_templates_name_owner ON custom_templates(api_key_id, name);
+    CREATE INDEX IF NOT EXISTS idx_webhooks_api_key ON webhooks(api_key_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_magic_links_token_hash ON magic_links(token_hash);
     CREATE INDEX IF NOT EXISTS idx_magic_links_email ON magic_links(email);
+    CREATE INDEX IF NOT EXISTS idx_error_log_created_at ON error_log(created_at DESC);
 
     -- Processed-event ledger for Stripe webhooks. Stripe retries deliveries, so
     -- every delivery is claimed by its event id before anything is provisioned
@@ -200,6 +235,150 @@ function addColumnIfMissing(d: SqliteDatabase, table: string, column: string, de
   const columns = d.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
   if (columns.some((col) => col.name === column)) return;
   d.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+// ─── Schema convergence ──────────────────────────────────────
+//
+// `CREATE TABLE IF NOT EXISTS` is a silent no-op against a table that already
+// exists in an older shape, so a long-lived volume never picks up columns added
+// after it was created. These migrations bring such a database up to the
+// declared schema. They are idempotent and safe to run on every boot.
+
+/**
+ * Columns that may be absent from a table created by an older build, keyed by
+ * table. Each value is the `ALTER TABLE … ADD COLUMN` type fragment, so every
+ * one must be nullable or carry a constant default — SQLite refuses to add a
+ * NOT NULL column without a default to a table that already holds rows.
+ *
+ * Drift that cannot be repaired additively is handled by
+ * rebuildLegacyApiKeys() below.
+ */
+const ADDITIVE_COLUMNS: Record<string, Record<string, string>> = {
+  users: {
+    stripe_customer_id: 'TEXT',
+    stripe_subscription_id: 'TEXT',
+    calls_limit: 'INTEGER NOT NULL DEFAULT 500',
+    calls_used: 'INTEGER NOT NULL DEFAULT 0',
+    active: 'INTEGER NOT NULL DEFAULT 1',
+  },
+  api_keys: {
+    user_id: 'TEXT REFERENCES users(id)',
+    active: 'INTEGER NOT NULL DEFAULT 1',
+  },
+  render_history: {
+    request_payload: "TEXT NOT NULL DEFAULT '{}'",
+    render_time_ms: 'REAL',
+  },
+};
+
+function columnNames(d: SqliteDatabase, table: string): string[] {
+  // `table` is always a literal from our own schema declarations, never input.
+  const rows = d.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return rows.map((r) => r.name);
+}
+
+function convergeSchema(d: SqliteDatabase): void {
+  rebuildLegacyApiKeys(d);
+
+  for (const [table, columns] of Object.entries(ADDITIVE_COLUMNS)) {
+    const existing = new Set(columnNames(d, table));
+    if (existing.size === 0) continue; // table absent entirely — createTables() owns it
+    for (const [column, type] of Object.entries(columns)) {
+      if (existing.has(column)) continue;
+      console.warn(`[db] migrating: ALTER TABLE ${table} ADD COLUMN ${column}`);
+      d.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+  }
+}
+
+/**
+ * Repairs an `api_keys` table created before quotas moved to the `users` table
+ * (commit d20d486). That shape carries the per-key plan/quota/Stripe columns,
+ * has no `user_id`, and declares `period_start TEXT NOT NULL` with no default —
+ * so the current INSERT cannot satisfy it and every signup 500s (ATY-78).
+ *
+ * SQLite cannot drop a NOT NULL constraint in place, so this is the standard
+ * rebuild: back the table up, carry each key's quota state over to a `users`
+ * row, then recreate `api_keys` in the canonical shape with `user_id` linked.
+ * The `api_keys_backup_aty78` table is the rollback path and is left in place.
+ */
+function rebuildLegacyApiKeys(d: SqliteDatabase): void {
+  const columns = columnNames(d, 'api_keys');
+  if (columns.length === 0) return; // freshly created by createTables()
+  const isLegacy = !columns.includes('user_id') || columns.includes('period_start');
+  if (!isLegacy) return;
+
+  console.warn('[db] migrating: rebuilding legacy api_keys table (ATY-78)');
+
+  const has = (c: string) => columns.includes(c);
+  const legacyKeys = d.prepare('SELECT * FROM api_keys').all() as Record<string, unknown>[];
+
+  // Foreign keys must be off around a drop/rename, and PRAGMA is a no-op inside
+  // a transaction — so toggle it outside the transaction boundary.
+  d.exec('PRAGMA foreign_keys=OFF');
+  d.exec('BEGIN');
+  try {
+    d.exec('CREATE TABLE IF NOT EXISTS api_keys_backup_aty78 AS SELECT * FROM api_keys');
+
+    // Carry each distinct email's quota state across to a users row. Earliest
+    // key wins when one address has several, so plan/usage come from the
+    // account's original record rather than an arbitrary one.
+    const byEmail = new Map<string, Record<string, unknown>>();
+    for (const row of [...legacyKeys].sort((a, b) =>
+      String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')),
+    )) {
+      const email = String(row.email ?? '');
+      if (email && !byEmail.has(email)) byEmail.set(email, row);
+    }
+
+    const insertUser = d.prepare(`
+      INSERT OR IGNORE INTO users (id, email, plan, stripe_customer_id, stripe_subscription_id, calls_limit, calls_used, period_start, created_at, active)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const [email, row] of byEmail) {
+      const plan = (has('plan') ? (row.plan as Plan) : 'free') ?? 'free';
+      insertUser.run(
+        crypto.randomUUID(),
+        email,
+        plan,
+        has('stripe_customer_id') ? (row.stripe_customer_id ?? null) : null,
+        has('stripe_subscription_id') ? (row.stripe_subscription_id ?? null) : null,
+        has('calls_limit') ? (row.calls_limit ?? PLAN_LIMITS[plan]) : PLAN_LIMITS[plan],
+        has('calls_used') ? (row.calls_used ?? 0) : 0,
+        (has('period_start') ? (row.period_start as string) : null) ?? new Date().toISOString(),
+        (row.created_at as string) ?? new Date().toISOString(),
+        has('active') ? (row.active ?? 1) : 1,
+      );
+    }
+
+    d.exec(`
+      CREATE TABLE api_keys_aty78_new (
+        id TEXT PRIMARY KEY,
+        key TEXT UNIQUE NOT NULL,
+        email TEXT NOT NULL,
+        user_id TEXT REFERENCES users(id),
+        created_at TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1
+      );
+
+      INSERT INTO api_keys_aty78_new (id, key, email, user_id, created_at, active)
+      SELECT ak.id, ak.key, ak.email, ${has('user_id') ? 'COALESCE(ak.user_id, u.id)' : 'u.id'}, ak.created_at, ${has('active') ? 'ak.active' : '1'}
+      FROM api_keys ak
+      LEFT JOIN users u ON u.email = ak.email;
+
+      DROP TABLE api_keys;
+      ALTER TABLE api_keys_aty78_new RENAME TO api_keys;
+    `);
+
+    d.exec('COMMIT');
+  } catch (err) {
+    d.exec('ROLLBACK');
+    throw err;
+  } finally {
+    d.exec('PRAGMA foreign_keys=ON');
+  }
+
+  console.warn(`[db] migrated ${legacyKeys.length} legacy api_keys row(s); backup kept in api_keys_backup_aty78`);
 }
 
 // ─── User CRUD ───────────────────────────────────────────────
@@ -520,6 +699,282 @@ export function getDailyUsage(userId: string, days = 30): { date: string; count:
     .all(userId, `-${days}`) as { date: string; count: number }[];
 }
 
+// ─── Funnel Stats (admin) ────────────────────────────────────
+
+export interface OutputFormatRow {
+  plan: Plan;
+  output_format: string;
+  renders: number;
+  users: number;
+}
+
+/**
+ * How much of the 30-day window can actually tell us its output format.
+ *
+ * `renders_without_explicit_output_format` is the literal count of rows where
+ * `$.output.format` is absent. Most of those are honestly PNG: a body like
+ * `{"title":"x"}` omits `output` and the schema defaults it to `png`.
+ *
+ * `unattributed_renders` is the narrower, bias-carrying bucket — rows that
+ * genuinely cannot tell us anything:
+ *   - `empty_payload_renders`: no request body was captured (`{}`), e.g. the
+ *     clone/parse in `usageTracking` failed, or the request had no JSON body.
+ *   - `batch_payload_renders`: `/render/batch` rows, where the format lives
+ *     per item under `$.items[*].output.format`, not at the top level.
+ * Both currently land in the `png` COALESCE bucket of `renders_by_output_format`,
+ * so the WebP counts there are a lower bound.
+ */
+export interface OutputFormatAttribution {
+  renders_last_30d: number;
+  renders_with_explicit_output_format: number;
+  renders_without_explicit_output_format: number;
+  empty_payload_renders: number;
+  batch_payload_renders: number;
+  unattributed_renders: number;
+  unattributed_share_pct: number | null;
+}
+
+export interface WebpUsageRow {
+  plan: Plan;
+  users: number;
+  renders: number;
+}
+
+export interface FunnelStats {
+  users_total: number;
+  users_by_plan: Record<Plan, number>;
+  users_created_last_7d: number;
+  users_created_last_30d: number;
+  activated_users_total: number;
+  activated_last_7d: number;
+  activated_last_30d: number;
+  active_users_last_7d: number;
+  active_users_last_30d: number;
+  renders_total: number;
+  renders_last_7d: number;
+  renders_last_30d: number;
+  users_with_stripe_customer_id: number;
+  api_keys_total: number;
+  api_keys_active: number;
+  median_hours_signup_to_first_render: number | null;
+  renders_by_output_format: OutputFormatRow[];
+  output_format_attribution: OutputFormatAttribution;
+  webp_users_by_plan: WebpUsageRow[];
+  generated_at: string;
+}
+
+/**
+ * Aggregate funnel counters for the whole instance. Read-only.
+ *
+ * `created_at` is written both as ISO-8601 (`users`) and as SQLite datetime
+ * (`render_history`), so every comparison normalises through `datetime()`.
+ *
+ * `activated_*` counts users whose *first* render landed in the window (the
+ * activation event); `active_users_*` counts users with any render in it.
+ *
+ * `renders_by_output_format` recovers the output format (png/webp/pdf) from
+ * `request_payload`, which is the only place it survives. Read it together with
+ * `output_format_attribution` — see {@link OutputFormatAttribution} for why the
+ * WebP counts there are a lower bound.
+ */
+export function getFunnelStats(): FunnelStats {
+  const d = getDb();
+
+  const users = d
+    .prepare(
+      `SELECT
+         COUNT(*) AS users_total,
+         COALESCE(SUM(CASE WHEN plan = 'free' THEN 1 ELSE 0 END), 0) AS plan_free,
+         COALESCE(SUM(CASE WHEN plan = 'starter' THEN 1 ELSE 0 END), 0) AS plan_starter,
+         COALESCE(SUM(CASE WHEN plan = 'pro' THEN 1 ELSE 0 END), 0) AS plan_pro,
+         COALESCE(SUM(CASE WHEN plan = 'scale' THEN 1 ELSE 0 END), 0) AS plan_scale,
+         COALESCE(SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) AS created_7d,
+         COALESCE(SUM(CASE WHEN datetime(created_at) >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS created_30d,
+         COALESCE(SUM(CASE WHEN stripe_customer_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_stripe
+       FROM users`,
+    )
+    .get() as {
+    users_total: number;
+    plan_free: number;
+    plan_starter: number;
+    plan_pro: number;
+    plan_scale: number;
+    created_7d: number;
+    created_30d: number;
+    with_stripe: number;
+  };
+
+  const renders = d
+    .prepare(
+      `SELECT
+         COUNT(*) AS renders_total,
+         COALESCE(SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) AS renders_7d,
+         COALESCE(SUM(CASE WHEN datetime(created_at) >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS renders_30d,
+         COUNT(DISTINCT user_id) AS activated_total,
+         COUNT(DISTINCT CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN user_id END) AS active_7d,
+         COUNT(DISTINCT CASE WHEN datetime(created_at) >= datetime('now', '-30 days') THEN user_id END) AS active_30d
+       FROM render_history`,
+    )
+    .get() as {
+    renders_total: number;
+    renders_7d: number;
+    renders_30d: number;
+    activated_total: number;
+    active_7d: number;
+    active_30d: number;
+  };
+
+  const apiKeys = d
+    .prepare(
+      `SELECT
+         COUNT(*) AS keys_total,
+         COALESCE(SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END), 0) AS keys_active
+       FROM api_keys`,
+    )
+    .get() as { keys_total: number; keys_active: number };
+
+  const activations = d
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN first_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) AS activated_7d,
+         COALESCE(SUM(CASE WHEN first_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS activated_30d
+       FROM (SELECT user_id, MIN(datetime(created_at)) AS first_at FROM render_history GROUP BY user_id)`,
+    )
+    .get() as { activated_7d: number; activated_30d: number };
+
+  const median = d
+    .prepare(
+      `WITH deltas AS (
+         SELECT (julianday(fr.first_at) - julianday(datetime(u.created_at))) * 24.0 AS hours
+         FROM (SELECT user_id, MIN(datetime(created_at)) AS first_at FROM render_history GROUP BY user_id) fr
+         JOIN users u ON u.id = fr.user_id
+       )
+       SELECT AVG(hours) AS median_hours
+       FROM (
+         SELECT hours FROM deltas
+         ORDER BY hours
+         LIMIT 2 - ((SELECT COUNT(*) FROM deltas) % 2)
+         OFFSET (SELECT (COUNT(*) - 1) / 2 FROM deltas)
+       )`,
+    )
+    .get() as { median_hours: number | null };
+
+  // `render_history.format` is the *card* format (og/twitter/…) written by
+  // usageTracking from the top-level `format` key — not the output format. The
+  // output format only survives inside request_payload, so read it from there.
+  // json_extract() raises on malformed JSON, hence the json_valid() guard.
+  const byOutputFormat = d
+    .prepare(
+      `SELECT u.plan AS plan,
+              COALESCE(
+                CASE WHEN json_valid(rh.request_payload)
+                     THEN json_extract(rh.request_payload, '$.output.format') END,
+                'png'
+              ) AS output_format,
+              COUNT(*) AS renders,
+              COUNT(DISTINCT rh.user_id) AS users
+         FROM render_history rh
+         JOIN users u ON u.id = rh.user_id
+        WHERE datetime(rh.created_at) >= datetime('now', '-30 days')
+        GROUP BY 1, 2
+        ORDER BY 1, 3 DESC`,
+    )
+    .all() as OutputFormatRow[];
+
+  const attribution = d
+    .prepare(
+      `SELECT
+         COUNT(*) AS renders_30d,
+         COALESCE(SUM(CASE WHEN json_valid(request_payload)
+                            AND json_extract(request_payload, '$.output.format') IS NOT NULL
+                           THEN 1 ELSE 0 END), 0) AS explicit_renders,
+         COALESCE(SUM(CASE WHEN NOT json_valid(request_payload)
+                             OR json_type(request_payload) <> 'object'
+                             OR request_payload = '{}'
+                           THEN 1 ELSE 0 END), 0) AS empty_renders,
+         COALESCE(SUM(CASE WHEN json_valid(request_payload)
+                            AND json_type(request_payload, '$.items') = 'array'
+                            AND json_extract(request_payload, '$.output.format') IS NULL
+                           THEN 1 ELSE 0 END), 0) AS batch_renders
+       FROM render_history
+      WHERE datetime(created_at) >= datetime('now', '-30 days')`,
+    )
+    .get() as {
+    renders_30d: number;
+    explicit_renders: number;
+    empty_renders: number;
+    batch_renders: number;
+  };
+
+  // N for the paywall decision: distinct users with at least one WebP render in
+  // the window. Batch rows carry their format per item, so check those too —
+  // otherwise a free user who only ever asked for WebP via /render/batch would
+  // be invisible here and the flag would land on them unannounced.
+  const webpUsers = d
+    .prepare(
+      `SELECT u.plan AS plan,
+              COUNT(DISTINCT rh.user_id) AS users,
+              COUNT(*) AS renders
+         FROM render_history rh
+         JOIN users u ON u.id = rh.user_id
+        WHERE datetime(rh.created_at) >= datetime('now', '-30 days')
+          AND json_valid(rh.request_payload)
+          AND (
+            json_extract(rh.request_payload, '$.output.format') = 'webp'
+            OR (
+              json_type(rh.request_payload, '$.items') = 'array'
+              AND EXISTS (
+                SELECT 1 FROM json_each(rh.request_payload, '$.items') item
+                 WHERE json_extract(item.value, '$.output.format') = 'webp'
+              )
+            )
+          )
+        GROUP BY 1
+        ORDER BY 2 DESC`,
+    )
+    .all() as WebpUsageRow[];
+
+  const unattributed = attribution.empty_renders + attribution.batch_renders;
+
+  return {
+    users_total: users.users_total,
+    users_by_plan: {
+      free: users.plan_free,
+      starter: users.plan_starter,
+      pro: users.plan_pro,
+      scale: users.plan_scale,
+    },
+    users_created_last_7d: users.created_7d,
+    users_created_last_30d: users.created_30d,
+    activated_users_total: renders.activated_total,
+    activated_last_7d: activations.activated_7d,
+    activated_last_30d: activations.activated_30d,
+    active_users_last_7d: renders.active_7d,
+    active_users_last_30d: renders.active_30d,
+    renders_total: renders.renders_total,
+    renders_last_7d: renders.renders_7d,
+    renders_last_30d: renders.renders_30d,
+    users_with_stripe_customer_id: users.with_stripe,
+    api_keys_total: apiKeys.keys_total,
+    api_keys_active: apiKeys.keys_active,
+    median_hours_signup_to_first_render:
+      median.median_hours === null ? null : Math.round(median.median_hours * 100) / 100,
+    renders_by_output_format: byOutputFormat,
+    output_format_attribution: {
+      renders_last_30d: attribution.renders_30d,
+      renders_with_explicit_output_format: attribution.explicit_renders,
+      renders_without_explicit_output_format: attribution.renders_30d - attribution.explicit_renders,
+      empty_payload_renders: attribution.empty_renders,
+      batch_payload_renders: attribution.batch_renders,
+      unattributed_renders: unattributed,
+      unattributed_share_pct:
+        attribution.renders_30d === 0 ? null : Math.round((unattributed / attribution.renders_30d) * 10_000) / 100,
+    },
+    webp_users_by_plan: webpUsers,
+    generated_at: new Date().toISOString(),
+  };
+}
+
 // ─── Custom Templates ────────────────────────────────────────
 
 export interface CustomTemplateRecord {
@@ -772,6 +1227,85 @@ export function purgeExpiredMagicLinks(): number {
 }
 
 // ─── Cleanup (for tests) ────────────────────────────────────
+
+// ─── Error log ───────────────────────────────────────────────
+//
+// Unhandled exceptions are written here from the global Hono error handler so
+// a failure is readable without production log access (ATY-123). The table is
+// a bounded ring buffer: an error loop must not be able to fill the 512mb
+// /data volume.
+
+/** Most recent rows kept in `error_log`. Older rows are deleted on insert. */
+export const ERROR_LOG_MAX_ROWS = 500;
+
+const API_KEY_PATTERN = /oge_sk_[A-Za-z0-9]+/g;
+const STRIPE_KEY_PATTERN = /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]+/g;
+const STRIPE_SECRET_PATTERN = /\bwhsec_[A-Za-z0-9]+/g;
+const BEARER_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+const EMAIL_PATTERN = /\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
+
+/**
+ * Strip credentials and customer identifiers out of text before it is stored.
+ *
+ * `/admin/errors` is readable by anyone holding ERROR_LOG_TOKEN, so the stack
+ * trace must not become a second copy of the API keys, Stripe identifiers and
+ * customer emails that made production logs untouchable in the first place.
+ */
+export function redactSensitive(text: string): string {
+  return text
+    .replace(BEARER_PATTERN, '$1 [redacted]')
+    .replace(API_KEY_PATTERN, 'oge_sk_[redacted]')
+    .replace(STRIPE_KEY_PATTERN, '[redacted-stripe-key]')
+    .replace(STRIPE_SECRET_PATTERN, 'whsec_[redacted]')
+    .replace(EMAIL_PATTERN, '$1***@$2');
+}
+
+export function logError(entry: {
+  method: string;
+  path: string;
+  status: number;
+  message: string;
+  stack?: string | null;
+  requestId?: string | null;
+}): ErrorLogRecord {
+  const d = getDb();
+  const record: ErrorLogRecord = {
+    id: crypto.randomUUID(),
+    created_at: new Date().toISOString(),
+    method: entry.method,
+    // Deliberately the path only — a query string can carry an api_key.
+    path: redactSensitive(entry.path),
+    status: entry.status,
+    message: redactSensitive(entry.message),
+    stack: entry.stack ? redactSensitive(entry.stack) : null,
+    request_id: entry.requestId ?? null,
+  };
+
+  d.prepare(`
+    INSERT INTO error_log (id, created_at, method, path, status, message, stack, request_id)
+    VALUES ($id, $created_at, $method, $path, $status, $message, $stack, $request_id)
+  `).run(record);
+
+  // Trim on every insert. rowid (not created_at) orders the ring buffer:
+  // two errors inside the same millisecond would otherwise tie.
+  d.prepare(
+    `DELETE FROM error_log
+      WHERE rowid NOT IN (SELECT rowid FROM error_log ORDER BY rowid DESC LIMIT ${ERROR_LOG_MAX_ROWS})`,
+  ).run();
+
+  return record;
+}
+
+export function listErrors(limit = 20): ErrorLogRecord[] {
+  const d = getDb();
+  return d.prepare('SELECT * FROM error_log ORDER BY rowid DESC LIMIT ?').all(limit) as ErrorLogRecord[];
+}
+
+export function countErrors(): number {
+  const d = getDb();
+  const row = d.prepare('SELECT COUNT(*) AS count FROM error_log').get() as { count: number };
+  return row.count;
+}
 
 export function closeDb(): void {
   if (db) {
