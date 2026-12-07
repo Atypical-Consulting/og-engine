@@ -16,6 +16,13 @@
 #                              quotas or purge sessions.
 #   ERROR_LOG_TOKEN          - Bearer token for GET /admin/errors (read-only
 #                              tail of unhandled exceptions)
+#
+# Optional (not secrets, but set the same way). Each is the public Stripe
+# Payment Link for that plan; unset means no in-product upgrade link for it.
+# src/utils/checkout-link.ts appends the account identity before use.
+#   STRIPE_PAYMENT_LINK_STARTER - Payment Link for Starter
+#   STRIPE_PAYMENT_LINK_PRO     - Payment Link for Pro
+#   STRIPE_PAYMENT_LINK_SCALE   - Payment Link for Scale
 
 app = "og-engine"
 primary_region = "cdg"
