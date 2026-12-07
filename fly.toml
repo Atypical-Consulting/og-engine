@@ -14,6 +14,8 @@
 #                              Hand this out instead of ADMIN_CRON_SECRET when
 #                              someone needs funnel numbers; it cannot reset
 #                              quotas or purge sessions.
+#   ERROR_LOG_TOKEN          - Bearer token for GET /admin/errors (read-only
+#                              tail of unhandled exceptions)
 
 app = "og-engine"
 primary_region = "cdg"
