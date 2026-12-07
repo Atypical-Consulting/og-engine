@@ -3,7 +3,8 @@
   "packages": {
     ".": {
       "release-type": "node",
-      "package-name": "og-engine"
+      "package-name": "og-engine",
+      "bump-minor-pre-major": true
     }
   }
 }
