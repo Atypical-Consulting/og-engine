@@ -48,7 +48,8 @@ adminRoute.post('/admin/reset-free-quotas', async (c) => {
   });
 });
 
-// Read-only funnel counters: signups, activation, plan mix, time to first value.
+// Read-only funnel counters: signups, activation, plan mix, time to first value,
+// plus the plan x output-format breakdown and its attribution cross-check.
 adminRoute.get('/admin/stats', async (c) => {
   // Accepts the cron secret too, so the existing caller keeps working while
   // ADMIN_STATS_TOKEN is rolled out.
