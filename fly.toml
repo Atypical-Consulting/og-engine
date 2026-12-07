@@ -10,13 +10,28 @@
 #   EMAIL_FROM               - Verified sender for transactional email
 #                              (unset falls back to Resend's sandbox sender,
 #                               which is not deliverable to real customers)
-#   ADMIN_CRON_SECRET        - Shared secret for GitHub Action cron
+#   ADMIN_CRON_SECRET        - Shared secret for GitHub Action cron. Gates the
+#                              destructive POST /admin/reset-free-quotas, and is
+#                              still accepted on GET /admin/stats.
+#   ADMIN_STATS_TOKEN        - Read-only bearer for GET /admin/stats only.
+#                              Hand this out instead of ADMIN_CRON_SECRET when
+#                              someone needs funnel numbers; it cannot reset
+#                              quotas or purge sessions.
+#   ERROR_LOG_TOKEN          - Bearer token for GET /admin/errors (read-only
+#                              tail of unhandled exceptions)
 #
 # Every STRIPE_PRICE_* above is load-bearing: an unset one means a paid
 # checkout for that tier cannot be provisioned. The app logs a startup error
 # when one is missing, the webhook now fails the delivery instead of
 # answering 200, and `GET /admin/stripe-price-check` resolves all three
 # against Stripe.
+#
+# Optional (not secrets, but set the same way). Each is the public Stripe
+# Payment Link for that plan; unset means no in-product upgrade link for it.
+# src/utils/checkout-link.ts appends the account identity before use.
+#   STRIPE_PAYMENT_LINK_STARTER - Payment Link for Starter
+#   STRIPE_PAYMENT_LINK_PRO     - Payment Link for Pro
+#   STRIPE_PAYMENT_LINK_SCALE   - Payment Link for Scale
 
 app = "og-engine"
 primary_region = "cdg"

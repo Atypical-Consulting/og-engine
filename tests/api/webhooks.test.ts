@@ -11,26 +11,24 @@ import {
   updateStripeInfo,
 } from '../../src/db';
 
+// Mock stripe. The call mocks live outside the constructor so a single test can
+// make one delivery fail (`mockRejectedValueOnce`) without rebuilding the double.
+const stripeMocks = vi.hoisted(() => ({
+  constructEventAsync: vi.fn(),
+  retrieve: vi.fn(),
+}));
+
 // The price id the mocked Stripe API reports for a retrieved subscription.
-// Hoisted so the `vi.mock` factory below can close over it; tests override it to
-// exercise a specific tier's checkout.
+// Tests override it to exercise a specific tier's checkout.
 const stripeSubscription = vi.hoisted(() => ({ priceId: 'price_pro_monthly' }));
 
-// Mock stripe
 vi.mock('stripe', () => {
   return {
     // biome-ignore lint/complexity/useArrowFunction: function keyword required for `new Stripe()` constructor mock
     default: vi.fn().mockImplementation(function () {
       return {
-        webhooks: {
-          constructEventAsync: vi.fn().mockImplementation(async (body: string) => JSON.parse(body)),
-        },
-        subscriptions: {
-          // Read at call time so a test can select the tier under test.
-          retrieve: vi.fn().mockImplementation(async () => ({
-            items: { data: [{ price: { id: stripeSubscription.priceId } }] },
-          })),
-        },
+        webhooks: { constructEventAsync: stripeMocks.constructEventAsync },
+        subscriptions: { retrieve: stripeMocks.retrieve },
       };
     }),
   };
@@ -44,8 +42,17 @@ vi.mock('../../src/email/send', () => ({
 }));
 
 beforeEach(() => {
-  closeDb();
+  stripeMocks.constructEventAsync.mockReset();
+  stripeMocks.constructEventAsync.mockImplementation(async (body: string) => JSON.parse(body));
+  stripeMocks.retrieve.mockReset();
   stripeSubscription.priceId = 'price_pro_monthly';
+  // Read at call time so a test can select the tier under test.
+  stripeMocks.retrieve.mockImplementation(async () => ({
+    status: 'active',
+    items: { data: [{ price: { id: stripeSubscription.priceId } }] },
+  }));
+
+  closeDb();
   process.env.DATABASE_URL = 'file::memory:';
   process.env.STRIPE_SECRET_KEY = 'sk_test_123';
   process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_123';
@@ -228,12 +235,168 @@ describe('POST /webhooks/stripe', () => {
     expect(updated!.calls_used).toBe(0);
   });
 
+  // Stripe retries deliveries and does not guarantee ordering. Both branches
+  // below handed out paid entitlement for free before the event ledger and the
+  // ordering watermark existed.
+  describe('idempotency at the boundary', () => {
+    it('resets usage exactly once when the same invoice.paid is delivered twice', async () => {
+      const user = createUser('replay@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_replay', 'sub_replay');
+      const { getDb } = await import('../../src/db');
+      const db = getDb();
+      const setUsed = (n: number) => db.prepare('UPDATE users SET calls_used = ? WHERE id = ?').run(n, user.id);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const invoicePaid = {
+        id: 'evt_invoice_replay',
+        type: 'invoice.paid',
+        created: 1_700_000_000,
+        data: { object: { parent: { subscription_details: { subscription: 'sub_replay' } } } },
+      };
+
+      const app = await importWebhooksRoute();
+
+      setUsed(4321);
+      const first = await postWebhook(app, invoicePaid);
+      expect(first.status).toBe(200);
+      expect(findUserByEmail('replay@example.com')!.calls_used).toBe(0);
+
+      // The customer spends quota, then Stripe retries the same invoice.
+      setUsed(4321);
+      const replay = await postWebhook(app, invoicePaid);
+      expect(replay.status).toBe(200);
+      // Usage must be untouched: one invoice buys exactly one quota period.
+      expect(findUserByEmail('replay@example.com')!.calls_used).toBe(4321);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('evt_invoice_replay'));
+      warnSpy.mockRestore();
+    });
+
+    it('does not restore the paid plan when subscription.updated arrives after deleted', async () => {
+      const user = createUser('ooo@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_ooo', 'sub_ooo');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+
+      const deleted = await postWebhook(app, {
+        id: 'evt_sub_deleted',
+        type: 'customer.subscription.deleted',
+        created: 1_700_000_500,
+        data: { object: { id: 'sub_ooo', status: 'canceled' } },
+      });
+      expect(deleted.status).toBe(200);
+      expect(findUserByEmail('ooo@example.com')!.plan).toBe('free');
+
+      // Distinct event id, so the ledger lets it through — only the ordering
+      // watermark can stop it. Stripe generated it *before* the cancellation.
+      const updated = await postWebhook(app, {
+        id: 'evt_sub_updated',
+        type: 'customer.subscription.updated',
+        created: 1_700_000_400,
+        data: {
+          object: { id: 'sub_ooo', status: 'active', items: { data: [{ price: { id: 'price_pro_monthly' } }] } },
+        },
+      });
+      expect(updated.status).toBe(200);
+
+      const after = findUserByEmail('ooo@example.com')!;
+      expect(after.plan).toBe('free');
+      expect(after.calls_limit).toBe(500);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('evt_sub_updated'), expect.anything());
+      warnSpy.mockRestore();
+    });
+
+    it('treats the cancellation as final when the replayed updated carries no newer timestamp', async () => {
+      const user = createUser('noclock@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_noclock', 'sub_noclock');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+
+      // The payloads from the reproduction harness: neither carries `created`.
+      await postWebhook(app, {
+        id: 'evt_nc_deleted',
+        type: 'customer.subscription.deleted',
+        data: { object: { id: 'sub_noclock' } },
+      });
+      expect(findUserByEmail('noclock@example.com')!.plan).toBe('free');
+
+      await postWebhook(app, {
+        id: 'evt_nc_updated',
+        type: 'customer.subscription.updated',
+        data: { object: { id: 'sub_noclock', items: { data: [{ price: { id: 'price_pro_monthly' } }] } } },
+      });
+      expect(findUserByEmail('noclock@example.com')!.plan).toBe('free');
+      warnSpy.mockRestore();
+    });
+
+    it('still upgrades on a newer subscription.updated after a cancellation', async () => {
+      const user = createUser('resub@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_resub', 'sub_resub');
+
+      const app = await importWebhooksRoute();
+
+      await postWebhook(app, {
+        id: 'evt_resub_deleted',
+        type: 'customer.subscription.deleted',
+        created: 1_700_000_500,
+        data: { object: { id: 'sub_resub', status: 'canceled' } },
+      });
+      expect(findUserByEmail('resub@example.com')!.plan).toBe('free');
+
+      // Genuinely newer event: the guard must not freeze the account on free.
+      await postWebhook(app, {
+        id: 'evt_resub_updated',
+        type: 'customer.subscription.updated',
+        created: 1_700_000_900,
+        data: {
+          object: { id: 'sub_resub', status: 'active', items: { data: [{ price: { id: 'price_pro_monthly' } }] } },
+        },
+      });
+      const after = findUserByEmail('resub@example.com')!;
+      expect(after.plan).toBe('pro');
+      expect(after.calls_limit).toBe(50_000);
+    });
+
+    it('releases the claim when processing throws so the Stripe retry is not swallowed', async () => {
+      // Money has already changed hands: if the failed delivery kept its claim,
+      // Stripe's retry would be dropped as a duplicate and the paying customer
+      // would never be provisioned.
+      stripeMocks.retrieve.mockRejectedValueOnce(new Error('stripe unavailable'));
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const event = {
+        id: 'evt_retry_me',
+        type: 'checkout.session.completed',
+        created: 1_700_000_900,
+        data: { object: { customer_email: 'retry@example.com', customer: 'cus_retry', subscription: 'sub_retry' } },
+      };
+
+      const app = await importWebhooksRoute();
+
+      // Hono turns the thrown error into a 500, which is what makes Stripe retry.
+      const failed = await postWebhook(app, event);
+      expect(failed.status).toBe(500);
+      expect(findUserByEmail('retry@example.com')).toBeNull();
+
+      const { findStripeEvent } = await import('../../src/db');
+      expect(findStripeEvent('evt_retry_me')).toBeNull();
+
+      const retried = await postWebhook(app, event);
+      expect(retried.status).toBe(200);
+      expect(findUserByEmail('retry@example.com')!.plan).toBe('pro');
+      expect(findStripeEvent('evt_retry_me')).not.toBeNull();
+      errSpy.mockRestore();
+    });
+  });
+
   it('returns 500 when Stripe is not configured', async () => {
-    // No vi.resetModules() here: the handler reads STRIPE_SECRET_KEY per
-    // request, so resetting was unnecessary — and it detached the route's
-    // module graph from this file's, giving the route a *second*
-    // `file::memory:` database. Every test declared after this one then wrote
-    // to a db the assertions could not see.
+    // No vi.resetModules(): the handler reads STRIPE_SECRET_KEY per request, and
+    // resetting would give the route a second `file::memory:` database.
     delete process.env.STRIPE_SECRET_KEY;
     const app = await importWebhooksRoute();
     const res = await postWebhook(app, { type: 'test' });
@@ -380,6 +543,34 @@ describe('POST /webhooks/stripe — an unmapped price id is never a silent 200',
     errSpy.mockRestore();
   });
 
+  it('processes the retry after a 500 instead of swallowing it as a duplicate', async () => {
+    // The 500 only helps if the event ledger lets the same event id through
+    // again: the failed delivery must release its claim.
+    const app = await importWebhooksRoute();
+    const event = {
+      type: 'checkout.session.completed',
+      id: 'evt_unmapped_then_fixed',
+      data: {
+        object: {
+          customer_email: 'fixed@example.com',
+          customer: 'cus_fixed',
+          subscription: 'sub_fixed',
+        },
+      },
+    };
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    stripeSubscription.priceId = 'price_not_configured';
+    expect((await postWebhook(app, event)).status).toBe(500);
+    expect(findUserByEmail('fixed@example.com')).toBeFalsy();
+
+    // The operator fixes the env var; Stripe retries the same event id.
+    stripeSubscription.priceId = 'price_pro_monthly';
+    expect((await postWebhook(app, event)).status).toBe(200);
+    expect(findUserByEmail('fixed@example.com')!.plan).toBe('pro');
+    errSpy.mockRestore();
+  });
+
   it('is idempotent on the retry Stripe will now send', async () => {
     // The whole premise of returning non-2xx is that replaying the event is
     // safe. Prove it: the same checkout delivered twice converges on one user,
@@ -455,5 +646,162 @@ describe('POST /webhooks/stripe — an unmapped price id is never a silent 200',
     expect(res.status).toBe(500);
     expect(findUserByEmail('emptyprice@example.com')).toBeNull();
     errSpy.mockRestore();
+  });
+});
+
+// Checkout is started by static Stripe Payment Links, so the only identity that
+// crosses back into `checkout.session.completed` is what we put on the URL. The
+// expensive failure is silent: a paying customer is provisioned a *second*
+// account because they paid with a different email, and nothing in the system
+// reports an error. These lock the resolution order that prevents it.
+describe('POST /webhooks/stripe — checkout identity (client_reference_id)', () => {
+  // vi.resetModules() detaches this file's static `src/db` import from the one
+  // the route resolves — two different in-memory databases. Reset deliberately
+  // and read the db through the same fresh module graph the route gets. Keep this
+  // describe last: blocks after it would hit the detached graph.
+  let db: typeof import('../../src/db');
+
+  beforeEach(async () => {
+    vi.resetModules();
+    db = await import('../../src/db');
+  });
+
+  function countUsers(): number {
+    return (db.getDb().prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n;
+  }
+
+  it('upgrades the referenced account in place when the Stripe email differs', async () => {
+    const user = db.createUser('dev@acme.com', 'free');
+    const originalKey = db.createApiKey(user.id);
+
+    const app = await importWebhooksRoute();
+    const res = await postWebhook(app, {
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          // The company card is on the billing address, which never signed up.
+          customer_email: 'billing@acme.com',
+          client_reference_id: user.id,
+          customer: 'cus_acme',
+          subscription: 'sub_acme',
+        },
+      },
+    });
+
+    expect(res.status).toBe(200);
+
+    // The account the developer actually uses is the one that got upgraded.
+    const upgraded = db.findUserById(user.id);
+    expect(upgraded!.plan).toBe('pro');
+    expect(upgraded!.email).toBe('dev@acme.com');
+    expect(upgraded!.stripe_customer_id).toBe('cus_acme');
+    expect(upgraded!.stripe_subscription_id).toBe('sub_acme');
+
+    // No shadow account, and no second key for the payer's address.
+    expect(countUsers()).toBe(1);
+    expect(db.findUserByEmail('billing@acme.com')).toBeNull();
+    const keys = db.listApiKeysByUserId(user.id);
+    expect(keys).toHaveLength(1);
+    expect(keys[0]!.key).toBe(originalKey.key);
+
+    // The key is emailed to the account, never to the billing address.
+    const { sendWelcomeEmail } = await import('../../src/email/send');
+    expect(sendWelcomeEmail).toHaveBeenCalledWith('dev@acme.com', originalKey.key, 'pro');
+  });
+
+  it('converges when Stripe re-delivers the same event', async () => {
+    const user = db.createUser('retry@acme.com', 'free');
+    const originalKey = db.createApiKey(user.id);
+
+    const app = await importWebhooksRoute();
+    const event = {
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          customer_email: 'billing@acme.com',
+          client_reference_id: user.id,
+          customer: 'cus_retry',
+          subscription: 'sub_retry',
+        },
+      },
+    };
+
+    expect((await postWebhook(app, event)).status).toBe(200);
+    expect((await postWebhook(app, event)).status).toBe(200);
+
+    expect(countUsers()).toBe(1);
+    const keys = db.listApiKeysByUserId(user.id);
+    expect(keys).toHaveLength(1);
+    expect(keys[0]!.key).toBe(originalKey.key);
+    expect(db.findUserById(user.id)!.plan).toBe('pro');
+  });
+
+  it('still resolves by email when no client_reference_id is present', async () => {
+    // The anonymous purchase from the public pricing page. Must keep working.
+    const user = db.createUser('anon@example.com', 'free');
+    db.createApiKey(user.id);
+
+    const app = await importWebhooksRoute();
+    const res = await postWebhook(app, {
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          customer_email: 'anon@example.com',
+          customer: 'cus_anon',
+          subscription: 'sub_anon',
+        },
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(countUsers()).toBe(1);
+    const updated = db.findUserByEmail('anon@example.com');
+    expect(updated!.id).toBe(user.id);
+    expect(updated!.plan).toBe('pro');
+    expect(updated!.stripe_customer_id).toBe('cus_anon');
+    expect(db.listApiKeysByUserId(user.id)).toHaveLength(1);
+  });
+
+  it('falls back to the email join when the client_reference_id is unknown', async () => {
+    // A stale upgrade link, or a deleted account. We must not drop the sale.
+    const app = await importWebhooksRoute();
+    const res = await postWebhook(app, {
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          customer_email: 'stale@example.com',
+          client_reference_id: 'b9f0a3d4-0000-4000-8000-000000000000',
+          customer: 'cus_stale',
+          subscription: 'sub_stale',
+        },
+      },
+    });
+
+    expect(res.status).toBe(200);
+    const created = db.findUserByEmail('stale@example.com');
+    expect(created).not.toBeNull();
+    expect(created!.plan).toBe('pro');
+    expect(db.findApiKeyByEmail('stale@example.com')).not.toBeNull();
+  });
+
+  it('provisions by client_reference_id even when Stripe reports no email', async () => {
+    const user = db.createUser('noemail@acme.com', 'free');
+    db.createApiKey(user.id);
+
+    const app = await importWebhooksRoute();
+    const res = await postWebhook(app, {
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          client_reference_id: user.id,
+          customer: 'cus_noemail',
+          subscription: 'sub_noemail',
+        },
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(db.findUserById(user.id)!.plan).toBe('pro');
+    expect(countUsers()).toBe(1);
   });
 });

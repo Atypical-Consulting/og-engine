@@ -1,17 +1,22 @@
-import { type Context, Hono } from 'hono';
+import { Hono } from 'hono';
 import Stripe from 'stripe';
 import { getPlanFromPriceId } from '../billing/prices';
 import {
+  applySubscriptionTransition,
+  claimStripeEvent,
   createApiKey,
   createUser,
   findApiKeyByEmail,
   findUserByEmail,
+  findUserById,
   findUserByStripeSubscription,
+  listApiKeysByUserId,
+  releaseStripeEvent,
   resetUsage,
-  updatePlan,
   updateStripeInfo,
 } from '../db';
 import { sendDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
+import { normalizeEmail } from '../utils/email';
 
 export const webhooksRoute = new Hono();
 
@@ -26,24 +31,23 @@ function defer(promise: Promise<unknown>, context: string): void {
   });
 }
 
-/**
- * Answers a webhook we could not act on with a non-2xx.
- *
- * Stripe treats any 2xx as "delivered" and never retries, so the old
- * `break` + `c.text('ok')` turned a charged card with no account into an event
- * nobody would ever see again. A 500 instead gets retried with backoff and
- * shows up as a failed delivery in the Stripe dashboard — an alerting channel
- * we already pay for.
- *
- * This is only safe because every handler below is idempotent: the checkout
- * path upserts by email (`findUserByEmail` → `updatePlan`/`createUser`,
- * `updateStripeInfo`, `findApiKeyByEmail` → `createApiKey`) and the
- * subscription path is a plain `updatePlan` keyed on the subscription id.
- * Replaying either converges on the same row, so a retry can only help.
- */
-function unprocessable(c: Context, message: string) {
-  return c.json({ error: 'server_error', message }, 500);
+// A transition we refused to apply because a newer event already landed. Like a
+// silent 200, this is invisible to Stripe, so name the event that was ignored.
+function stale(event: Stripe.Event, detail: Record<string, unknown>): void {
+  console.warn(`[webhooks] ignored stale ${event.type} (${event.id}): a newer event was already applied`, detail);
 }
+
+/**
+ * An event we could not act on, answered with a non-2xx.
+ *
+ * Stripe treats any 2xx as "delivered" and never retries, so a silent `break`
+ * turned a charged card with no account into an event nobody would ever see
+ * again. A 500 instead gets retried with backoff and shows up as a failed
+ * delivery in the Stripe dashboard. The route releases the event's claim first,
+ * so the retry is processed rather than swallowed as a duplicate; every handler
+ * below converges when replayed, so a retry can only help.
+ */
+class UnprocessableEvent extends Error {}
 
 webhooksRoute.post('/webhooks/stripe', async (c) => {
   const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
@@ -68,22 +72,71 @@ webhooksRoute.post('/webhooks/stripe', async (c) => {
     return c.json({ error: 'invalid_request', message: 'Invalid webhook signature.' }, 400);
   }
 
+  // Idempotency at the boundary. Stripe retries deliveries, so the same event id
+  // can arrive more than once; provisioning must be safe to run twice. Claim the
+  // id first — a second delivery is a no-op that still answers 200, because a
+  // non-2xx would only make Stripe retry the duplicate again.
+  const eventCreated = typeof event.created === 'number' ? event.created : 0;
+  if (event.id) {
+    if (!claimStripeEvent(event.id, event.type, eventCreated)) {
+      console.warn(`[webhooks] duplicate delivery ignored: ${event.type} (${event.id})`);
+      return c.text('ok');
+    }
+  } else {
+    // Every real Stripe event carries an id; without one we cannot deduplicate.
+    console.error(`[webhooks] event has no id — processed without replay protection (${event.type})`);
+  }
+
+  try {
+    await handleEvent(stripe, event, eventCreated);
+  } catch (err) {
+    // Processing failed, so this event was not applied. Release the claim or the
+    // Stripe retry would be swallowed as a duplicate and the customer would
+    // never be provisioned.
+    if (event.id) releaseStripeEvent(event.id);
+    if (err instanceof UnprocessableEvent) {
+      return c.json({ error: 'server_error', message: err.message }, 500);
+    }
+    throw err;
+  }
+
+  return c.text('ok');
+});
+
+async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: number): Promise<void> {
   switch (event.type) {
     case 'checkout.session.completed': {
       const session = event.data.object as Stripe.Checkout.Session;
-      const email = session.customer_email ?? session.customer_details?.email ?? null;
+      // Canonicalise the email Stripe reports before it touches the database, or
+      // `Dev@Example.com` provisions a second account and the developer stays on
+      // `free` holding a key that was never upgraded. It is the join key whenever
+      // the purchase carries no client_reference_id (anonymous pricing-page buy,
+      // stale link).
+      const rawEmail = session.customer_email ?? session.customer_details?.email ?? null;
+      const stripeEmail = rawEmail ? normalizeEmail(rawEmail) : null;
       const customerId = session.customer as string;
       const subscriptionId = session.subscription as string;
 
-      // A Checkout Session without an email or a subscription is not something
-      // a retry can fix (a one-off payment, say), so this stays a 2xx — but it
-      // must never be silent again: it means a card was charged against a
-      // session shape we do not provision for.
-      if (!email || !subscriptionId) {
+      // The identity we carried into checkout ourselves beats the email the
+      // buyer typed into Stripe's form. Someone who signed up as dev@acme.com
+      // and pays with the company card on billing@acme.com must be upgraded in
+      // place: joining on email alone provisions them a second account on the
+      // paid plan and leaves the key in their production rate-limited on free,
+      // with every signal we observe still reporting success. An unknown id
+      // (stale link, deleted account) falls through to the email join, which is
+      // also the path an anonymous purchase from the pricing page takes.
+      // See src/utils/checkout-link.ts for the outbound half.
+      const referencedUser = session.client_reference_id ? findUserById(session.client_reference_id) : null;
+
+      // A session without a subscription, or with neither an account reference
+      // nor an email, is not something a retry can fix (a one-off payment, say),
+      // so this stays a 2xx — but it must never be silent: a card was charged
+      // against a session shape we do not provision for.
+      if (!subscriptionId || (!referencedUser && !stripeEmail)) {
         console.error(
           `[webhooks] ${event.type} (${event.id}) is missing fields we provision from — ` +
-            `email=${email ? 'present' : 'absent'} subscription=${subscriptionId ? 'present' : 'absent'}. ` +
-            `No account was created.`,
+            `account=${referencedUser ? 'present' : 'absent'} email=${stripeEmail ? 'present' : 'absent'} ` +
+            `subscription=${subscriptionId ? 'present' : 'absent'}. No account was created.`,
         );
         break;
       }
@@ -98,24 +151,32 @@ webhooksRoute.post('/webhooks/stripe', async (c) => {
             `Check STRIPE_PRICE_STARTER / STRIPE_PRICE_PRO / STRIPE_PRICE_SCALE against Stripe ` +
             `(GET /admin/stripe-price-check).`,
         );
-        return unprocessable(c, 'Price id is not mapped to a plan.');
+        throw new UnprocessableEvent('Price id is not mapped to a plan.');
       }
 
-      let user = findUserByEmail(email);
-      let apiKey = findApiKeyByEmail(email);
-      if (user) {
-        updatePlan(user.id, plan);
-        updateStripeInfo(user.id, customerId, subscriptionId);
-      } else {
-        user = createUser(email, plan);
-        updateStripeInfo(user.id, customerId, subscriptionId);
+      let user = referencedUser;
+      if (!user && stripeEmail) {
+        user = findUserByEmail(stripeEmail) ?? createUser(stripeEmail, plan);
+      }
+      if (!user) break;
+
+      updateStripeInfo(user.id, customerId, subscriptionId);
+      if (!applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
+        stale(event, { email: user.email, plan, subscriptionId });
       }
 
+      // Look the key up against the resolved account, not against the email
+      // Stripe reports — that email may belong to the payer rather than the
+      // account. The email fallback catches a legacy key minted before keys
+      // carried a user_id.
+      let apiKey = listApiKeysByUserId(user.id)[0] ?? findApiKeyByEmail(user.email);
       if (!apiKey) {
         apiKey = createApiKey(user.id);
       }
 
-      defer(sendWelcomeEmail(email, apiKey.key, plan), 'sendWelcomeEmail');
+      // Always the account address: this email carries a live API key, so it
+      // must not go to a billing address that never signed up.
+      defer(sendWelcomeEmail(user.email, apiKey.key, plan), 'sendWelcomeEmail');
       break;
     }
 
@@ -137,7 +198,7 @@ webhooksRoute.post('/webhooks/stripe', async (c) => {
             `Check STRIPE_PRICE_STARTER / STRIPE_PRICE_PRO / STRIPE_PRICE_SCALE against Stripe ` +
             `(GET /admin/stripe-price-check).`,
         );
-        return unprocessable(c, 'Price id is not mapped to a plan.');
+        throw new UnprocessableEvent('Price id is not mapped to a plan.');
       }
 
       const user = findUserByStripeSubscription(subId);
@@ -148,9 +209,11 @@ webhooksRoute.post('/webhooks/stripe', async (c) => {
         );
         break;
       }
-
-      updatePlan(user.id, plan);
-      defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
+      if (applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
+        defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
+      } else {
+        stale(event, { subId, plan });
+      }
       break;
     }
 
@@ -161,8 +224,11 @@ webhooksRoute.post('/webhooks/stripe', async (c) => {
 
       const user = findUserByStripeSubscription(subId);
       if (user) {
-        updatePlan(user.id, 'free');
-        defer(sendDowngradeEmail(user.email), 'sendDowngradeEmail');
+        if (applySubscriptionTransition(user.id, { plan: 'free', status: 'canceled', eventCreated })) {
+          defer(sendDowngradeEmail(user.email), 'sendDowngradeEmail');
+        } else {
+          stale(event, { subId });
+        }
       }
       break;
     }
@@ -174,11 +240,12 @@ webhooksRoute.post('/webhooks/stripe', async (c) => {
 
       const user = findUserByStripeSubscription(subId);
       if (user) {
+        // One reset per invoice, enforced by the event ledger above: replaying
+        // the same invoice.paid would otherwise hand out a second quota period
+        // after the customer had already spent the first one.
         resetUsage(user.id);
       }
       break;
     }
   }
-
-  return c.text('ok');
-});
+}
