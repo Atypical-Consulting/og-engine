@@ -23,7 +23,7 @@ export type PurchasablePlan = Exclude<Plan, 'free'>;
  * hard-coded so a link can be rotated (or a surface turned off) without a
  * deploy of new code, and so test mode and live mode can differ.
  */
-const PAYMENT_LINK_ENV: Record<PurchasablePlan, string> = {
+export const PAYMENT_LINK_ENV_KEYS: Record<PurchasablePlan, string> = {
   starter: 'STRIPE_PAYMENT_LINK_STARTER',
   pro: 'STRIPE_PAYMENT_LINK_PRO',
   scale: 'STRIPE_PAYMENT_LINK_SCALE',
@@ -64,7 +64,7 @@ export function withAccountIdentity(paymentLink: string, user: CheckoutIdentity)
  * but unusable value is logged, because that one is a misconfiguration.
  */
 export function checkoutLinkForPlan(plan: PurchasablePlan, user: CheckoutIdentity): string | null {
-  const envVar = PAYMENT_LINK_ENV[plan];
+  const envVar = PAYMENT_LINK_ENV_KEYS[plan];
   const configured = process.env[envVar];
   if (!configured) return null;
 
@@ -84,4 +84,72 @@ export function checkoutLinkForPlan(plan: PurchasablePlan, user: CheckoutIdentit
   }
 
   return link;
+}
+
+// ─── Marketing CTAs: GET /upgrade/:plan ─────────────────────────
+//
+// `pricing.mdx` is static Astro markdown rendered at image build time, so a
+// markdown href can never carry identity. Every marketing CTA therefore points at
+// `GET /upgrade/:plan` (src/api/upgrade.ts), which runs per request on the same
+// origin and still has the `oge_session` cookie in hand. Unlike
+// checkoutLinkForPlan above, these links fall back to built-in Payment Links.
+
+/** The plans a visitor can buy without talking to sales. */
+export const UPGRADE_PLANS = ['starter', 'pro', 'scale'] as const;
+
+export type UpgradePlan = (typeof UPGRADE_PLANS)[number];
+
+/**
+ * Built-in Payment Link per plan, overridable by env (see `PAYMENT_LINK_ENV_KEYS`).
+ *
+ * `scale` is deliberately `null`: the €99 Payment Link does not exist yet, it
+ * arrives with the Scale tier work. A `null` link makes `/upgrade/scale` bounce
+ * to the pricing page instead of shipping a dead checkout, and flipping it on
+ * later needs a config value — `STRIPE_PAYMENT_LINK_SCALE` — not a code change.
+ */
+const DEFAULT_PAYMENT_LINKS: Record<UpgradePlan, string | null> = {
+  starter: 'https://buy.stripe.com/8x2cN56iE9EU9bQ0F5fAc00',
+  pro: 'https://buy.stripe.com/7sY5kDcH26sI73IafFfAc01',
+  scale: null,
+};
+
+/** Narrows an arbitrary path segment to a known plan. */
+export function isUpgradePlan(value: string): value is UpgradePlan {
+  return (UPGRADE_PLANS as readonly string[]).includes(value);
+}
+
+/**
+ * Returns the Payment Link for a plan, or `null` when none is configured.
+ *
+ * A malformed override is ignored rather than honoured: redirecting a buyer to
+ * a typo'd env value is worse than redirecting them to the built-in link.
+ */
+export function resolvePaymentLink(plan: UpgradePlan): string | null {
+  const envKey = PAYMENT_LINK_ENV_KEYS[plan];
+  const override = process.env[envKey]?.trim();
+
+  if (override) {
+    if (isUsableCheckoutUrl(override)) return override;
+    console.warn(`[checkout] ${envKey} is not a valid http(s) URL (${override}) — ignoring it`);
+  }
+
+  return DEFAULT_PAYMENT_LINKS[plan];
+}
+
+function isUsableCheckoutUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === 'https:' || protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Attaches a signed-in user's identity to a Payment Link, or returns the link
+ * untouched, byte for byte, when there is no user: anonymous purchase keeps
+ * working and falls back to the email join on the webhook side.
+ */
+export function buildCheckoutUrl(paymentLink: string, user?: CheckoutIdentity | null): string {
+  return user ? withAccountIdentity(paymentLink, user) : paymentLink;
 }
