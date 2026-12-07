@@ -1,0 +1,27 @@
+name: release-please
+
+# On every push to dev, release-please keeps a release PR up to date from Conventional Commits
+# (bumping package.json + CHANGELOG.md). Merging that PR tags vX.Y.Z and creates the GitHub Release.
+# See docs/adr/0003-release-with-release-please.md.
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: googleapis/release-please-action@v5
+        with:
+          target-branch: dev
