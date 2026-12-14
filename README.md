@@ -489,7 +489,7 @@ og-engine/
 | No browser needed | Yes | Yes (Satori) | No | N/A |
 | CJK / Arabic glyphs | Yes | Partial | Yes | Yes |
 | Emoji | No | Partial | Yes | Yes |
-| Multiple formats | 5 | 1 | Any | Many |
+| Multiple formats | 6 | 1 | Any | Many |
 | Custom fonts | 53 built-in | Manual setup | Any | Limited |
 | Text validation | Yes | No | No | No |
 | Batch rendering | Planned | No | Manual | Yes |
