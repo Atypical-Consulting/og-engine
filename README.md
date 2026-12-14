@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/render_time-~22ms-00d084?style=for-the-badge" alt="Render Time ~22ms" />
-  <img src="https://img.shields.io/badge/memory-10MB_per_render-blue?style=for-the-badge" alt="Memory 10MB" />
+  <img src="https://img.shields.io/badge/memory-4.3MB_per_OG_render-blue?style=for-the-badge" alt="Memory 4.3MB per concurrent OG render" />
   <img src="https://img.shields.io/badge/zero-browser_deps-purple?style=for-the-badge" alt="Zero Browser Dependencies" />
 </p>
 
@@ -30,7 +30,7 @@
 
 ## Features
 
-- **Millisecond OG images** — generate Open Graph images, social cards and email banners server-side in ~22ms, ~10MB per render
+- **Millisecond OG images** — generate Open Graph images, social cards and email banners server-side in ~22ms, at ~4.3MB per concurrent OG render on top of a ~90MB idle process
 - **No browser** — Canvas-based text measurement instead of Puppeteer/Playwright, so no headless Chromium to ship or scale
 - **Drop-in replacement** — swap it in for an existing Puppeteer/Playwright image pipeline
 - **Multiple templates & formats** — a template system with several ready formats (incl. a README banner generator)
@@ -46,9 +46,9 @@ OG Engine measures text and renders images using server-side Canvas. No DOM, no 
 | | Puppeteer | **OG Engine** |
 |---|---|---|
 | Render time | ~129ms (warm) / ~658ms (cold) | **~22ms** |
-| Memory per render | ~200-500MB | **~10MB** |
+| Memory per render | ~200-500MB | **~4.3MB (OG) / ~11.3MB (Story) per concurrent render, on a ~90MB idle floor** |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | **Node.js process** |
-| Concurrency | ~5-10 per instance | **~500+ per instance** |
+| Concurrency | ~5-10 per instance | **250 concurrent OG / 150 Story on a 2 GB instance; 100 OG / 35 Story at 512MB** ([measured](https://og-engine.com/self-hosting/docker/)) |
 | Cold start | ~2-5s | **~50ms** |
 | CJK / Arabic / Emoji | Yes (full browser) | **Yes** (native Unicode support) |
 
@@ -399,7 +399,7 @@ OG Engine is designed to self-host. It's a single Bun/Node.js process with no ex
 **Requirements:**
 - Bun 1.0+ (recommended) or Node.js 20+
 - ~50MB disk (fonts + binary)
-- ~10MB RAM per concurrent render
+- ~90MB RAM for the warm idle process, plus ~4.3MB per concurrent `og` render or ~11.3MB per concurrent `story` render. A 512MB machine held 100 concurrent `og` renders or 35 concurrent `story` renders; a 2 GB machine held 250 `og` or 150 `story` — see the [measured capacity table](https://og-engine.com/self-hosting/docker/). A machine has to be sized for the largest format it serves.
 
 ```bash
 # Production
