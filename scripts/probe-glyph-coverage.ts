@@ -31,11 +31,25 @@ const OUT_PATH = process.argv[2] ?? join(import.meta.dir, '..', 'out', 'glyph-pr
 /** Plane-15 private use. No real font maps this; it is the "no glyph" control. */
 const TOFU_CONTROL = 0xf0000;
 
+/**
+ * - `required`     — the probe FAILS the job if this draws tofu under the stack
+ *                    the renderer actually ships. These are the codepoints a
+ *                    built-in template hardcodes.
+ * - `informational` — measured and reported, never fails. Used for the
+ *                    multilingual claim: GLYPH_FALLBACK_CHAIN deliberately
+ *                    excludes the CJK/Arabic families, so tofu under the
+ *                    default Latin family is the *documented* behaviour, not a
+ *                    regression. The `direct` column is the interesting one —
+ *                    it says whether `style.font: "Noto Sans JP"` works.
+ * - `control`      — the deliberately-unmapped codepoint the others are
+ *                    compared against.
+ */
+type ProbeKind = 'required' | 'informational' | 'control';
+
 interface Probe {
   cp: number;
   label: string;
-  /** Required = the probe fails if this codepoint has no glyph or draws tofu. */
-  required: boolean;
+  kind: ProbeKind;
   where: string;
   /**
    * A family that does cover this codepoint, named explicitly. Separates
@@ -49,27 +63,61 @@ const PROBES: Probe[] = [
   {
     cp: 0x1f4c5,
     label: '📅 U+1F4C5',
-    required: true,
+    kind: 'required',
     where: 'event template date row',
     coveringFamily: '"Noto Color Emoji"',
   },
   {
     cp: 0x1f4cd,
     label: '📍 U+1F4CD',
-    required: true,
+    kind: 'required',
     where: 'event template location row',
     coveringFamily: '"Noto Color Emoji"',
   },
   {
     cp: 0x2605,
     label: '★ U+2605',
-    required: true,
+    kind: 'required',
     where: 'event.ts speaker, github-repo.ts stars',
     coveringFamily: 'Inter',
   },
-  { cp: 0x2713, label: '✓ U+2713', required: true, where: 'pricing template feature list', coveringFamily: 'Outfit' },
-  { cp: 0x0041, label: 'A U+0041', required: true, where: 'control — must always work', coveringFamily: 'Outfit' },
-  { cp: TOFU_CONTROL, label: '▯ U+F0000', required: false, where: 'control — must never work' },
+  { cp: 0x2713, label: '✓ U+2713', kind: 'required', where: 'pricing template feature list', coveringFamily: 'Outfit' },
+  { cp: 0x0041, label: 'A U+0041', kind: 'required', where: 'control — must always work', coveringFamily: 'Outfit' },
+
+  // Consequence 3 on ATY-240: the docs claim CJK and Arabic "render correctly
+  // from the bundled Noto fonts". Those are separate *families*, and the
+  // fallback chain does not include them, so a caller who leaves `style.font`
+  // at the Latin default should get tofu. Measure it rather than assume it.
+  {
+    cp: 0x65e5,
+    label: '日 U+65E5',
+    kind: 'informational',
+    where: 'Japanese — docs multilingual claim',
+    coveringFamily: '"Noto Sans JP"',
+  },
+  {
+    cp: 0x4e2d,
+    label: '中 U+4E2D',
+    kind: 'informational',
+    where: 'Simplified Chinese — docs multilingual claim',
+    coveringFamily: '"Noto Sans SC"',
+  },
+  {
+    cp: 0xd55c,
+    label: '한 U+D55C',
+    kind: 'informational',
+    where: 'Korean — docs multilingual claim',
+    coveringFamily: '"Noto Sans KR"',
+  },
+  {
+    cp: 0x0639,
+    label: 'ع U+0639',
+    kind: 'informational',
+    where: 'Arabic — docs multilingual claim',
+    coveringFamily: '"Noto Sans Arabic"',
+  },
+
+  { cp: TOFU_CONTROL, label: '▯ U+F0000', kind: 'control', where: 'control — must never work' },
 ];
 
 /** Count of non-transparent pixels, plus a hash of the pixel buffer. */
@@ -112,6 +160,7 @@ async function main() {
   let failures = 0;
   let bareFails = 0;
   let directWorks = 0;
+  const multilingual: { label: string; stack: string; direct: string }[] = [];
 
   console.log(
     `${'codepoint'.padEnd(12)} | coverage | ${'bare'.padEnd(5)} | ${'stack'.padEnd(5)} | ${'direct'.padEnd(6)} | where`,
@@ -143,12 +192,15 @@ async function main() {
       rows.push(`${''.padEnd(12)} |   covered by: ${covering.map((p) => p.split('/').pop()).join(', ')}`);
     }
 
-    if (probe.required) {
+    if (probe.kind === 'required') {
       if (asStack !== 'GLYPH') failures++;
       if (asBare !== 'GLYPH') bareFails++;
       if (asDirect === 'GLYPH') directWorks++;
     }
-    if (!probe.required && asStack === 'GLYPH') {
+    if (probe.kind === 'informational') {
+      multilingual.push({ label: probe.label, stack: asStack, direct: asDirect });
+    }
+    if (probe.kind === 'control' && asStack === 'GLYPH') {
       rows.push(`${''.padEnd(12)} |   WARNING: control codepoint drew a glyph — tofu detection is unreliable here`);
     }
   }
@@ -168,14 +220,40 @@ async function main() {
     );
   }
 
+  // The multilingual claim, stated as a verdict rather than left to be inferred
+  // from the table. Never fails the job: the CJK/Arabic families are
+  // deliberately not in GLYPH_FALLBACK_CHAIN, so this reports what the docs are
+  // allowed to say, not whether the build is broken.
+  if (multilingual.length > 0) {
+    const defaultWorks = multilingual.filter((m) => m.stack === 'GLYPH').length;
+    const namedWorks = multilingual.filter((m) => m.direct === 'GLYPH').length;
+
+    console.log('\n--- multilingual (informational, never fails) ---');
+    for (const m of multilingual) {
+      console.log(`  ${m.label.padEnd(12)} default stack: ${m.stack.padEnd(5)}  named family: ${m.direct}`);
+    }
+    console.log(
+      `\n  ${defaultWorks}/${multilingual.length} render with style.font left at the Latin default` +
+        `\n  ${namedWorks}/${multilingual.length} render when the caller sets style.font to the covering family`,
+    );
+    if (defaultWorks < multilingual.length && namedWorks === multilingual.length) {
+      console.log(
+        '\n  Verdict: CJK/Arabic render ONLY when the caller names the Noto family.\n' +
+          '  Any doc that says they "render correctly from the bundled Noto fonts"\n' +
+          '  without that condition is wrong for a default-font caller.',
+      );
+    }
+  }
+
   // Visual artifact: the same string drawn three ways, so the difference
   // between "no glyph anywhere" and "glyph exists, renderer won't reach it" is
   // visible rather than inferred.
-  const SAMPLE = '📅 📍 ★ ✓ A \u{F0000}';
+  const SAMPLE = '📅 📍 ★ ✓ A 日 ع \u{F0000}';
   const modes: [string, string][] = [
     [`bare family — "${family}" (diagnostic: no implicit fallback in this image)`, family],
     [`shipped stack — "${fontFamilyStack(family)}"`, fontFamilyStack(family)],
     ['direct — "Noto Color Emoji"', '"Noto Color Emoji"'],
+    ['direct — "Noto Sans JP" (what a caller gets only by naming it)', '"Noto Sans JP"'],
   ];
 
   const canvas = createCanvas(1200, 150 + modes.length * 150);
@@ -187,7 +265,7 @@ async function main() {
   ctx.fillText('Glyph probe — rendered inside this image', 40, 56);
   ctx.font = `18px ${family}`;
   ctx.fillStyle = 'rgba(255,255,255,0.6)';
-  ctx.fillText('expected per row: calendar, pin, star, check, A, then one tofu/blank', 40, 86);
+  ctx.fillText('expected per row: calendar, pin, star, check, A, 日, ع, then one tofu/blank', 40, 86);
 
   let y = 150;
   for (const [caption, fontSpec] of modes) {
