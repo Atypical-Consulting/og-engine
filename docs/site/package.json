@@ -4,7 +4,8 @@
   "version": "0.0.1",
   "scripts": {
     "dev": "astro dev",
-    "build": "astro build",
+    "build": "astro build && bun run check:claims",
+    "check:claims": "bun run scripts/check-benchmark-claims.ts",
     "preview": "astro preview"
   },
   "dependencies": {
