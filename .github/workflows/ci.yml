@@ -261,24 +261,63 @@ jobs:
       # The sync step stages the value; the deploy above is what applies it. If
       # that hand-off ever fails quietly, GET /admin/stats answers 401 to a
       # *correct* token — indistinguishable from a wrong one, and the two causes
-      # have opposite fixes (fix the carrier vs. rotate the value). Asserting the
-      # name landed turns that silent miss into a red run (ATY-136).
-      # `flyctl secrets list` returns names and digests only, never values.
-      - name: Verify ADMIN_STATS_TOKEN reached Fly
+      # have opposite fixes (fix the carrier vs. rotate the value).
+      #
+      # This step used to assert the name was in `flyctl secrets list`. That
+      # could not tell the two causes apart: the list reflects the secret
+      # *store*, staged values included, so it passed whenever the sync step
+      # exited 0 — and the sync step already fails the job under `set -e` when
+      # flyctl errors. A tautology with an error message that named a diagnosis
+      # it could not support (COO, ATY-136). The only instrument that proves the
+      # value reached the machines is the edge itself, and CI already holds the
+      # value, so it can run the probe with no human touching the credential.
+      #
+      # Both probes or neither. /admin/stats accepts ADMIN_CRON_SECRET too, so a
+      # 200 there proves *an* accepted token worked, not which one; only the 401
+      # on a cron-only route rules out "both secrets hold the same string".
+      # The negative probe is GET /admin/stripe-price-check, not
+      # POST /admin/reset-free-quotas: both gate on ['ADMIN_CRON_SECRET'] through
+      # the same helper with no per-route branching, so a 401 proves the same
+      # property — but if the split has collapsed, only one of them resets every
+      # free user's quota and purges every active session on the way to telling
+      # us so (src/api/admin.ts, ATY-136 amended step 5).
+      - name: Verify the admin token split on the running machines
         run: |
           set -euo pipefail
           if [ -z "${ADMIN_STATS_TOKEN:-}" ]; then
             echo "::notice::ADMIN_STATS_TOKEN repo secret is unset — nothing was staged, so there is nothing to verify"
             exit 0
           fi
-          # Key case differs across flyctl versions, so accept either spelling.
-          if flyctl secrets list -a og-engine --json \
-            | jq -e 'any(.[]; (.Name // .name) == "ADMIN_STATS_TOKEN")' >/dev/null; then
-            echo "ADMIN_STATS_TOKEN is present in the Fly secret store for og-engine."
-          else
-            echo "::error::repo secret ADMIN_STATS_TOKEN is set, but the name is absent from flyctl secrets list after deploy — the stage/deploy hand-off did not carry it. GET /admin/stats will 401 even with the right token. Fix the carrier; do not rotate the value."
+
+          # The token is passed through the env and never interpolated into a
+          # logged command line; only the status code is captured.
+          probe() {
+            curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+              -H "Authorization: Bearer $ADMIN_STATS_TOKEN" "https://og-engine.com$1"
+          }
+
+          # /health already confirmed this commit is serving, but a rolling
+          # machine can still answer from the previous env for a few seconds.
+          stats=""
+          for attempt in 1 2 3; do
+            stats=$(probe /admin/stats) || stats="000"
+            if [ "$stats" = "200" ]; then
+              break
+            fi
+            echo "attempt $attempt: GET /admin/stats -> $stats — retrying in 10s"
+            sleep 10
+          done
+          if [ "$stats" != "200" ]; then
+            echo "::error::GET /admin/stats answered $stats to the repo-secret token. The value staged cleanly and the deploy reported success, so the stage/deploy hand-off did not reach the machines — fix the carrier, do not rotate the value."
             exit 1
           fi
+          echo "GET /admin/stats -> 200 with ADMIN_STATS_TOKEN."
+
+          split=$(probe /admin/stripe-price-check) || split="000"
+          if [ "$split" != "401" ]; then
+            echo "::error::GET /admin/stripe-price-check answered $split to the stats token, expected 401. ADMIN_STATS_TOKEN and ADMIN_CRON_SECRET hold the same string: the read-only split has collapsed and the stats token carries the destructive cron authority. Rotate ADMIN_STATS_TOKEN to a fresh value — do not call /admin/reset-free-quotas to confirm."
+            exit 1
+          fi
+          echo "GET /admin/stripe-price-check -> 401 with ADMIN_STATS_TOKEN: the split holds."
         env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           ADMIN_STATS_TOKEN: ${{ secrets.ADMIN_STATS_TOKEN }}
