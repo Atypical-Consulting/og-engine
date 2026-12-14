@@ -305,7 +305,16 @@ async function main() {
       const parts = codepoints.map((cp) => renderGlyph(String.fromCodePoint(cp), fontFamilyStack(family)));
       const sumParts = parts.reduce((total, p) => total + p.width, 0);
       const ratio = sumParts > 0 ? stack.width / sumParts : Number.NaN;
-      const shaped = ratio <= 0.6 ? 'ONE GLYPH (GSUB applied)' : 'SEVERAL GLYPHS (no GSUB)';
+      // Only meaningful when at least two parts carry advance of their own.
+      // ❤️ is U+2764 plus a zero-width VS16, so the ratio is 1.00 by
+      // construction and says nothing about substitution either way.
+      const inkBearing = parts.filter((p) => p.width > 0).length;
+      const shaped =
+        inkBearing < 2
+          ? 'n/a — only one part carries advance, ratio cannot distinguish'
+          : ratio <= 0.6
+            ? 'ONE GLYPH (GSUB applied)'
+            : 'SEVERAL GLYPHS (no GSUB)';
       rows.push(
         `${''.padEnd(20)} |   width: sequence=${stack.width.toFixed(1)}px  sum of parts=${sumParts.toFixed(1)}px  ratio=${ratio.toFixed(2)} → ${shaped}`,
       );
