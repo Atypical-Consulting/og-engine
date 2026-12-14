@@ -96,9 +96,10 @@ describe('POST /auth/register', () => {
 });
 
 describe('POST /auth/register rate limit', () => {
-  // Same wiring as src/index.ts: 20 requests/hour/IP in front of the route.
+  // Same wiring as src/index.ts, routeKey included: 20 requests/hour/IP in
+  // front of the route, in a bucket of its own.
   const limited = new Hono();
-  limited.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20 }));
+  limited.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20, routeKey: 'auth-register' }));
   limited.route('/', registerRoute);
 
   // The middleware store is module-level and keyed on the forwarded IP, so each
