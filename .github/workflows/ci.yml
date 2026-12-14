@@ -207,7 +207,34 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           ERROR_LOG_TOKEN: ${{ secrets.ERROR_LOG_TOKEN }}
 
+      # GIT_SHA is the only field in GET /health that maps the running app back
+      # to a commit — the Fly image ref answers "which deployment", not "which
+      # code". Without this build arg the Dockerfile's `ARG GIT_SHA=""` default
+      # wins and build.commit serves null, which is how PR #76 sat unverified
+      # for ten weeks (ATY-152). Passed through the env so the value is never
+      # interpolated into the shell command.
       - name: Deploy to Fly.io
-        run: flyctl deploy --remote-only
+        run: flyctl deploy --remote-only --build-arg GIT_SHA="$GIT_SHA"
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          GIT_SHA: ${{ github.sha }}
+
+      # Proves the sha actually landed in the image. A deploy that reports
+      # success while build.commit stays null is the exact failure this issue
+      # exists to close, so fail the job rather than discover it by curl later.
+      - name: Verify /health reports the deployed commit
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            commit=$(curl -fsS --max-time 10 https://og-engine.com/health | jq -r '.build.commit // empty') || commit=""
+            if [ "$commit" = "$GIT_SHA" ]; then
+              echo "GET /health build.commit == $GIT_SHA"
+              exit 0
+            fi
+            echo "attempt $attempt: build.commit=${commit:-null}, expected $GIT_SHA — retrying in 10s"
+            sleep 10
+          done
+          echo "::error::GET /health never reported build.commit=$GIT_SHA (last value: ${commit:-null})"
+          exit 1
+        env:
+          GIT_SHA: ${{ github.sha }}
