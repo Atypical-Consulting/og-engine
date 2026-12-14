@@ -1,6 +1,6 @@
 ---
 title: Pricing & Plans
-description: OG Engine pricing from free (500 renders/month) to Scale (200k renders/month). PNG and PDF output on every plan, including Free. WebP output from Starter (€10/mo) up.
+description: OG Engine pricing from free (500 renders/month) to Scale (200k renders/month). PNG, WebP and PDF output on every plan, including Free. Starter (€10/mo) raises the quota 20x, to 10,000 renders/month.
 head:
   - tag: script
     attrs:
@@ -39,7 +39,15 @@ head:
             "name": "Can I use the OG Engine Free plan forever?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. 500 renders/month, no expiration, no trial clock. PNG and PDF output, every font, every format, every template, and /validate at no quota cost are included. WebP output, batch rendering, and CDN caching start on the paid plans."
+              "text": "Yes. 500 renders/month, no expiration, no trial clock. PNG, WebP and PDF output, every font, every format preset, every template, and /validate at no quota cost are all included. Batch rendering starts on Pro."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What do I get for 10 EUR/mo on the OG Engine Starter plan?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "20x the render quota — 10,000 renders per month instead of 500 — plus email support. Nothing else changes: the fonts, format presets, templates and PNG/WebP/PDF output are identical to the Free plan."
             }
           },
           {
@@ -64,7 +72,7 @@ head:
 
 import SignupForm from '../../components/SignupForm';
 
-All plans share the same engine — same speed, same quality, same fonts, same formats, same templates. **PNG and PDF output are on every plan, including Free.** WebP output starts on Starter. Pick the quota that fits.
+All plans share the same engine — same speed, same quality, same fonts, same formats, same templates. **PNG, WebP and PDF output are on every plan, including Free.** You are picking a quota, not a feature set.
 
 <div class="pricing-grid">
 
@@ -75,14 +83,13 @@ All plans share the same engine — same speed, same quality, same fonts, same f
   <div class="pricing-meter"><div class="pricing-meter-fill" style="width: 2.5%"></div></div>
   <div class="pricing-persona">For personal blogs, side projects, and evaluation.</div>
   <ul class="pricing-features">
-    <li>PNG + PDF output</li>
+    <li>PNG + WebP + PDF output</li>
     <li>All 53 fonts</li>
     <li>All 6 formats</li>
     <li>All 13 templates</li>
     <li>/validate — free, no quota cost</li>
-    <li class="excluded">WebP output</li>
     <li class="excluded">Batch rendering</li>
-    <li class="excluded">CDN caching</li>
+    <li class="excluded">Custom JSON templates</li>
   </ul>
   <div class="pricing-signup not-content">
     <SignupForm client:load />
@@ -94,8 +101,9 @@ All plans share the same engine — same speed, same quality, same fonts, same f
   <div class="pricing-price"><span class="currency">€</span>10<span class="period"> / mo</span></div>
   <div class="pricing-renders">10,000 renders / month</div>
   <div class="pricing-meter"><div class="pricing-meter-fill" style="width: 15%"></div></div>
-  <div class="pricing-persona">For growing products shipping WebP images to production.</div>
+  <div class="pricing-persona">For products that outgrew 500 renders a month.</div>
   <ul class="pricing-features">
+    <li><strong>20× the Free quota</strong> — 10,000 renders / month</li>
     <li>PNG + WebP + PDF output</li>
     <li>All 53 fonts</li>
     <li>All 6 formats</li>
@@ -103,7 +111,7 @@ All plans share the same engine — same speed, same quality, same fonts, same f
     <li>/validate — free, no quota cost</li>
     <li>Email support</li>
     <li class="excluded">Batch rendering</li>
-    <li class="excluded">CDN caching</li>
+    <li class="excluded">Custom JSON templates</li>
   </ul>
   <a href="/upgrade/starter" class="pricing-cta cta-outline">Get Started</a>
 </div>
@@ -116,14 +124,15 @@ All plans share the same engine — same speed, same quality, same fonts, same f
   <div class="pricing-meter"><div class="pricing-meter-fill" style="width: 50%"></div></div>
   <div class="pricing-persona">For SaaS platforms generating social images at scale.</div>
   <ul class="pricing-features">
+    <li><strong>Batch rendering</strong> — Pro and up</li>
+    <li>50,000 renders / month</li>
     <li>PNG + WebP + PDF output</li>
     <li>All 53 fonts</li>
     <li>All 6 formats</li>
     <li>All 13 templates</li>
     <li>/validate — free, no quota cost</li>
-    <li>Batch rendering</li>
-    <li>CDN caching</li>
     <li>Priority email support</li>
+    <li class="excluded">Custom JSON templates</li>
   </ul>
   <a href="/upgrade/pro" class="pricing-cta cta-primary">Start Pro</a>
 </div>
@@ -136,13 +145,13 @@ All plans share the same engine — same speed, same quality, same fonts, same f
   <div class="pricing-persona">For teams that need their own template design, not one of our 13.</div>
   <ul class="pricing-features">
     <li><strong>Custom JSON templates</strong> — Scale only</li>
+    <li>200,000 renders / month</li>
     <li>PNG + WebP + PDF output</li>
     <li>All 53 fonts</li>
     <li>All 6 formats</li>
     <li>All 13 templates</li>
     <li>/validate — free, no quota cost</li>
     <li>Batch rendering</li>
-    <li>CDN caching</li>
     <li>Priority email support</li>
   </ul>
   <a href="mailto:sales@og-engine.com" class="pricing-cta cta-outline">Contact Sales</a>
@@ -150,7 +159,7 @@ All plans share the same engine — same speed, same quality, same fonts, same f
 
 </div>
 
-**Every plan, including Free:** PNG and PDF output, every font, every format preset, every template, and `/validate` at no quota cost. `output.format: "pdf"` returns a single-page PDF sized to the render's exact pixel dimensions — no extra charge, no separate plan. WebP output requires Starter or above.
+**Every plan, including Free:** PNG, WebP and PDF output, every font, every format preset, every template, and `/validate` at no quota cost. `output.format: "webp"` and `output.format: "pdf"` work on a Free key — no extra charge, no separate plan, and a PDF is sized to the render's exact pixel dimensions. **What changes between plans is the monthly quota**, plus batch rendering (Pro and up) and custom JSON templates (Scale only).
 
 > Need more than 200k renders? [Contact sales@og-engine.com](mailto:sales@og-engine.com) for volume pricing with SLA guarantees, dedicated IPs, and custom domains.
 
@@ -213,15 +222,15 @@ Yes. A 50-item batch consumes 50 renders. Quota is checked once before the batch
 
 ### Can I use the Free plan forever?
 
-Yes. 500 renders/month, no expiration, no trial clock. PNG and PDF output, every font, every format, every template, and `/validate` at no quota cost are included. WebP output, batch rendering, and CDN caching start on the paid plans.
+Yes. 500 renders/month, no expiration, no trial clock. PNG, WebP and PDF output, every font, every format preset, every template, and `/validate` at no quota cost are all included. Batch rendering starts on Pro.
 
 ### Is PDF output included on the Free plan?
 
 Yes. Set `output.format: "pdf"` on any plan, including Free. You get a single-page PDF sized to the render's exact pixel dimensions, and it costs the same one render as a PNG.
 
-### Why is WebP a paid feature?
+### What do I get for €10/mo?
 
-WebP is where most teams move once they are serving these images to real traffic, so it is the line between evaluating OG Engine and running it in production. It starts on Starter at €10/mo. PNG and PDF stay free.
+20× the quota — 10,000 renders a month instead of 500 — and email support. Nothing else changes: same fonts, same format presets, same templates, same PNG, WebP and PDF output. Starter is for when 500 renders a month stopped being enough, not for unlocking a format.
 
 </div>
 

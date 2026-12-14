@@ -93,14 +93,14 @@ export default defineConfig({
                   name: 'Starter',
                   price: '10',
                   priceCurrency: 'EUR',
-                  description: '10,000 renders/month with WebP output',
+                  description: '10,000 renders/month — 20x the Free quota, plus email support',
                 },
                 {
                   '@type': 'Offer',
                   name: 'Pro',
                   price: '39',
                   priceCurrency: 'EUR',
-                  description: '50,000 renders/month with batch rendering and CDN caching',
+                  description: '50,000 renders/month with batch rendering',
                 },
                 {
                   '@type': 'Offer',
