@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { FORMATS } from '../engine/formats';
 import { normalizeEmail } from '../utils/email';
+import { classifyText } from '../utils/space-free-script';
 import { openDatabase, type SqliteDatabase } from './sqlite';
 
 export type Plan = 'free' | 'starter' | 'pro' | 'scale';
@@ -1412,4 +1414,128 @@ export function closeDb(): void {
     db.close();
     db = null;
   }
+}
+export interface SpaceFreeScriptDemand {
+  /** Length of the measurement window in days. */
+  window_days: number;
+  /** Inclusive start of the window, as a SQLite datetime. */
+  window_start: string;
+  renders_total: number;
+  accounts_total: number;
+  /** Renders whose title or description contains a space-free non-Latin run. */
+  renders_with_space_free_script: number;
+  accounts_with_space_free_script: number;
+  /**
+   * Subset of the above whose longest run still exceeds the frame at the
+   * smallest font size autofit may pick — i.e. visibly broken, not just at risk.
+   */
+  renders_overflowing: number;
+  accounts_overflowing: number;
+  /** Of `accounts_with_space_free_script`, how many are on a paid plan. */
+  paying_accounts_with_space_free_script: number;
+  paying_accounts_overflowing: number;
+  /** Rows whose `request_payload` was not parseable JSON; excluded from the rates. */
+  payloads_unparseable: number;
+  generated_at: string;
+}
+
+/**
+ * Measure demand for space-free-script line breaking from stored render payloads.
+ *
+ * Read-only. Scans `render_history.request_payload` for the window and classifies
+ * each render's `title` and `description` with `classifyText`. Widths are estimated
+ * (full-width advance ≈ 1.0em), and `*_overflowing` is evaluated at the autofit
+ * floor — 28px for titles, 14px for descriptions — so it is a conservative lower
+ * bound: the run does not fit even at the smallest size the renderer may choose.
+ *
+ * Returns aggregate counts only. No payload text and no account identifiers leave
+ * this function.
+ */
+export function getSpaceFreeScriptDemand(windowDays = 90): SpaceFreeScriptDemand {
+  const d = getDb();
+  const windowStart = toSqliteDateTime(new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000));
+
+  const rows = d
+    .prepare(
+      `SELECT r.user_id AS user_id, r.request_payload AS payload, r.format AS format, u.plan AS plan
+         FROM render_history r
+         LEFT JOIN users u ON u.id = r.user_id
+        WHERE datetime(r.created_at) >= datetime(?)`,
+    )
+    .all(windowStart) as Array<{
+    user_id: string;
+    payload: string;
+    format: string | null;
+    plan: string | null;
+  }>;
+
+  const allAccounts = new Set<string>();
+  const affectedAccounts = new Set<string>();
+  const overflowingAccounts = new Set<string>();
+  const payingAffected = new Set<string>();
+  const payingOverflowing = new Set<string>();
+
+  let affectedRenders = 0;
+  let overflowingRenders = 0;
+  let unparseable = 0;
+
+  for (const row of rows) {
+    allAccounts.add(row.user_id);
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(row.payload) as Record<string, unknown>;
+    } catch {
+      unparseable += 1;
+      continue;
+    }
+
+    const contentWidth = contentWidthForFormat(row.format);
+    const title = typeof payload.title === 'string' ? payload.title : '';
+    const description = typeof payload.description === 'string' ? payload.description : '';
+
+    const titleVerdict = classifyText(title, { contentWidth, minFontSize: 28 });
+    const descVerdict = classifyText(description, { contentWidth, minFontSize: 14 });
+
+    const hasScript = titleVerdict.hasSpaceFreeScript || descVerdict.hasSpaceFreeScript;
+    const overflows = titleVerdict.wouldOverflow || descVerdict.wouldOverflow;
+    const paying = row.plan !== null && row.plan !== 'free';
+
+    if (hasScript) {
+      affectedRenders += 1;
+      affectedAccounts.add(row.user_id);
+      if (paying) payingAffected.add(row.user_id);
+    }
+    if (overflows) {
+      overflowingRenders += 1;
+      overflowingAccounts.add(row.user_id);
+      if (paying) payingOverflowing.add(row.user_id);
+    }
+  }
+
+  return {
+    window_days: windowDays,
+    window_start: windowStart,
+    renders_total: rows.length,
+    accounts_total: allAccounts.size,
+    renders_with_space_free_script: affectedRenders,
+    accounts_with_space_free_script: affectedAccounts.size,
+    renders_overflowing: overflowingRenders,
+    accounts_overflowing: overflowingAccounts.size,
+    paying_accounts_with_space_free_script: payingAffected.size,
+    paying_accounts_overflowing: payingOverflowing.size,
+    payloads_unparseable: unparseable,
+    generated_at: new Date().toISOString(),
+  };
+}
+
+/**
+ * The wrap width the renderer actually uses for a format, mirroring
+ * `autoFitText`: a 64px gutter either side, scaled by the frame's long edge.
+ * Unknown or missing formats fall back to `og`.
+ */
+function contentWidthForFormat(format: string | null): number {
+  const fmt = (format && FORMATS[format]) || FORMATS.og;
+  const scale = Math.max(fmt.w, fmt.h) / 1200;
+  return fmt.w - Math.round(64 * scale) * 2;
 }

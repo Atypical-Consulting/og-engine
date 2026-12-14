@@ -6,6 +6,7 @@ import {
   countErrors,
   ERROR_LOG_MAX_ROWS,
   getFunnelStats,
+  getSpaceFreeScriptDemand,
   listErrors,
   purgeExpiredMagicLinks,
   purgeExpiredSessions,
@@ -67,6 +68,27 @@ adminRoute.get('/admin/stats', async (c) => {
   if (denied) return denied;
 
   return c.json(getFunnelStats());
+});
+
+/**
+ * Read-only demand counters for space-free-script line breaking (ATY-184).
+ *
+ * Aggregates only — no payload text and no account identifiers in the response,
+ * so the result can be pasted into an issue thread as-is. `?days=` sets the
+ * measurement window (1-365, default 90).
+ */
+adminRoute.get('/admin/analytics/space-free-script', async (c) => {
+  // Read-only: same credential pair as /admin/stats, never the cron secret alone.
+  const denied = requireAdminBearer(c, ['ADMIN_STATS_TOKEN', 'ADMIN_CRON_SECRET']);
+  if (denied) return denied;
+
+  const raw = c.req.query('days');
+  const days = raw === undefined ? 90 : Number(raw);
+  if (!Number.isInteger(days) || days < 1 || days > 365) {
+    return c.json({ error: 'invalid_request', message: "'days' must be an integer between 1 and 365." }, 400);
+  }
+
+  return c.json(getSpaceFreeScriptDemand(days));
 });
 
 type PriceCheck = {
