@@ -45,12 +45,14 @@ Content-Type: multipart/form-data
 
 Render quota is metered monthly. Paid plans reset each billing cycle; free plans reset on the 1st of each month. Each successful `/render` or `/render/batch` call consumes quota. `/validate` calls never consume quota, but they are not unlimited: like the render endpoints, `/validate` is rate limited to 100 requests per minute per IP.
 
-| Plan | Monthly Renders | Batch | WebP |
+| Plan | Monthly Renders | Batch | Custom Templates |
 |---|---|---|---|
 | Free | 500 | No | No |
-| Starter | 10,000 | No | Yes |
-| Pro | 50,000 | Yes | Yes |
+| Starter | 10,000 | No | No |
+| Pro | 50,000 | Yes | No |
 | Scale | 200,000 | Yes | Yes |
+
+Output format is not a plan feature. `png`, `webp` and `pdf` are available on every plan, including Free, and each costs exactly one render.
 
 Rate limiting headers are present on every authenticated response. See the [Errors guide](/guides/error-handling/) for details.
 

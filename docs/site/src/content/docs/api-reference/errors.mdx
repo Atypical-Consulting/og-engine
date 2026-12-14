@@ -148,27 +148,31 @@ All three `unauthorized` variants share the same error code but have distinct me
 
 The requested feature is not available on your current plan.
 
+Returned, for example, when a Free-plan key calls `POST /render/batch`:
+
 ```json
 {
   "error": "plan_required",
-  "message": "WebP output requires a Starter plan or above.",
+  "message": "This feature requires a higher plan. Your plan: free.",
   "details": {
-    "feature": "webp_output",
-    "requiredPlan": "starter",
+    "feature": "batch",
+    "currentPlan": "free",
+    "requiredPlans": ["pro", "scale"],
     "upgradeUrl": "https://og-engine.com/pricing"
   },
   "docs": "https://og-engine.com/api-reference/errors#plan_required"
 }
 ```
 
-Features gated by plan:
+Features gated by plan. `details.feature` carries the key in the left column verbatim.
 
-| Feature | Minimum Plan |
-|---|---|
-| WebP output | Starter |
-| Batch rendering | Pro |
-| CDN caching | Pro |
-| Dedicated infrastructure | Scale |
+| `details.feature` | Feature | Minimum Plan |
+|---|---|---|
+| `batch` | Batch rendering | Pro |
+| `cdn` | CDN caching | Pro |
+| `custom_templates` | Custom JSON templates | Scale |
+
+Output format is not in that list. `png`, `webp` and `pdf` all render on every plan, including Free — asking for WebP never returns `plan_required`.
 
 ---
 
