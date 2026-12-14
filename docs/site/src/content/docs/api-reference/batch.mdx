@@ -155,7 +155,7 @@ The quota check runs before the batch, and it only asks whether you have *any* r
 | 401 | `unauthorized` | Missing or invalid API key |
 | 402 | `plan_required` | Batch endpoint not available on Free or Starter plan |
 | 429 | `quota_exceeded` | Monthly render quota already exhausted when the batch arrived |
-| 429 | `rate_limited` | Per-minute request window exhausted |
+| 429 | `rate_limit_exceeded` | Per-minute request window exhausted |
 | 500 | `server_error` | Internal error |
 
 ## SDK Example

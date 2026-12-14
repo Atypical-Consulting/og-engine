@@ -42,7 +42,8 @@ All errors return a JSON body with the following shape:
 | 401 | `unauthorized` | The API key is invalid or does not exist |
 | 401 | `unauthorized` | The API key has been revoked |
 | 402 | `plan_required` | The requested feature (batch rendering, custom templates) requires a higher plan |
-| 429 | `rate_limited` | Your plan's monthly render quota has been exceeded |
+| 429 | `quota_exceeded` | Your plan's monthly render quota has been exceeded |
+| 429 | `rate_limit_exceeded` | Too many requests from your IP inside the rate-limit window |
 | 500 | `server_error` | An unexpected internal error occurred on the server |
 
 ### invalid_request (400)
@@ -139,19 +140,35 @@ Returned when a background image upload is rejected.
 }
 ```
 
-### rate_limited (429)
+### quota_exceeded (429)
+
+Your plan's monthly render quota is spent. `details.periodStart` is when the current period **began**; the payload does not carry a reset timestamp.
 
 ```json
 {
-  "error": "rate_limited",
-  "message": "Monthly render quota exceeded. Resets at next billing cycle.",
+  "error": "quota_exceeded",
+  "message": "Monthly render quota exceeded. Upgrade your plan or wait for reset.",
   "details": {
     "limit": 500,
     "used": 500,
-    "resetAt": "2026-05-15T00:00:00Z",
+    "plan": "free",
+    "periodStart": "2026-12-01T00:05:12.004Z",
     "upgradeUrl": "https://og-engine.com/pricing"
   },
-  "docs": "https://og-engine.com/api-reference/errors#rate_limited"
+  "docs": "https://og-engine.com/api-reference/errors#quota_exceeded"
+}
+```
+
+### rate_limit_exceeded (429)
+
+A short-window per-IP request limit, independent of your monthly quota. Back off for `retryAfterMs` and retry — unlike `quota_exceeded`, this one does clear on its own.
+
+```json
+{
+  "error": "rate_limit_exceeded",
+  "message": "Too many requests. Limit: 100 per 60s.",
+  "retryAfterMs": 41238,
+  "docs": "https://og-engine.com/api-reference/errors#rate_limit_exceeded"
 }
 ```
 
