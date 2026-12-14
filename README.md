@@ -455,12 +455,12 @@ og-engine/
 - [x] **Phase 1 — Core API** *(complete)*
   - Hono server with render, validate, health endpoints
   - Canvas-based text measurement engine
-  - 5 formats, 6 gradients, 8 fonts
+  - 6 formats, 6 gradients, 53 fonts
   - Zod validation, CORS, error handling
   - Benchmark suite with statistical analysis
 
 - [ ] **Phase 2 — Production Features**
-  - All 12 templates (social-card, blog-hero, email-banner, product-card, event, testimonial, github-repo, news-article, pricing, profile-card, announcement)
+  - All 13 templates (default, social-card, blog-hero, email-banner, product-card, readme-banner, event, testimonial, github-repo, news-article, pricing, profile-card, announcement)
   - `variables` and `images` fields for template-level dynamic content
   - `POST /render/from-url` — zero-config rendering from a URL's OG tags
   - Background image upload (multipart)
