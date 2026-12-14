@@ -8,6 +8,7 @@ import {
   type Plan,
   type UserRecord,
 } from '../db';
+import { recordPlanGateRejection } from '../db/analytics';
 
 // Plan feature access per DECISIONS.md
 // Output formats are never gated: png, webp and pdf all cost one render on every
@@ -120,27 +121,63 @@ export function optionalAuthMiddleware() {
 }
 
 /**
+ * The single 402 `plan_required` body.
+ *
+ * Shared by `planGate` and by the in-handler check on the `custom:` branch of
+ * /render (ATY-252), so a caller refused by either one sees byte-identical
+ * JSON. Do not inline a second copy of this literal — the two refusal sites
+ * drifting apart is exactly how a documented error contract rots.
+ *
+ * Writing the refusal to `plan_gate_rejections` is the point, not a
+ * nice-to-have: a 402 here is a caller who built something the gated tier
+ * sells, which is the only Scale-demand signal the funnel has. The write is
+ * best-effort — a logging failure must never turn a 402 into a 500 — and
+ * deliberately *not* behind ANALYTICS_ENABLED, which governs docs page-view
+ * tracking (visitor hashes) and not PII-free billing signal.
+ */
+export function planRequiredResponse(c: Context, plan: Plan | string, feature: string): Response {
+  try {
+    recordPlanGateRejection({
+      feature,
+      plan,
+      method: c.req.method,
+      // The *registered* path, so `DELETE /templates/:id` never stores the id.
+      endpoint: c.req.routePath ?? c.req.path,
+    });
+  } catch {
+    // ignore — the refusal itself is what the caller is owed
+  }
+
+  return c.json(
+    {
+      error: 'plan_required',
+      message: `This feature requires a higher plan. Your plan: ${plan}.`,
+      details: {
+        feature,
+        currentPlan: plan,
+        requiredPlans: FEATURE_GATES[feature],
+        upgradeUrl: 'https://og-engine.com/pricing',
+      },
+      docs: 'https://og-engine.com/api-reference/errors#plan_required',
+    },
+    402,
+  );
+}
+
+/**
  * Plan gate middleware — returns 402 if the user's plan doesn't include a feature.
  * Per DECISIONS.md Decision 8: use 402 Payment Required.
+ *
+ * Must be registered *after* `authMiddleware()` on the same handler. It reads
+ * the plan from `c.get('user')` and no-ops when that is unset, so a path-level
+ * `app.use()` registration in front of per-route auth silently gates nothing —
+ * that was ATY-252.
  */
 export function planGate(feature: string) {
   return async (c: Context, next: Next) => {
     const user = c.get('user' as never) as UserRecord | undefined;
     if (user && !canAccessFeature(user.plan as Plan, feature)) {
-      return c.json(
-        {
-          error: 'plan_required',
-          message: `This feature requires a higher plan. Your plan: ${user.plan}.`,
-          details: {
-            feature,
-            currentPlan: user.plan,
-            requiredPlans: FEATURE_GATES[feature],
-            upgradeUrl: 'https://og-engine.com/pricing',
-          },
-          docs: 'https://og-engine.com/api-reference/errors#plan_required',
-        },
-        402,
-      );
+      return planRequiredResponse(c, user.plan, feature);
     }
     await next();
   };
