@@ -1,5 +1,6 @@
 import { createCanvas } from '@napi-rs/canvas';
 import { LRUCache } from './cache';
+import { breakTokens } from './line-break';
 
 export interface MeasuredLine {
   text: string;
@@ -30,17 +31,17 @@ export function measureLines(text: string, font: string, maxWidth: number): Meas
     let cur = '';
     let curW = 0;
 
-    for (const word of para.split(/\s+/)) {
-      if (!word) continue;
-      const ww = measureCtx.measureText(word).width;
-      const sp = cur ? measureCtx.measureText(' ').width : 0;
+    for (const token of breakTokens(para)) {
+      const ww = measureCtx.measureText(token.text).width;
+      const sep = cur ? token.sepBefore : '';
+      const sp = sep ? measureCtx.measureText(sep).width : 0;
 
       if (curW + sp + ww > maxWidth && cur) {
         lines.push({ text: cur, width: curW });
-        cur = word;
+        cur = token.text;
         curW = ww;
       } else {
-        cur += (cur ? ' ' : '') + word;
+        cur += sep + token.text;
         curW += sp + ww;
       }
     }
