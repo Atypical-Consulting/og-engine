@@ -316,7 +316,7 @@ These headers describe the **request rate limit**, not your monthly render quota
 
 These are two separate limits. The headers above track how fast you are calling the API. Your monthly render quota is a different counter: it is keyed to your account, while these headers are keyed to your IP address. No response header reports quota, and no header value changes when you upgrade your plan.
 
-**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:00 UTC.
+**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:05 UTC.
 
 ## Next Steps
 
