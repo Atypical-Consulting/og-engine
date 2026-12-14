@@ -28,6 +28,29 @@
 
 ---
 
+<!-- portfolio-toc:start -->
+
+## Table of Contents
+
+- [Why OG Engine?](#why-og-engine)
+- [Quick Start](#quick-start)
+- [API Reference](#api-reference)
+- [Formats](#formats)
+- [Fonts](#fonts)
+- [Style Options](#style-options)
+- [Templates](#templates)
+- [Integration Examples](#integration-examples)
+- [Benchmarks](#benchmarks)
+- [Self-Hosting](#self-hosting)
+- [Tech Stack](#tech-stack)
+- [Project Structure](#project-structure)
+- [Roadmap](#roadmap)
+- [Comparison with Alternatives](#comparison-with-alternatives)
+- [Contributing](#contributing)
+- [License](#license)
+
+<!-- portfolio-toc:end -->
+
 ## Features
 
 - **Millisecond OG images** — generate Open Graph images, social cards and email banners server-side in ~22ms, ~10MB per render
@@ -55,6 +78,9 @@ OG Engine measures text and renders images using server-side Canvas. No DOM, no 
 
 ### One-liner
 
+Start a keyless local server first — `AUTH_ENABLED=false bun run dev`, see
+[Run locally](#run-locally) — then:
+
 ```bash
 curl -X POST http://localhost:3000/render \
   -H "Content-Type: application/json" \
@@ -66,30 +92,6 @@ curl -X POST http://localhost:3000/render \
 
 ```bash
 # Clone & install
-
-<!-- portfolio-toc:start -->
-
-## Table of Contents
-
-- [Why OG Engine?](#why-og-engine)
-- [Quick Start](#quick-start)
-- [API Reference](#api-reference)
-- [Formats](#formats)
-- [Fonts](#fonts)
-- [Style Options](#style-options)
-- [Templates](#templates)
-- [Integration Examples](#integration-examples)
-- [Benchmarks](#benchmarks)
-- [Self-Hosting](#self-hosting)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [Roadmap](#roadmap)
-- [Comparison with Alternatives](#comparison-with-alternatives)
-- [Contributing](#contributing)
-- [License](#license)
-
-<!-- portfolio-toc:end -->
-
 git clone https://github.com/Atypical-Consulting/og-engine.git
 cd og-engine
 bun install
@@ -97,17 +99,28 @@ bun install
 # Download fonts (required on first run)
 bun run fonts:download
 
-# Start the server
-bun run dev
+# Start the server. API-key auth is ON by default; AUTH_ENABLED=false turns it
+# off so the cURL calls on this page work without a key.
+AUTH_ENABLED=false bun run dev
 # → Server running at http://localhost:3000
 ```
+
+> **About `AUTH_ENABLED=false`** — it is for local smoke tests, not production.
+> Start the server without it (the default) and `POST /render` requires an API
+> key: `Authorization: Bearer oge_sk_...`. Get a free key (500 renders/month) at
+> [og-engine.com](https://og-engine.com), or mint one against your own instance
+> with `curl -X POST http://localhost:3000/auth/register -H "Content-Type: application/json" -d '{"email":"you@example.com"}'`.
+> `POST /validate` is never metered and answers with or without a key.
 
 ### With Docker
 
 ```bash
 docker build -t og-engine .
-docker run -p 3000:3000 og-engine
+docker run -p 3000:3000 -e AUTH_ENABLED=false og-engine
 ```
+
+Drop `-e AUTH_ENABLED=false` to run the container in its production shape, with
+API-key auth on.
 
 ## API Reference
 
@@ -308,6 +321,10 @@ app.get('/og/:slug', async (req, res) => {
 
 ### cURL
 
+Against a keyless local server (`AUTH_ENABLED=false bun run dev`). On an
+auth-enabled instance, add `-H "Authorization: Bearer oge_sk_..."` to the
+`/render` call — see [Run locally](#run-locally).
+
 ```bash
 # Generate an OG image
 curl -X POST http://localhost:3000/render \
@@ -415,6 +432,7 @@ npx tsx src/index.ts
 |----------|---------|-------------|
 | `PORT` | `3000` | Server port |
 | `HOST` | `0.0.0.0` | Bind address |
+| `AUTH_ENABLED` | on | API-key auth on `/render`, `/render/batch`, `/render/from-url`, `/usage`, `/triggers`, `/billing`. On unless set to the exact string `false`. Set `AUTH_ENABLED=false` for keyless local smoke tests only. |
 
 ## Tech Stack
 
