@@ -9,9 +9,9 @@ If you're using Puppeteer, Playwright, or any headless browser to generate OG im
 
 | | Puppeteer / Playwright | OG Engine |
 |---|---|---|
-| **How it works** | Launches full Chrome, loads HTML/CSS, screenshots viewport | Measures text with Pretext, draws directly to Canvas |
+| **How it works** | Launches full Chrome, loads HTML/CSS, screenshots viewport | Measures text with Canvas metrics, draws directly to a bitmap — no browser in the path |
 | **Runtime** | Chrome binary + Xvfb + sandbox + Node.js | Node.js (or Bun) only |
-| **Text rendering** | Full browser layout engine (Blink) | Pretext: Unicode-aware segmentation + Canvas |
+| **Text rendering** | Full browser layout engine (Blink) | Canvas text metrics, drawn straight to the surface |
 | **Output** | Screenshot of browser viewport | Canvas → PNG / WebP |
 | **Languages** | All (full browser) | Latin, CJK and Arabic glyphs via bundled Noto fonts. No emoji font is bundled, so emoji render as `▯`. CJK line breaking is not yet space-free aware — see [what you lose](#what-you-lose) |
 | **Fonts** | System fonts or network fetch | Pre-loaded .ttf files (53 families, zero latency) |
