@@ -4,6 +4,13 @@ import react from '@astrojs/react';
 
 export default defineConfig({
   site: 'https://og-engine.com',
+  // The text-layout deep-dive used to live at /blog/how-pretext-measures-text/,
+  // a slug naming a library this product never depended on (ATY-98 option 2).
+  // The post was rewritten around the real implementation and moved; the old
+  // URL is indexed, so it redirects instead of 404ing.
+  redirects: {
+    '/blog/how-pretext-measures-text': '/blog/how-og-engine-measures-text/',
+  },
   integrations: [
     starlight({
       title: 'OG Engine',
@@ -113,7 +120,7 @@ export default defineConfig({
               featureList: [
                 '~22ms render time (6-30x faster than Puppeteer)',
                 'Zero browser dependencies',
-                '500+ concurrent renders per instance',
+                '250 concurrent OG renders on a 2 GB instance, 150 Story (measured)',
                 'CJK and Arabic glyph support with right-to-left Arabic shaping (no emoji glyphs)',
                 'PNG, WebP and PDF output',
                 '6 image formats (OG, Twitter, Square, LinkedIn, Story, README)',
@@ -190,7 +197,7 @@ export default defineConfig({
           items: [
             { label: 'All Posts', link: '/blog/' },
             { label: 'Why We Built OG Engine', link: '/blog/why-we-built-og-engine/' },
-            { label: 'How Pretext Measures Text', link: '/blog/how-pretext-measures-text/' },
+            { label: 'How OG Engine Measures Text', link: '/blog/how-og-engine-measures-text/' },
             { label: 'Multilingual OG Images', link: '/blog/multilingual-og-images/' },
           ],
         },

@@ -1,0 +1,115 @@
+name: Reset Free Quotas Watchdog
+
+# Why this exists (ATY-271): reset-free-quotas.yml failed on six consecutive
+# scheduled runs (May–Oct 2026, every one HTTP 500) and produced no run at all
+# in November. Nothing watched it, so the first anyone knew was an unrelated
+# audit seven months later. This files a GitHub issue instead.
+#
+# Two triggers, because the two failure shapes are different:
+#  - workflow_run: the reset ran and failed. Alert immediately.
+#  - schedule:     the reset never ran this month. Only a separate job can see
+#                  an absence. Runs on the 2nd, after the observed scheduling
+#                  skew (up to ~15h45m past the 00:05 cron) has had time to land.
+#
+# Honest limit: GitHub can drop this workflow's own schedule the same way it
+# dropped November's reset. It narrows the window from seven months to about
+# one; it does not make the gap impossible.
+
+on:
+  workflow_run:
+    workflows: ['Reset Free Tier Quotas']
+    types: [completed]
+  schedule:
+    - cron: '0 6 2 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    steps:
+      - name: Report a failed or missing monthly reset
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const WORKFLOW = 'reset-free-quotas.yml';
+            const LABEL = 'cron-failure';
+            const TITLE = 'Monthly free-tier quota reset is not healthy';
+            const { owner, repo } = context.repo;
+
+            const runUrl = (id) => `${context.serverUrl}/${owner}/${repo}/actions/runs/${id}`;
+            const diagnosis = [
+              '',
+              'Status codes, from `src/api/admin.ts`:',
+              '',
+              '| Status | Cause | Fix |',
+              '| --- | --- | --- |',
+              '| `500` | `ADMIN_CRON_SECRET` is unset **on the server** | set it as a Fly app secret |',
+              '| `401` | the GitHub secret does not match the server\'s | rotate both to the same value |',
+              '| `000` | host unreachable or request timed out | check the Fly app |',
+              '',
+              'Free-tier quota also resets lazily on read (`src/db/quota.ts`), so users are',
+              'not capped while this is broken — but the sweep is broken and the cron is',
+              'still what purges expired sessions and magic links.',
+            ];
+
+            let body;
+            if (context.eventName === 'workflow_run') {
+              const run = context.payload.workflow_run;
+              body = [
+                `**The monthly reset ran and failed.** Run #${run.run_number} concluded \`${run.conclusion}\`.`,
+                '',
+                `- Run: ${runUrl(run.id)}`,
+                `- Started: ${run.run_started_at}`,
+                ...diagnosis,
+              ].join('\n');
+            } else {
+              const month = new Date().toISOString().slice(0, 7);
+              const runs = await github.rest.actions.listWorkflowRuns({
+                owner,
+                repo,
+                workflow_id: WORKFLOW,
+                per_page: 20,
+              });
+              const thisMonth = runs.data.workflow_runs.filter((r) => r.created_at.startsWith(month));
+              const succeeded = thisMonth.find((r) => r.conclusion === 'success');
+
+              if (succeeded) {
+                core.info(`${WORKFLOW} succeeded in ${month} (run #${succeeded.run_number}) — nothing to report.`);
+                return;
+              }
+
+              body = [
+                thisMonth.length === 0
+                  ? `**No \`${WORKFLOW}\` run exists for ${month}.** GitHub never created one; the schedule did not fire.`
+                  : `**No successful \`${WORKFLOW}\` run in ${month}.** ${thisMonth.length} run(s) exist, none succeeded.`,
+                '',
+                ...thisMonth.map((r) => `- Run #${r.run_number}: \`${r.conclusion}\` — ${runUrl(r.id)}`),
+                '',
+                'Re-run it by hand with `workflow_dispatch` once the cause is fixed.',
+                ...diagnosis,
+              ].join('\n');
+            }
+
+            // One rolling issue, so a repeat failure appends rather than piling up.
+            const open = await github.rest.issues.listForRepo({ owner, repo, state: 'open', labels: LABEL });
+            const existing = open.data.find((i) => i.title === TITLE);
+
+            if (existing) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: existing.number, body });
+              core.setFailed(`Quota reset unhealthy — appended to #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner,
+                repo,
+                title: TITLE,
+                body,
+                labels: [LABEL],
+              });
+              core.setFailed(`Quota reset unhealthy — filed #${created.data.number}`);
+            }

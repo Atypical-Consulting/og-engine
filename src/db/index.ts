@@ -784,8 +784,11 @@ export interface OutputFormatRow {
  *
  * `unattributed_renders` is the narrower, bias-carrying bucket — rows that
  * genuinely cannot tell us anything:
- *   - `empty_payload_renders`: no request body was captured (`{}`), e.g. the
- *     clone/parse in `usageTracking` failed, or the request had no JSON body.
+ *   - `empty_payload_renders`: no request body was captured (`{}`), i.e. a
+ *     handler returned 2xx without publishing a `RenderAudit` (see
+ *     `src/middleware/render-audit.ts`). That is a bug, not a normal state —
+ *     `usageTracking` writes it to stderr when it happens. Rows written before
+ *     ATY-305 are all in this bucket.
  *   - `batch_payload_renders`: `/render/batch` rows, where the format lives
  *     per item under `$.items[*].output.format`, not at the top level.
  * Both currently land in the `png` COALESCE bucket of `renders_by_output_format`,

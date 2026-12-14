@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { type ApiKeyRecord, createWebhook, deleteWebhook, findWebhookById, listWebhooks } from '../db';
 import { renderCard } from '../engine/renderer';
+import { setRenderAudit } from '../middleware/render-audit';
 import { renderSchema } from '../schemas/request';
 
 export const triggersRoute = new Hono();
@@ -135,6 +136,30 @@ triggersRoute.post('/triggers/:id/fire', async (c) => {
     ...(overrides.author ? { author: overrides.author } : {}),
     ...(overrides.tag ? { tag: overrides.tag } : {}),
   };
+
+  // ATY-305 decision: for a trigger fire, `render_history.request_payload` is
+  // the **effective merged config**, not the fire request body.
+  //
+  // The body here is content overrides only — `{"title":"…"}` carries no
+  // format, template or output block, so logging it would say "this render
+  // asked for nothing" about a render whose entire shape was fixed at trigger
+  // creation. The merged `config` is the only object that describes what was
+  // actually rendered, which is what request_payload is read for (card format
+  // in /usage, `$.output.format` in the admin split).
+  //
+  // The trade-off we accept: unlike /render, this payload is post-default for
+  // the saved half, so a trigger created with an explicit `output.format` and
+  // one that inherited the png default are indistinguishable here. Trigger
+  // creation is the place to record that if it ever matters.
+  //
+  // This route is not metered today (src/index.ts wires usageTracking on
+  // /render, /render/batch and /render/from-url only). The audit is published
+  // anyway so that wiring it is a one-line change that logs the truth.
+  setRenderAudit(c, {
+    requestPayload: config,
+    format: config.format ?? 'og',
+    template: config.template ?? 'default',
+  });
 
   // Render
   const result = await renderCard({
