@@ -18,21 +18,35 @@ setInterval(() => {
 export interface RateLimitOptions {
   windowMs: number;
   max: number;
+  /**
+   * Bucket namespace. Counters and windows are shared by every limiter using
+   * the same namespace, and isolated between namespaces. Limiters that enforce
+   * one shared budget (the public render/validate quota) pass the same value on
+   * purpose; limiters with a different window or max MUST NOT share one, or the
+   * first request to arrive decides the window for all of them.
+   *
+   * Defaults to a per-instance id, so an un-namespaced limiter is isolated.
+   */
+  namespace: string;
 }
+
+let instanceSeq = 0;
 
 export function rateLimit(opts?: Partial<RateLimitOptions>) {
   const windowMs = opts?.windowMs ?? Number(process.env.RATE_LIMIT_WINDOW_MS ?? 60_000);
   const max = opts?.max ?? Number(process.env.RATE_LIMIT_MAX ?? 100);
+  const namespace = opts?.namespace ?? `limiter-${++instanceSeq}`;
 
   return async (c: Context, next: Next) => {
     const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? c.req.header('x-real-ip') ?? 'unknown';
 
     const now = Date.now();
-    let entry = store.get(ip);
+    const key = `${namespace}|${ip}`;
+    let entry = store.get(key);
 
     if (!entry || entry.resetAt <= now) {
       entry = { count: 0, resetAt: now + windowMs };
-      store.set(ip, entry);
+      store.set(key, entry);
     }
 
     entry.count++;
