@@ -6,6 +6,30 @@ on:
   pull_request:
     branches: [main, dev]
 
+# One run per ref at a time. A push to `dev` is a production deploy, and
+# fly.toml pins og-engine to a single machine (`min_machines_running = 1`)
+# mounting a single volume (`og_engine_data`) — a Fly volume attaches to one
+# machine at a time. Two merges in quick succession therefore used to run two
+# `flyctl volumes snapshots create` calls and two `flyctl deploy` calls against
+# that one machine and that one volume, with nothing serializing them (ATY-307).
+#
+# cancel-in-progress is FALSE for `push` on purpose — do not "optimize" it to
+# true. The deploy job snapshots the data volume and only then deploys, because
+# the release converges the schema on a volume the image does not own. Cancelling
+# a run that is already in that sequence lands it between the snapshot and the
+# deploy, or part-way through the image release: a restore point taken for a
+# deploy that never happened, or a half-released machine. Queueing is strictly
+# cheaper than either. The ref is in the group key, so `main` and `dev` queue
+# independently.
+#
+# Only pull_request runs are cancellable. Those refs (`refs/pull/N/merge`) never
+# satisfy the `github.ref == 'refs/heads/dev' && github.event_name == 'push'`
+# gate on deploy or publish-sdk, so a cancelled PR run can only ever abort
+# lint/type-check/test, docs and the Trivy scan — none of which touch Fly.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     name: Lint, Type-check & Test
