@@ -1,8 +1,9 @@
-import { Hono } from 'hono';
+import { type Context, Hono } from 'hono';
 import { z } from 'zod';
 import { attributeSignup } from '../analytics/attribution';
 import { provisionFreeAccount } from '../auth/provision';
 import { analyticsEnabled } from '../middleware/analytics';
+import { type RateLimitInfo, rateLimit } from '../middleware/rate-limit';
 import { emailField } from '../utils/email';
 import { escapeHtml } from '../utils/html';
 
@@ -82,6 +83,52 @@ signupRoute.get('/signup', (c) => c.html(signupForm(), 200));
 // duplicate the page so there is exactly one canonical signup URL to measure.
 signupRoute.get('/register', (c) => c.redirect('/signup', 301));
 signupRoute.get('/sign-up', (c) => c.redirect('/signup', 301));
+
+// ─── POST /signup rate limit ────────────────────────────────
+
+/**
+ * Same vector and same numbers as `/auth/register` and `/auth/send-link`
+ * (ATY-69): an unauthenticated endpoint that writes a `users` row and mints an
+ * API key. 20/hour/IP is deliberately loose — a whole office can share one
+ * address — but it bounds a script walking a list of addresses.
+ *
+ * It lives here rather than in `src/index.ts` for two reasons. A path-wide
+ * `app.use('/signup', …)` would also count `GET /signup` page views, so twenty
+ * refreshes of the form would lock a real developer out of signing up — worse
+ * than no limit at all. And the 429 has to render the page, which means it
+ * needs `signupForm()`.
+ */
+const SIGNUP_RATE_LIMIT = { windowMs: 3_600_000, max: 20 };
+
+/** `14:32 UTC — 37 minutes from now`, so the error can state the real reset. */
+function describeReset(info: RateLimitInfo): string {
+  const clock = `${new Date(info.resetAt).toISOString().slice(11, 16)} UTC`;
+  const minutes = Math.ceil(info.retryAfterMs / 60_000);
+  return minutes < 2 ? `${clock} — less than two minutes from now` : `${clock} — ${minutes} minutes from now`;
+}
+
+/**
+ * An HTML form gets the page back, not the JSON error body the API returns.
+ * States the real limit and the real reset time: no "try again later", and no
+ * invented urgency.
+ */
+function rateLimitedPage(c: Context, info: RateLimitInfo) {
+  return c.html(
+    page(
+      'Too many signups from this network',
+      `    <h2>Too many signups from this network</h2>
+    <p>We allow ${info.max} signups an hour per IP address, and this one has used all ${info.max}. No account was created and no email was sent.</p>
+    <p style="margin-top:16px;">The limit lifts at <strong>${escapeHtml(describeReset(info))}</strong>. Submitting again before then returns this page.</p>
+    <p class="fineprint">An office, a VPN or a mobile carrier puts many people behind one address, so you can hit this without having signed up even once. If that is you, email <a href="mailto:support@og-engine.com">support@og-engine.com</a> and we will create the key by hand.</p>
+    <p style="margin-top:24px;">Already have an account? <a href="/auth/login">Log in</a></p>`,
+    ),
+    429,
+  );
+}
+
+// Registered as its own POST-only handler ahead of the real one, so `GET
+// /signup` never touches the counter.
+signupRoute.post('/signup', rateLimit({ ...SIGNUP_RATE_LIMIT, routeKey: 'signup', onLimit: rateLimitedPage }));
 
 // ─── POST /signup ───────────────────────────────────────────
 
