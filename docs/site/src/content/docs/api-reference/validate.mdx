@@ -22,9 +22,24 @@ POST https://og-engine.com/validate
 | `font` | string | No | `"Outfit"` | Font family to use for measurement |
 | `titleSize` | number | No | `48` | Title font size in pixels (28–72) |
 | `descSize` | number | No | `22` | Description font size in pixels (14–32) |
-| `maxTitleLines` | number | No | `3` | Maximum lines before title overflows |
-| `maxDescLines` | number | No | `4` | Maximum lines before description overflows |
+| `maxTitleLines` | number | No | the format's limit | Maximum lines before title overflows |
+| `maxDescLines` | number | No | the format's limit | Maximum lines before description overflows |
 | `autoFit` | boolean | No | `false` | Auto-find optimal font sizes that prevent overflow |
+
+### Default line limits per format
+
+Omit `maxTitleLines` / `maxDescLines` and each format uses its own limit — there is no single default:
+
+| `format` | `maxTitleLines` | `maxDescLines` |
+|---|---|---|
+| `og` | 3 | 4 |
+| `twitter` | 3 | 4 |
+| `square` | 4 | 5 |
+| `linkedin` | 3 | 4 |
+| `story` | 5 | 6 |
+| `readme` | 2 | 3 |
+
+The `title.maxLines` and `description.maxLines` fields in the response always tell you which limit was applied.
 
 ## Example Request
 
@@ -68,10 +83,11 @@ curl -X POST https://og-engine.com/validate \
 | `fits` | boolean | `true` if both title and description are within limits |
 | `format` | string | The format the measurement was taken against — echoed so an omitted `format` is unambiguous |
 | `title.lines` | number | Number of lines the title wraps to |
-| `title.maxLines` | number | Maximum lines allowed (from request or default) |
+| `title.maxLines` | number | Maximum lines allowed — your `maxTitleLines`, or the format's limit |
 | `title.overflow` | boolean | `true` if `lines > maxLines` |
+| `description` | object | **Omitted entirely** when the request carried no `description` |
 | `description.lines` | number | Number of lines the description wraps to |
-| `description.maxLines` | number | Maximum lines allowed |
+| `description.maxLines` | number | Maximum lines allowed — your `maxDescLines`, or the format's limit |
 | `description.overflow` | boolean | `true` if `lines > maxLines` |
 | `computeTimeMs` | number | Time taken to measure the text in milliseconds |
 

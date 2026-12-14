@@ -18,6 +18,13 @@ function unionMembers(typeName: string): string[] {
   return [...match[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
 }
 
+/** Extracts the member list of an exported interface from the SDK source. */
+function interfaceBody(typeName: string): string {
+  const match = sdkSource.match(new RegExp(`export interface ${typeName} \\{([\\s\\S]*?)\\n\\}`));
+  if (!match) throw new Error(`Could not find "export interface ${typeName}" in sdk/index.ts`);
+  return match[1];
+}
+
 // ATY-62 item 4: the SDK's ImageFormat was missing 'readme' and TemplateName was
 // missing nine templates, so the published types silently rejected valid requests.
 describe('SDK types stay in sync with the server', () => {
@@ -27,5 +34,13 @@ describe('SDK types stay in sync with the server', () => {
 
   it('TemplateName lists exactly the server templates', () => {
     expect(unionMembers('TemplateName').sort()).toEqual([...TEMPLATE_NAMES].sort());
+  });
+
+  // ATY-293: `/validate` omits `description` entirely when the request carried
+  // none — which, since format defaults to `og`, is the minimum viable call.
+  // Typed non-optional, `result.description.lines` type-checked clean and threw
+  // "Cannot read properties of undefined" at runtime on exactly that call.
+  it('ValidateResult.description is optional, because the server omits it', () => {
+    expect(interfaceBody('ValidateResult')).toMatch(/^\s*description\?: \{/m);
   });
 });

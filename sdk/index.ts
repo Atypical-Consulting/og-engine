@@ -113,7 +113,12 @@ export interface ValidateResult {
   /** The format the measurement was taken against, including the `og` default. */
   format: ImageFormat;
   title: { lines: number; maxLines: number; overflow: boolean };
-  description: { lines: number; maxLines: number; overflow: boolean };
+  /**
+   * Absent when the request carried no `description`: there is nothing to
+   * measure, so the server omits the key rather than reporting zero lines.
+   * Narrow it before reading (`result.description?.overflow`).
+   */
+  description?: { lines: number; maxLines: number; overflow: boolean };
   computeTimeMs: number;
 }
 
