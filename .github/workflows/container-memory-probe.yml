@@ -117,11 +117,18 @@ jobs:
           mkdir -p out
           slug="$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '-')"
           echo "slug=$slug" >> "$GITHUB_ENV"
+          # The probe exits non-zero when a phase did not render what it claims.
+          # Stamp the sha anyway: the report needs the artifact to say which ref
+          # produced the void measurement, then re-raise so the job is red.
+          probe_rc=0
           bash harness/scripts/probe-container-memory.sh \
-            og-engine:mem "out/mem-$slug.json" "$REF"
-          jq --arg sha "$(git -C image-src rev-parse HEAD)" \
-             '. + {sha: $sha}' "out/mem-$slug.json" > "out/mem-$slug.tmp"
-          mv "out/mem-$slug.tmp" "out/mem-$slug.json"
+            og-engine:mem "out/mem-$slug.json" "$REF" || probe_rc=$?
+          if [ -s "out/mem-$slug.json" ]; then
+            jq --arg sha "$(git -C image-src rev-parse HEAD)" \
+               '. + {sha: $sha}' "out/mem-$slug.json" > "out/mem-$slug.tmp"
+            mv "out/mem-$slug.tmp" "out/mem-$slug.json"
+          fi
+          exit "$probe_rc"
 
       - name: Upload the measurement
         uses: actions/upload-artifact@v7
@@ -180,6 +187,21 @@ jobs:
             "",
             "Judged against **\($limit) MB**, `fly.toml` `[[vm]]`.",
             "",
+            # A phase whose requests did not return 200 did not render the load
+            # the column claims. Say so at the top, not in a footnote.
+            (if any(.[]; (.render_failures // 0) > 0) then
+              ("> [!WARNING]",
+               "> **This measurement is void.** A render phase did not return 200 for every",
+               "> request, so the figures below describe less load than they claim.",
+               # A bare blank line here would close the alert block and drop the
+               # list out of it; every line inside has to start with `>`.
+               ">",
+               (.[] | select((.render_failures // 0) > 0) |
+                 "> - `\(.label)`: \(.event_failures) of \(.event_renders) event, " +
+                 "\(.sustained_failures) of \(.sustained_renders) og, " +
+                 "\(.story_failures) of \(.story_renders) story renders failed."),
+               "")
+            else empty end),
             "| Ref | Boot RSS | Warm floor | After \(.[0].event_renders) event renders | Sustained peak (\(.[0].sustained_renders) renders) | Settled | Boot time |",
             "|---|---|---|---|---|---|---|",
             (.[] |
@@ -216,14 +238,19 @@ jobs:
             "### Verdict",
             "",
             (.[] |
+              if (.render_failures // 0) > 0 then
+                "- `\(.label)` — **no verdict**: \(.render_failures) render(s) failed, so nothing here was measured under the stated load."
+              else
               "- `\(.label)` — warm floor \(if .floor_mb > ($limit * 0.6) then "**over**" else "under" end) 60% of \($limit) MB; " +
               "sustained peak \(if .peak_mb > $limit then "**over the machine**" else "under the machine" end); " +
               "story peak \(if .story_peak_mb > $limit then "**over the machine**" else "under the machine" end); " +
-              "boot \(.boot_ms) ms vs the \(.boot_grace_ms) ms health grace period \(if .boot_ms > .boot_grace_ms then "— **over**" else "— ok" end)."),
+              "boot \(.boot_ms) ms vs the \(.boot_grace_ms) ms health grace period \(if .boot_ms > .boot_grace_ms then "— **over**" else "— ok" end)."
+              end),
             "",
             "<sub>Each request carries a unique title so the image cache cannot serve it",
-            "without rendering. `AUTH_ENABLED=false` so the probe needs no API key;",
-            "nothing about memory depends on it.</sub>",
+            "without rendering. `AUTH_ENABLED=false` so the probe needs no API key, and",
+            "`RATE_LIMIT_MAX` is raised so the 100-per-minute limiter on `/render` cannot",
+            "turn a render phase into 429s; neither changes what the renderer allocates.</sub>",
             "",
             "<sub>Kernel: \(.[0].kernel) · Bun \(.[0].bun) · produced by",
             "`.github/workflows/container-memory-probe.yml`</sub>"

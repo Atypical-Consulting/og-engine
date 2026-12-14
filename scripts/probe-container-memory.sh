@@ -24,6 +24,20 @@
 # (IMAGE_CACHE_MAX = 1000) serves a repeated payload from memory without
 # rendering, which would measure the cache instead of the renderer.
 #
+# Two things the first version of this probe got wrong, both of which silently
+# turned renders into no-ops:
+#
+#   1. `/render` is rate limited (src/index.ts mounts `rateLimit()`, default
+#      RATE_LIMIT_MAX=100 per 60s per IP). Every request here arrives with no
+#      `x-forwarded-for`, so they all share the `unknown` bucket and everything
+#      past the first 100 in a window got a 429. The probe is measuring the
+#      renderer, not the limiter, so the limit is raised out of the way.
+#   2. A failing `curl -f` wrote nothing, and `wc -c` then counted the *previous*
+#      render's leftover bytes — so a phase that rendered nothing still reported
+#      plausible output. Every request's HTTP status is now checked, failures
+#      are counted per phase, and a phase that did not render what it claims
+#      fails the job instead of publishing a number.
+#
 # Usage: scripts/probe-container-memory.sh <image-tag> <output.json> [label]
 set -euo pipefail
 
@@ -39,9 +53,15 @@ IDLE_SETTLE_S="${IDLE_SETTLE_S:-3}"
 POST_LOAD_SETTLE_S="${POST_LOAD_SETTLE_S:-5}"
 MACHINE_MB="${MACHINE_MB:-512}"
 BOOT_GRACE_MS="${BOOT_GRACE_MS:-5000}"
+# High enough that the limiter never fires during a phase. Not "disabled":
+# the middleware is still mounted and still on the request path, so its own
+# per-IP Map still grows exactly as it does in production.
+PROBE_RATE_LIMIT_MAX="${PROBE_RATE_LIMIT_MAX:-1000000}"
 
 CONTAINER="og-mem-probe-$$"
 WORK="$(mktemp -d)"
+FAILLOG="$WORK/failures.log"
+: > "$FAILLOG"
 
 cleanup() {
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
@@ -89,15 +109,54 @@ read_mem() {
 mb() { awk -v kb="$1" 'BEGIN { printf "%.1f", kb / 1024 }'; }
 
 # One render, unique payload, body discarded except for its size.
-render() { # <template> <json-body> -> bytes written
-  curl -fsS --max-time 30 -X POST "http://localhost:$PORT/render" \
+#
+# Reports the status code rather than relying on `curl -f` + `set -e`. Inside a
+# command substitution bash does not abort the function on the failing curl, so
+# the old version fell through to `wc -c` on a stale file and reported the
+# previous render's size as this one's. Truncating first and gating on 200
+# means a phase can no longer invent output it never produced.
+#
+# Failures are appended to a file rather than held in a variable for the same
+# reason the original bug existed: `n="$(render ...)"` runs the function in a
+# subshell, so an incremented counter dies with it. One line per failure.
+render_failures() { wc -l < "$FAILLOG" | tr -d ' '; }
+
+render() { # <json-body> -> bytes written, 0 on failure
+  local code
+  : > "$WORK/render.bin"
+  code="$(curl -sS --max-time 30 -o "$WORK/render.bin" -w '%{http_code}' \
+    -X POST "http://localhost:$PORT/render" \
     -H 'Content-Type: application/json' \
-    -d "$2" --output "$WORK/render.bin"
+    --data-binary "$1" 2>>"$WORK/curl.err" || printf '000')"
+  if [ "$code" != "200" ]; then
+    printf '%s\n' "$code" >> "$FAILLOG"
+    # Only the first few, so a fully-failing phase cannot bury the log.
+    if [ "$(render_failures)" -le 3 ]; then
+      say "::error::$LABEL: POST /render returned $code: $(head -c 200 "$WORK/render.bin" | tr -d '\n')"
+    fi
+    printf '0'
+    return 0
+  fi
   wc -c < "$WORK/render.bin" | tr -d ' '
 }
 
+# Fails the probe rather than publishing a phase that did not render.
+phase_check() { # <phase> <expected> <failures-before> <bytes> -> failures in phase
+  local phase="$1" expected="$2" before="$3" bytes="$4"
+  local failed=$(( $(render_failures) - before ))
+  if [ "$failed" -gt 0 ]; then
+    say "::error::$LABEL: $phase — $failed of $expected renders failed; this phase's memory figures are not usable"
+  else
+    say "=== $LABEL: $phase — $expected/$expected rendered, $(awk -v b="$bytes" -v n="$expected" 'BEGIN { printf "%.0f", b / n }') bytes each"
+  fi
+  printf '%s' "$failed"
+}
+
 say "=== $LABEL: starting $IMAGE"
-docker run -d --name "$CONTAINER" -p "$PORT:3000" -e AUTH_ENABLED=false "$IMAGE" >/dev/null
+docker run -d --name "$CONTAINER" -p "$PORT:3000" \
+  -e AUTH_ENABLED=false \
+  -e "RATE_LIMIT_MAX=$PROBE_RATE_LIMIT_MAX" \
+  "$IMAGE" >/dev/null
 
 # Boot time: container start -> first successful GET /health. Includes the
 # container runtime's own init, which Fly pays too, and is the figure to
@@ -131,8 +190,9 @@ say "=== $LABEL: boot RSS $(mb "$boot_rss") MB, warm floor $(mb "$floor_rss") MB
 # Load phase 1 — the documented `event` gallery payload, the card that carries
 # the emoji this image bundles a 25 MB font for.
 event_bytes=0
+event_fail_before="$(render_failures)"
 for i in $(seq 1 "$EVENT_RENDERS"); do
-  n="$(render event "{
+  n="$(render "{
     \"format\": \"og\",
     \"template\": \"event\",
     \"title\": \"TypeScript Conf 2026 — probe $i\",
@@ -147,6 +207,7 @@ for i in $(seq 1 "$EVENT_RENDERS"); do
   }")"
   event_bytes=$((event_bytes + n))
 done
+event_failures="$(phase_check "event x$EVENT_RENDERS" "$EVENT_RENDERS" "$event_fail_before" "$event_bytes")"
 read -r event_rss event_sum event_hwm event_n event_name <<<"$(read_mem)"
 say "=== $LABEL: after $EVENT_RENDERS event renders, RSS $(mb "$event_rss") MB, peak $(mb "$event_hwm") MB"
 
@@ -154,14 +215,16 @@ say "=== $LABEL: after $EVENT_RENDERS event renders, RSS $(mb "$event_rss") MB, 
 # Outfit)", same render count, so the Linux peak is comparable to the macOS
 # peak it is meant to replace.
 sustained_bytes=0
+sustained_fail_before="$(render_failures)"
 for i in $(seq 1 "$SUSTAINED_RENDERS"); do
-  n="$(render default "{
+  n="$(render "{
     \"format\": \"og\",
     \"template\": \"default\",
     \"title\": \"Sustained render $i\"
   }")"
   sustained_bytes=$((sustained_bytes + n))
 done
+sustained_failures="$(phase_check "og x$SUSTAINED_RENDERS" "$SUSTAINED_RENDERS" "$sustained_fail_before" "$sustained_bytes")"
 read -r peak_rss peak_sum peak_hwm peak_n peak_name <<<"$(read_mem)"
 
 sleep "$POST_LOAD_SETTLE_S"
@@ -181,14 +244,16 @@ say "=== $LABEL: sustained peak $(mb "$peak_hwm") MB, settled $(mb "$settled_rss
 # construction >= the OG peak. What Story costs on top of OG is the delta
 # between the two, which is why both are reported rather than just the larger.
 story_bytes=0
+story_fail_before="$(render_failures)"
 for i in $(seq 1 "$STORY_RENDERS"); do
-  n="$(render story "{
+  n="$(render "{
     \"format\": \"story\",
     \"template\": \"default\",
     \"title\": \"Sustained story render $i\"
   }")"
   story_bytes=$((story_bytes + n))
 done
+story_failures="$(phase_check "story x$STORY_RENDERS" "$STORY_RENDERS" "$story_fail_before" "$story_bytes")"
 read -r story_rss story_sum story_hwm story_n story_name <<<"$(read_mem)"
 
 sleep "$POST_LOAD_SETTLE_S"
@@ -234,6 +299,9 @@ jq -n \
   --argjson fonts_files "$fonts_files" \
   --argjson fonts_bytes "$fonts_bytes" \
   --argjson image_bytes "$image_bytes" \
+  --argjson event_failures "$event_failures" \
+  --argjson sustained_failures "$sustained_failures" \
+  --argjson story_failures "$story_failures" \
   '{
      label: $label, image: $image, kernel: $kernel, bun: $bun,
      oom_killed: ($oom == "true"),
@@ -253,8 +321,21 @@ jq -n \
      story_renders: $story_renders,
      event_bytes: $event_bytes, sustained_bytes: $sustained_bytes,
      story_bytes: $story_bytes,
+     event_failures: $event_failures,
+     sustained_failures: $sustained_failures,
+     story_failures: $story_failures,
+     render_failures: ($event_failures + $sustained_failures + $story_failures),
      fonts_families: $fonts_families, fonts_files: $fonts_files,
      fonts_bytes: $fonts_bytes, image_bytes: $image_bytes
    }' > "$OUT"
 
 cat "$OUT" >&2
+
+# Written first on purpose: the report job needs the artifact to say *why* the
+# measurement is void, so the failure is reported rather than just absent.
+total_failures="$(render_failures)"
+if [ "$total_failures" -gt 0 ]; then
+  say "::error::$LABEL: $total_failures render(s) failed — the memory figures above are not a measurement of the load they claim"
+  say "status codes: $(sort "$FAILLOG" | uniq -c | tr '\n' ' ')"
+  exit 1
+fi
