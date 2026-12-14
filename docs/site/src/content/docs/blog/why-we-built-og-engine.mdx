@@ -75,8 +75,11 @@ Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates
 | Render | ~130ms (warm) / ~660ms (cold) | ~22ms |
 | Memory | ~200–500MB | ~10MB |
 | Concurrency | 5–10/instance | 500+/instance |
-| Cold start | 2–5s | ~50ms |
 | Infrastructure | Chrome + Xvfb | Node.js |
+
+There is no cold-start row because we do not measure process start-up separately for
+either side. What Puppeteer's browser launch costs is already inside the ~660ms cold
+render above.
 
 At 50,000 images/month, OG Engine Pro costs €39/mo and requires zero infrastructure management. Self-hosting runs on a $5/month container.
 
