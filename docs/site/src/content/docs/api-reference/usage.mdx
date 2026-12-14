@@ -1,9 +1,11 @@
 ---
 title: GET /usage
-description: Check your current quota usage, plan, and reset date.
+description: Check your current plan, monthly render quota, and per-endpoint usage breakdown.
 ---
 
 Returns the current quota usage for your API key. This endpoint does not count as a render — calling it will never consume quota.
+
+This is the **only** place that reports your monthly render quota. No response header carries it — the `X-RateLimit-*` headers track the per-IP request rate limit instead, which is a separate counter. See [Error Handling](/guides/error-handling/) for the distinction.
 
 ```
 GET https://og-engine.com/usage
@@ -23,10 +25,23 @@ curl https://og-engine.com/usage \
 ```json
 {
   "plan": "free",
-  "limit": 500,
-  "used": 142,
-  "remaining": 358,
-  "resetAt": "2026-05-01T00:00:00Z"
+  "quota": {
+    "limit": 500,
+    "used": 142,
+    "remaining": 358,
+    "periodStart": "2026-12-01T00:00:00.000Z"
+  },
+  "usage": {
+    "total": 142,
+    "byEndpoint": {
+      "/render": 130,
+      "/render/batch": 12
+    },
+    "byFormat": {
+      "og": 118,
+      "twitter": 24
+    }
+  }
 }
 ```
 
@@ -35,12 +50,17 @@ curl https://og-engine.com/usage \
 | Field | Type | Description |
 |---|---|---|
 | `plan` | string | Current plan: `free`, `starter`, `pro`, or `scale` |
-| `limit` | number | Total monthly render quota |
-| `used` | number | Renders consumed this billing cycle |
-| `remaining` | number | Renders remaining (`limit - used`) |
-| `resetAt` | string | ISO 8601 timestamp of next quota reset |
+| `quota.limit` | number | Total monthly render quota for your plan |
+| `quota.used` | number | Renders consumed in the current period |
+| `quota.remaining` | number | Renders remaining (`limit - used`, floored at `0`) |
+| `quota.periodStart` | string | ISO 8601 timestamp of when the current quota period **began** |
+| `usage.total` | number | Total recorded renders in your history |
+| `usage.byEndpoint` | object | Render counts keyed by endpoint path |
+| `usage.byFormat` | object | Render counts keyed by output format |
 
-For paid plans, `resetAt` is the next billing cycle anniversary. For the free plan, it is the 1st of the next month at 00:00 UTC.
+`quota.periodStart` is the start of the current period, not a reset time — it is stamped when the counter resets. The response does not carry a reset timestamp. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:00 UTC.
+
+`usage.byEndpoint` and `usage.byFormat` are computed from your full render history, so `usage.total` can exceed `quota.used` once a period has rolled over. Use `quota.*` for anything that needs to know how much capacity is left.
 
 ## Error Responses
 
@@ -51,11 +71,14 @@ For paid plans, `resetAt` is the next billing cycle anniversary. For the free pl
 ## SDK Example
 
 ```typescript
-const { plan, used, remaining, resetAt } = await og.usage()
+const { plan, quota } = await og.usage()
 
 console.log(`Plan: ${plan}`)
-console.log(`Used: ${used} / ${used + remaining} renders`)
-console.log(`Resets: ${new Date(resetAt).toLocaleDateString()}`)
+console.log(`Used: ${quota.used} / ${quota.limit} renders`)
+
+if (quota.remaining < quota.limit * 0.1) {
+  console.warn(`Only ${quota.remaining} renders left this period`)
+}
 ```
 
 ## Next Steps
