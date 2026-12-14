@@ -67,6 +67,47 @@ describe('authMiddleware', () => {
     const body = await res.json();
     expect(body.error).toBe('quota_exceeded');
   });
+
+  // ATY-271: six consecutive reset-free-quotas.yml failures plus a skipped
+  // November meant free users who hit their cap stayed capped for months. The
+  // quota check now rolls a free user into the current month first, so a stale
+  // period can no longer lock a developer out of the product.
+  it('admits a free user whose quota was exhausted in an earlier month', async () => {
+    const user = createUser('stale-period@example.com');
+    const record = createApiKey(user.id);
+    const { getDb } = await import('../../src/db');
+    getDb()
+      .prepare('UPDATE users SET calls_used = calls_limit, period_start = ? WHERE id = ?')
+      .run('2026-05-01T04:09:01.000Z', user.id);
+
+    const app = createApp();
+    const res = await app.request('/protected', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+
+    expect(res.status).toBe(200);
+    const refreshed = getDb().prepare('SELECT calls_used FROM users WHERE id = ?').get(user.id) as {
+      calls_used: number;
+    };
+    expect(refreshed.calls_used).toBe(0);
+  });
+
+  it('still rejects a paid user who is over quota with a stale period', async () => {
+    const user = createUser('stale-paid@example.com');
+    updatePlan(user.id, 'pro');
+    const record = createApiKey(user.id);
+    const { getDb } = await import('../../src/db');
+    getDb()
+      .prepare('UPDATE users SET calls_used = calls_limit, period_start = ? WHERE id = ?')
+      .run('2026-05-01T04:09:01.000Z', user.id);
+
+    const app = createApp();
+    const res = await app.request('/protected', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+
+    expect(res.status).toBe(429);
+  });
 });
 
 describe('optionalAuthMiddleware', () => {

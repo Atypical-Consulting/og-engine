@@ -198,27 +198,52 @@ The response deliberately contains **no** `apiKey`, `plan`, or `limit`. `/auth/r
 
 ### 429 Too Many Requests
 
-Two distinct errors share this status. `rate_limited` is your monthly render quota; `rate_limit_exceeded` is a short-window per-IP request limit.
+Three distinct errors share this status, and they are not interchangeable. `quota_exceeded` is your monthly render quota. `rate_limit_exceeded` is a short-window per-IP request limit. `rate_limited` is the login-link throttle, and never appears on a render endpoint.
 
-#### `rate_limited`
+#### `quota_exceeded`
 
 Your plan's monthly render quota has been exhausted.
 
 ```json
 {
-  "error": "rate_limited",
-  "message": "Monthly render quota exceeded. Resets at next billing cycle.",
+  "error": "quota_exceeded",
+  "message": "Monthly render quota exceeded. Upgrade your plan or wait for reset.",
   "details": {
     "limit": 500,
     "used": 500,
-    "resetAt": "2026-05-15T00:00:00Z",
+    "plan": "free",
+    "periodStart": "2026-12-01T00:05:12.004Z",
     "upgradeUrl": "https://og-engine.com/pricing"
   },
-  "docs": "https://og-engine.com/api-reference/errors#rate_limited"
+  "docs": "https://og-engine.com/api-reference/errors#quota_exceeded"
 }
 ```
 
-**Fix:** Wait for the quota to reset at the timestamp in `details.resetAt`, or [upgrade your plan](/pricing/). Remember that `/validate` is always free and does not count toward your quota.
+| Field | Meaning |
+|---|---|
+| `details.limit` | Renders included in your plan for one monthly period |
+| `details.used` | Renders metered so far in the current period |
+| `details.plan` | Plan in force — `free`, `starter`, `pro` or `scale` |
+| `details.periodStart` | ISO 8601 timestamp of when the **current** period began — not when it resets |
+| `details.upgradeUrl` | Where to change plan |
+
+**Fix:** [Upgrade your plan](/pricing/), or wait for the period to roll over. The payload reports `periodStart`, the beginning of the current period — it carries **no** reset timestamp, so do not try to read one out of the response. Paid plans reset when Stripe settles the next invoice, on your subscription's billing anniversary; free plans reset on the 1st of each month at 00:05 UTC. Remember that `/validate` is always free and does not count toward your quota.
+
+Branch on `error`, never on the status code alone — all three 429s below would otherwise collapse into one case:
+
+```typescript
+if (res.status === 429) {
+  const body = await res.json()
+
+  if (body.error === 'quota_exceeded') {
+    // Out of renders for this period. Retrying will not help; upgrade or wait.
+    console.error(`${body.details.used}/${body.details.limit} used on the ${body.details.plan} plan`)
+  } else if (body.error === 'rate_limit_exceeded') {
+    // Sending too fast. Back off and retry.
+    await new Promise((r) => setTimeout(r, body.retryAfterMs))
+  }
+}
+```
 
 ---
 
@@ -241,6 +266,23 @@ Too many requests from your IP address inside the middleware's time window. This
 | `/render`, `/render/batch`, `/render/from-url`, `/validate` | 100 per minute per IP (default) |
 
 **Fix:** Wait `retryAfterMs` milliseconds and retry. The `X-RateLimit-Reset` header carries the Unix timestamp when the window rolls over.
+
+---
+
+#### `rate_limited`
+
+The login-link throttle on `POST /auth/send-link`. This is **not** a render error — it never appears on `/render`, `/render/batch`, `/render/from-url` or `/validate`. If you are looking for the monthly render quota, you want [`quota_exceeded`](#quota_exceeded) above.
+
+```json
+{
+  "error": "rate_limited",
+  "message": "Too many login requests. Please wait a few minutes."
+}
+```
+
+The limit is 3 login links per email address per 10 minutes. Unlike every other error on this page, this payload has no `details` and no `docs` field. It is only returned when you send `Content-Type: application/json`; the browser form flow redirects back to the login page with the message in the query string instead.
+
+**Fix:** Wait a few minutes before requesting another link. Any link you were already sent remains valid, so check your inbox before asking for a new one.
 
 ---
 
@@ -274,7 +316,7 @@ These headers describe the **request rate limit**, not your monthly render quota
 
 These are two separate limits. The headers above track how fast you are calling the API. Your monthly render quota is a different counter: it is keyed to your account, while these headers are keyed to your IP address. No response header reports quota, and no header value changes when you upgrade your plan.
 
-**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:00 UTC.
+**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:05 UTC.
 
 ## Next Steps
 

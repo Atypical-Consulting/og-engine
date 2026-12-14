@@ -1,0 +1,226 @@
+---
+title: How OG Engine Measures Text Without a Browser
+description: How to measure and wrap text server-side without headless Chrome — Canvas measureText, Intl.Segmenter word breaking, kinsoku rules, and an LRU layout cache. With the runnable code.
+head:
+  - tag: script
+    attrs:
+      type: application/ld+json
+    content: |
+      {
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "headline": "How OG Engine Measures Text Without a Browser",
+        "description": "How to measure and wrap text server-side without headless Chrome — Canvas measureText, Intl.Segmenter word breaking, kinsoku rules, and an LRU layout cache.",
+        "author": {
+          "@type": "Organization",
+          "name": "OG Engine",
+          "url": "https://og-engine.com"
+        },
+        "publisher": {
+          "@type": "Organization",
+          "name": "OG Engine",
+          "url": "https://og-engine.com",
+          "logo": {
+            "@type": "ImageObject",
+            "url": "https://og-engine.com/og-image.svg"
+          }
+        },
+        "datePublished": "2026-04-01",
+        "dateModified": "2026-12-14",
+        "image": "https://og-engine.com/og-image.svg",
+        "mainEntityOfPage": "https://og-engine.com/blog/how-og-engine-measures-text/"
+      }
+---
+
+You do not need a browser to answer *"how many lines does this string occupy at 48px in Outfit?"*. You need two things that ship with any modern server runtime: a Canvas `measureText` implementation for glyph widths, and `Intl.Segmenter` for word boundaries. That is the whole of OG Engine's text layout — 252 lines across [`src/engine/text-measure.ts`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/text-measure.ts) and [`src/engine/line-break.ts`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/line-break.ts), no Chrome, no DOM, no layout tree.
+
+This post is the walkthrough, with a 35-line version you can run right now.
+
+## What text layout actually requires
+
+To place a title on a card you need four facts:
+
+1. **Where the lines break** — which tokens go on which line, given a maximum width
+2. **How wide each line is** — to centre or right-align it
+3. **How many lines there are** — to detect overflow before you render
+4. **The content of each line** — to draw them at the right Y positions
+
+In a browser all four fall out of the CSS layout engine, which is why people reach for Puppeteer. Computed directly from font metrics they are a greedy loop over measured tokens.
+
+## Step 1: widths come from `measureText`
+
+OG Engine keeps one 1×1 canvas for the whole process and uses its 2D context purely as a measuring device — nothing is ever drawn on it:
+
+```typescript
+// src/engine/text-measure.ts
+const measureCanvas = createCanvas(1, 1);
+const measureCtx = measureCanvas.getContext('2d');
+
+measureCtx.font = font;              // e.g. '800 48px Outfit'
+const width = measureCtx.measureText(text).width;
+```
+
+`@napi-rs/canvas` backs this with Skia, the same rasteriser Chrome uses, so the width you measure is the width you will later draw. That property is the reason the `/validate` endpoint can tell you a title overflows without rendering anything.
+
+## Step 2: break opportunities come from `Intl.Segmenter`
+
+Latin text breaks on whitespace. That assumption holds until the first Japanese title arrives: Japanese and Chinese put no spaces between characters, so `split(/\s+/)` yields one unbreakable token and the text never wraps at all.
+
+So the tokenizer has two paths. Latin-only text keeps the whitespace split. Text containing a space-free script goes through `Intl.Segmenter` with `granularity: 'word'`, which Bun backs with full ICU — and ICU's dictionary segmentation gives real word boundaries for Han, Kana, Thai, Lao, Khmer and Burmese.
+
+Here is the whole idea, standalone and runnable:
+
+```typescript
+// wrap.ts — bun add @napi-rs/canvas, then: bun run wrap.ts
+import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
+
+GlobalFonts.registerFromPath('./fonts/outfit-extrabold.ttf', 'Outfit');
+
+const ctx = createCanvas(1, 1).getContext('2d');
+const words = new Intl.Segmenter(undefined, { granularity: 'word' });
+
+/** Greedy wrap. Returns one string per rendered line. */
+function wrap(text: string, font: string, maxWidth: number): string[] {
+  ctx.font = font;
+  const lines: string[] = [];
+  let cur = '';
+  let sep = '';
+
+  for (const { segment } of words.segment(text)) {
+    // Whitespace is not a token: it is the separator the next token carries,
+    // and it disappears when the line breaks there.
+    if (!segment.trim()) {
+      sep += segment;
+      continue;
+    }
+
+    const candidate = cur + sep + segment;
+    if (cur && ctx.measureText(candidate).width > maxWidth) {
+      lines.push(cur);
+      cur = segment;
+    } else {
+      cur = candidate;
+    }
+    sep = '';
+  }
+
+  if (cur) lines.push(cur);
+  return lines;
+}
+
+const font = '800 64px Outfit';
+for (const line of wrap('Generate Open Graph images in milliseconds without a headless browser', font, 1072)) {
+  console.log(`${ctx.measureText(line).width.toFixed(0).padStart(5)}px  ${line}`);
+}
+console.log('---');
+for (const line of wrap('新機能: OG Engine v0.2 リリース、ブラウザなしで画像を生成します', font, 1072)) {
+  console.log(`${ctx.measureText(line).width.toFixed(0).padStart(5)}px  ${line}`);
+}
+```
+
+Output, verbatim:
+
+```
+  959px  Generate Open Graph images in
+  935px  milliseconds without a headless
+  247px  browser
+---
+ 1021px  新機能: OG Engine v0.2 リリース、
+  960px  ブラウザなしで画像を生成します
+```
+
+Those are the same line breaks and the same widths OG Engine's `measureLines()` produces for the same inputs. The `sep` variable is the part people skip: if you join tokens with a literal `' '` you will inject spaces into Japanese that were never in the source text. In the production code that is the `sepBefore` field on `BreakToken`.
+
+## Step 3: kinsoku, the rules a greedy loop gets wrong
+
+Breaking *anywhere* between CJK characters is wrong. Japanese typesetting has 禁則処理 — kinsoku shori, line-break prohibition — and two of its rules matter for a single-paragraph title:
+
+| Rule | Meaning | Examples |
+|---|---|---|
+| Line-start prohibition | These may not open a line, so they stay glued to the token in front | `、` `。` `」` `）` `ー` `…` small kana |
+| Line-end prohibition | These may not close a line, so the next token is glued onto them | `「` `（` `【` `“` |
+
+`line-break.ts` holds those as two character sets and glues across a zero-width boundary only — whitespace is always a legal break, so an English sentence is untouched. The effect, measured on the engine:
+
+```
+これは「テスト」です。句読点が
+行頭に来てはいけません、という
+規則。
+```
+
+The `、` on line two did not start line three, and `「` did not end a line. A naive per-character wrap gets both wrong.
+
+## Step 4: Korean, the case ICU does not cover
+
+ICU has no Hangul dictionary at `granularity: 'word'`. Hangul syllables are UAX #29 `ALetter`, so a Korean run written without spaces segments as exactly **one** word no matter how long it is — and a token wider than the whole wrap width cannot start a line that fits, so greedy placement emits it as a single overflowing line.
+
+The fallback is a second tier: when a token both needs script-aware breaking *and* measures wider than `maxWidth`, split inside it by **grapheme cluster** (`Intl.Segmenter` with `granularity: 'grapheme'`), with the same kinsoku glue. Measured:
+
+```
+헤드리스브라우저없이소셜카드이미지를밀
+리초단위로생성합니다
+```
+
+Grapheme granularity is what keeps that split from landing between a base character and its combining jamo. It is also why a 7-codepoint ZWJ family emoji survives the fallback intact — segmenting `👨‍👩‍👧‍👦🇯🇵` returns two pieces, not nine.
+
+Latin is deliberately excluded from this tier: mid-word breaking of English is a hyphenation problem, not a wrapping one.
+
+## Step 5: the cache
+
+Segmentation and measurement are deterministic — the same `(text, font, maxWidth)` always yields the same lines. So the result goes in an LRU cache of 2,000 entries keyed on exactly that triple, and a repeat layout is a map lookup.
+
+Measured on an Apple M1 Max (macOS 27.0.1, Bun 1.4.2, `@napi-rs/canvas` 1.2.1), 2,000 iterations each, cache cleared between cold runs:
+
+| Input | Cold (full layout) | Warm (cache hit) |
+|---|---|---|
+| 10-word English title | 0.031 ms | 0.0002 ms |
+| 40-character Japanese/Latin title | 0.062 ms | 0.0002 ms |
+
+Japanese costs roughly twice English because it takes the ICU segmentation path instead of a whitespace split. Both are small enough that in a `POST /render` the layout is noise — PNG encoding dominates the ~22ms total ([benchmarked](/benchmarks/)).
+
+You can watch the cache work against the live API. `computeTimeMs` is measured inside the handler:
+
+```bash
+curl -s -X POST https://og-engine.com/validate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "format": "og",
+    "title": "Generate Open Graph images in milliseconds without a headless browser",
+    "description": "No Chrome, no Xvfb, no DOM."
+  }'
+```
+
+First call, then the same call again:
+
+```json
+{"fits":true,"title":{"lines":2,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":1.32}
+{"fits":true,"title":{"lines":2,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":0.03}
+```
+
+No API key, no account — `/validate` is open. Note `font` is a top-level field on this endpoint, not nested under `style`.
+
+## Why Canvas, not SVG
+
+- **Pixel-perfect output** — rasterised text matches exactly what social platforms display, with no font-resolution step at the consumer's end
+- **Compositing** — background images, gradients, overlays and text blend in one buffer
+- **Font consistency** — `@napi-rs/canvas` uses Skia everywhere, so the same input renders identically on your laptop and in the container
+- **One API** — the server Canvas 2D API is the browser Canvas 2D API, so a browser prototype ports over unchanged
+
+## What this is *not*
+
+Being specific about the boundary is more useful than a feature list:
+
+- **It is not an implementation of UAX #14.** The Unicode Line Breaking Algorithm is not implemented here. What exists is ICU word segmentation, two kinsoku character sets, and a grapheme-cluster fallback. That covers the title and description cases this product renders; it is not a general line-breaking library.
+- **It does not implement the bidirectional algorithm.** OG Engine contains no UAX #9 code. The string is handed to the Canvas text renderer as-is, and Skia does the shaping and the right-to-left glyph ordering. It works — `مرحبا بالعالم` comes out connected and correctly ordered, with embedded Latin digits in the right place — but the credit belongs to Skia, not to anything in this repo.
+- **It does not draw emoji.** Segmentation treats a ZWJ sequence as one cluster, but none of the 53 pre-loaded font families is an emoji face, so the glyph renders as tofu (`▯`) at the correct width. See [Multilingual OG Images](/blog/multilingual-og-images/) for the detail.
+
+## The result
+
+- **`POST /validate`** measures and answers "does it fit?" without rendering a pixel — sub-millisecond once warm
+- **`POST /render`** measures, draws on Canvas, and encodes — ~22ms end to end ([benchmarked](/benchmarks/))
+- **No browser** — no Chrome, no Xvfb, no sandbox, no crash recovery
+- **No DOM** — no HTML parsing, no CSS resolution, no layout tree
+
+Text layout on the server is a greedy loop over measured tokens, plus the handful of Unicode rules above. That is what OG Engine is built on.
+
+**Next:** paste your longest title into the [playground](/playground/) and watch the line count, or call [`/validate`](/api-reference/validate/) from your build step so a title never silently overflows in production.
