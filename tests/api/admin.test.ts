@@ -174,17 +174,19 @@ describe('POST /admin/reset-free-quotas', () => {
 
 describe('GET /admin/stats', () => {
   it('reports signups, plan mix, activation and time to first value', async () => {
+    // Fixture emails must sit on real-looking domains: reserved domains such as
+    // `example.com` are excluded from the funnel on purpose (ATY-144).
     // free, signed up 10d ago, activated 2h after signup, rendered again 1d ago
-    const a = seedUser('a@example.com', 'free', 240);
+    const a = seedUser('a@acme.com', 'free', 240);
     seedRender(a.user.id, a.apiKey.id, 238);
     seedRender(a.user.id, a.apiKey.id, 24);
     // starter, signed up 2d ago, activated 4h after signup
-    const b = seedUser('b@example.com', 'starter', 48);
+    const b = seedUser('b@acme.com', 'starter', 48);
     seedRender(b.user.id, b.apiKey.id, 44);
     // free, signed up 40d ago, never activated
-    seedUser('c@example.com', 'free', 960);
+    seedUser('c@acme.com', 'free', 960);
     // pro with a Stripe customer, signed up 3d ago, never activated
-    seedUser('d@example.com', 'pro', 72, 'cus_test_1');
+    seedUser('d@acme.com', 'pro', 72, 'cus_test_1');
 
     const app = await createApp();
     const res = await getStats(app, 'test_admin_secret');
@@ -209,7 +211,77 @@ describe('GET /admin/stats', () => {
     expect(body.api_keys_active).toBe(4);
     // median of a 2h and a 4h time-to-first-render
     expect(body.median_hours_signup_to_first_render).toBeCloseTo(3, 1);
+    expect(body.synthetic_users_excluded).toBe(0);
     expect(new Date(body.generated_at).toString()).not.toBe('Invalid Date');
+  });
+
+  // ATY-144: production register probes create real accounts on reserved
+  // domains. They must not land in the signup denominator.
+  it('excludes synthetic probe accounts from every counter', async () => {
+    const real = seedUser('dev@acme.com', 'free', 48);
+    seedRender(real.user.id, real.apiKey.id, 44);
+
+    const app = await createApp();
+    const before = await (await getStats(app, 'test_admin_secret')).json();
+
+    // The ATY-78 register probe, plus one of each other reserved family. The
+    // probe renders WebP on purpose: that is the counter the paywall decision
+    // hinges on, so a leak there would read as free-tier WebP demand.
+    const probe = seedUser('probe-aty112@example.invalid', 'free', 24);
+    seedRender(probe.user.id, probe.apiKey.id, 20, { output: { format: 'webp' } });
+    seedUser('smoke@example.com', 'starter', 24, 'cus_probe_1');
+    seedUser('smoke@og-engine.test', 'pro', 24);
+
+    const after = await (await getStats(app, 'test_admin_secret')).json();
+
+    // Every funnel counter is unchanged by the three synthetic signups.
+    expect(after.users_total).toBe(before.users_total);
+    expect(after.users_by_plan).toEqual(before.users_by_plan);
+    expect(after.users_created_last_7d).toBe(before.users_created_last_7d);
+    expect(after.users_created_last_30d).toBe(before.users_created_last_30d);
+    expect(after.activated_users_total).toBe(before.activated_users_total);
+    expect(after.activated_last_7d).toBe(before.activated_last_7d);
+    expect(after.active_users_last_7d).toBe(before.active_users_last_7d);
+    expect(after.renders_total).toBe(before.renders_total);
+    expect(after.renders_last_7d).toBe(before.renders_last_7d);
+    expect(after.users_with_stripe_customer_id).toBe(before.users_with_stripe_customer_id);
+    expect(after.median_hours_signup_to_first_render).toBe(before.median_hours_signup_to_first_render);
+    // Counters added after this predicate was first written (#63, #77). A new
+    // counter that forgets the filter reintroduces the bug silently.
+    expect(after.api_keys_total).toBe(before.api_keys_total);
+    expect(after.api_keys_active).toBe(before.api_keys_active);
+    expect(after.renders_by_output_format).toEqual(before.renders_by_output_format);
+    expect(after.output_format_attribution).toEqual(before.output_format_attribution);
+    expect(after.webp_users_by_plan).toEqual(before.webp_users_by_plan);
+    // The probe's WebP render in particular must not read as free-tier demand.
+    expect(after.webp_users_by_plan).toEqual([]);
+
+    // …and the exclusion is reported rather than silent.
+    expect(before.synthetic_users_excluded).toBe(0);
+    expect(after.synthetic_users_excluded).toBe(3);
+
+    // The rows are still in the database — excluded, not deleted.
+    expect(findUserByEmail('probe-aty112@example.invalid')).not.toBeNull();
+  });
+
+  // The deliberate exception to the exclusion. `split_identity_emails` gates the
+  // unique NOCASE index, which applies to probe rows as well, so filtering them
+  // out here would report the index as safe to create when it is not.
+  it('still counts synthetic rows in split_identity_emails', async () => {
+    seedUser('dev@acme.com', 'free', 48);
+    // Raw insert: `createUser` normalises on write, and the point here is a row
+    // that predates that, which is what non_canonical_rows exists to count.
+    getDb()
+      .prepare("INSERT INTO users (id, email, plan, created_at) VALUES (?, ?, 'free', datetime('now'))")
+      .run('u_probe_mixed', 'Probe-ATY112@Example.Invalid');
+
+    const app = await createApp();
+    const body = await (await getStats(app, 'test_admin_secret')).json();
+
+    expect(body.synthetic_users_excluded).toBe(1);
+    expect(body.users_total).toBe(1);
+    // Not filtered: the row is non-canonical and the index would still see it.
+    expect(body.split_identity_emails.non_canonical_rows).toBe(1);
   });
 
   it('returns zeros and a null median on an empty database', async () => {
@@ -229,8 +301,8 @@ describe('GET /admin/stats', () => {
   });
 
   it('counts revoked keys in api_keys_total but not in api_keys_active', async () => {
-    const live = seedUser('live@example.com', 'free', 10);
-    seedUser('revoked@example.com', 'free', 10);
+    const live = seedUser('live@acme.com', 'free', 10);
+    seedUser('revoked@acme.com', 'free', 10);
     getDb().prepare('UPDATE api_keys SET active = 0 WHERE user_id != ?').run(live.user.id);
 
     const app = await createApp();
@@ -241,7 +313,7 @@ describe('GET /admin/stats', () => {
   });
 
   it('never mutates data', async () => {
-    const user = seedUser('read-only@example.com', 'free', 10);
+    const user = seedUser('read-only@acme.com', 'free', 10);
     seedRender(user.user.id, user.apiKey.id, 5);
     const db = getDb();
     const snapshot = () =>
@@ -258,17 +330,17 @@ describe('GET /admin/stats', () => {
 
   it('breaks renders down by plan x output format and reports what it could not attribute', async () => {
     // Explicit WebP from a free user — the render the paywall decision hinges on.
-    const a = seedUser('webp@example.com', 'free', 240);
+    const a = seedUser('webp@acme.com', 'free', 240);
     seedRender(a.user.id, a.apiKey.id, 24, { output: { format: 'webp' } });
     // A real body with no `output` block: the schema defaults it to png, so this
     // is honestly attributed, not unattributed.
-    const b = seedUser('plain@example.com', 'free', 240);
+    const b = seedUser('plain@acme.com', 'free', 240);
     seedRender(b.user.id, b.apiKey.id, 48, { title: 'Hello' });
     // No body captured at all — genuinely unattributable, lands in the png bucket.
-    const c = seedUser('nobody@example.com', 'free', 240);
+    const c = seedUser('nobody@acme.com', 'free', 240);
     seedRender(c.user.id, c.apiKey.id, 72, {});
     // Batch: the format lives per item, so the top-level lookup misses it.
-    const dUser = seedUser('batch@example.com', 'free', 240);
+    const dUser = seedUser('batch@acme.com', 'free', 240);
     seedRender(
       dUser.user.id,
       dUser.apiKey.id,
@@ -277,10 +349,10 @@ describe('GET /admin/stats', () => {
       '/render/batch',
     );
     // PDF stays free on every plan; it should still show up in the breakdown.
-    const e = seedUser('pdf@example.com', 'starter', 240);
+    const e = seedUser('pdf@acme.com', 'starter', 240);
     seedRender(e.user.id, e.apiKey.id, 24, { output: { format: 'pdf' } });
     // Outside the 30-day window — must not appear anywhere.
-    const old = seedUser('stale@example.com', 'free', 2400);
+    const old = seedUser('stale@acme.com', 'free', 2400);
     seedRender(old.user.id, old.apiKey.id, 45 * 24, { output: { format: 'webp' } });
 
     const app = await createApp();

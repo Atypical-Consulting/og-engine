@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { normalizeEmail } from '../utils/email';
+import { syntheticEmailSql } from '../utils/synthetic-email';
 import { openDatabase, type SqliteDatabase } from './sqlite';
 
 export type Plan = 'free' | 'starter' | 'pro' | 'scale';
@@ -815,8 +816,21 @@ export interface FunnelStats {
   output_format_attribution: OutputFormatAttribution;
   webp_users_by_plan: WebpUsageRow[];
   split_identity_emails: SplitIdentityEmailCount;
+  /**
+   * Accounts on reserved domains (probes, smoke tests) excluded from every
+   * counter above. Reported so the exclusion is visible rather than silent.
+   *
+   * Note `split_identity_emails` is the one exception — see its own doc.
+   */
+  synthetic_users_excluded: number;
   generated_at: string;
 }
+
+/** Users that count as signups: everything except reserved probe domains. */
+const REAL_USERS_SQL = `NOT (${syntheticEmailSql('email')})`;
+
+/** `render_history` rows belonging to a real user. */
+const REAL_RENDERS_SQL = `user_id IN (SELECT id FROM users WHERE ${REAL_USERS_SQL})`;
 
 export interface SplitIdentityEmailCount {
   /** Groups of `users` rows that collapse to one address once case and whitespace are ignored. */
@@ -837,6 +851,12 @@ export interface SplitIdentityEmailCount {
  *
  * Counts only — no addresses are returned, so this is safe to expose on the
  * admin funnel endpoint.
+ *
+ * Deliberately *not* filtered through `isSyntheticEmail`, unlike every funnel
+ * counter. This is not a rate about customers; it is a precondition check on
+ * the `users` table, and the unique NOCASE index it gates covers probe rows
+ * too. Hiding them here would report the index as safe to create when it is
+ * not.
  */
 export function countSplitIdentityEmails(): SplitIdentityEmailCount {
   const d = getDb();
@@ -872,6 +892,11 @@ export function countSplitIdentityEmails(): SplitIdentityEmailCount {
  * `request_payload`, which is the only place it survives. Read it together with
  * `output_format_attribution` — see {@link OutputFormatAttribution} for why the
  * WebP counts there are a lower bound.
+ *
+ * Synthetic accounts — reserved domains such as `.invalid`, used by production
+ * register probes — are excluded from every counter and reported separately as
+ * `synthetic_users_excluded`. See `src/utils/synthetic-email.ts`. The one
+ * exception is `split_identity_emails`; see {@link countSplitIdentityEmails}.
  */
 export function getFunnelStats(): FunnelStats {
   const d = getDb();
@@ -887,7 +912,8 @@ export function getFunnelStats(): FunnelStats {
          COALESCE(SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) AS created_7d,
          COALESCE(SUM(CASE WHEN datetime(created_at) >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS created_30d,
          COALESCE(SUM(CASE WHEN stripe_customer_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_stripe
-       FROM users`,
+       FROM users
+       WHERE ${REAL_USERS_SQL}`,
     )
     .get() as {
     users_total: number;
@@ -909,7 +935,8 @@ export function getFunnelStats(): FunnelStats {
          COUNT(DISTINCT user_id) AS activated_total,
          COUNT(DISTINCT CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN user_id END) AS active_7d,
          COUNT(DISTINCT CASE WHEN datetime(created_at) >= datetime('now', '-30 days') THEN user_id END) AS active_30d
-       FROM render_history`,
+       FROM render_history
+       WHERE ${REAL_RENDERS_SQL}`,
     )
     .get() as {
     renders_total: number;
@@ -925,7 +952,8 @@ export function getFunnelStats(): FunnelStats {
       `SELECT
          COUNT(*) AS keys_total,
          COALESCE(SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END), 0) AS keys_active
-       FROM api_keys`,
+       FROM api_keys
+       WHERE NOT (${syntheticEmailSql('email')})`,
     )
     .get() as { keys_total: number; keys_active: number };
 
@@ -934,7 +962,12 @@ export function getFunnelStats(): FunnelStats {
       `SELECT
          COALESCE(SUM(CASE WHEN first_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) AS activated_7d,
          COALESCE(SUM(CASE WHEN first_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS activated_30d
-       FROM (SELECT user_id, MIN(datetime(created_at)) AS first_at FROM render_history GROUP BY user_id)`,
+       FROM (
+         SELECT user_id, MIN(datetime(created_at)) AS first_at
+         FROM render_history
+         WHERE ${REAL_RENDERS_SQL}
+         GROUP BY user_id
+       )`,
     )
     .get() as { activated_7d: number; activated_30d: number };
 
@@ -944,6 +977,7 @@ export function getFunnelStats(): FunnelStats {
          SELECT (julianday(fr.first_at) - julianday(datetime(u.created_at))) * 24.0 AS hours
          FROM (SELECT user_id, MIN(datetime(created_at)) AS first_at FROM render_history GROUP BY user_id) fr
          JOIN users u ON u.id = fr.user_id
+         WHERE NOT (${syntheticEmailSql('u.email')})
        )
        SELECT AVG(hours) AS median_hours
        FROM (
@@ -972,6 +1006,7 @@ export function getFunnelStats(): FunnelStats {
          FROM render_history rh
          JOIN users u ON u.id = rh.user_id
         WHERE datetime(rh.created_at) >= datetime('now', '-30 days')
+          AND NOT (${syntheticEmailSql('u.email')})
         GROUP BY 1, 2
         ORDER BY 1, 3 DESC`,
     )
@@ -993,7 +1028,8 @@ export function getFunnelStats(): FunnelStats {
                             AND json_extract(request_payload, '$.output.format') IS NULL
                            THEN 1 ELSE 0 END), 0) AS batch_renders
        FROM render_history
-      WHERE datetime(created_at) >= datetime('now', '-30 days')`,
+      WHERE datetime(created_at) >= datetime('now', '-30 days')
+        AND ${REAL_RENDERS_SQL}`,
     )
     .get() as {
     renders_30d: number;
@@ -1014,6 +1050,7 @@ export function getFunnelStats(): FunnelStats {
          FROM render_history rh
          JOIN users u ON u.id = rh.user_id
         WHERE datetime(rh.created_at) >= datetime('now', '-30 days')
+          AND NOT (${syntheticEmailSql('u.email')})
           AND json_valid(rh.request_payload)
           AND (
             json_extract(rh.request_payload, '$.output.format') = 'webp'
@@ -1029,6 +1066,10 @@ export function getFunnelStats(): FunnelStats {
         ORDER BY 2 DESC`,
     )
     .all() as WebpUsageRow[];
+
+  const synthetic = d.prepare(`SELECT COUNT(*) AS count FROM users WHERE ${syntheticEmailSql('email')}`).get() as {
+    count: number;
+  };
 
   const unattributed = attribution.empty_renders + attribution.batch_renders;
 
@@ -1068,6 +1109,7 @@ export function getFunnelStats(): FunnelStats {
     },
     webp_users_by_plan: webpUsers,
     split_identity_emails: countSplitIdentityEmails(),
+    synthetic_users_excluded: synthetic.count,
     generated_at: new Date().toISOString(),
   };
 }
