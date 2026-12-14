@@ -1,9 +1,11 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import type { UserRecord } from '../db';
 import { type RenderResult, renderCard } from '../engine/renderer';
 import { renderSchema } from '../schemas/request';
 
 const ERRORS_DOC = 'https://og-engine.com/api-reference/errors#invalid_request';
+const QUOTA_DOC = 'https://og-engine.com/api-reference/errors#quota_exceeded';
 
 // Only the envelope is validated up front. Each item is validated on its own so
 // that one bad item is reported in errors.json instead of failing the batch —
@@ -54,6 +56,41 @@ batchRoute.post('/render/batch', async (c) => {
   }
 
   const { items } = parsed.data;
+
+  // Pre-flight quota — a batch is accepted whole or rejected whole (pricing.mdx).
+  // authMiddleware can only ask "any room left?", because it has no parsed body,
+  // so the "room for N renders?" check lives here: after the envelope parse and
+  // before the first render, so a rejected batch leaves no meter movement, no
+  // X-Batch-Count and no render_history row.
+  //
+  // It counts requested items, not fulfilled renders. That is deliberately
+  // conservative — failed items are never billed, so a rejected batch may have
+  // fitted after all — but it is the only count knowable before rendering, and
+  // "accepted whole or rejected whole" is the documented contract (ATY-250).
+  const user = c.get('user' as never) as UserRecord | undefined;
+  if (user && user.calls_used + items.length > user.calls_limit) {
+    const remaining = Math.max(user.calls_limit - user.calls_used, 0);
+    return c.json(
+      {
+        error: 'quota_exceeded',
+        message:
+          `This batch needs ${items.length} ${items.length === 1 ? 'render' : 'renders'}, but your monthly ` +
+          `quota has only ${remaining} left. Send a smaller batch, upgrade your plan, or wait for reset.`,
+        details: {
+          requested: items.length,
+          remaining,
+          limit: user.calls_limit,
+          used: user.calls_used,
+          plan: user.plan,
+          periodStart: user.period_start,
+          upgradeUrl: 'https://og-engine.com/pricing',
+        },
+        docs: QUOTA_DOC,
+      },
+      429,
+    );
+  }
+
   const t0 = performance.now();
 
   // Validate each item, then dispatch the ones that passed. `index` is the

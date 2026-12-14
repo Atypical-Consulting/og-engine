@@ -141,7 +141,26 @@ Each successfully rendered item in the batch consumes one render from your month
 
 The number billed is the same number the response reports in `X-Batch-Count`.
 
-The quota check runs before the batch, and it only asks whether you have *any* renders left — not whether you have room for every item. A batch sent with 10 renders remaining is therefore accepted in full and can take your usage past the limit by up to 49 renders; the next request is then rejected with `quota_exceeded`. Read `GET /usage` before a large batch if you need to stay strictly inside the limit.
+The quota check runs before the first render and asks whether you have room for *every* item: a batch is accepted whole or rejected whole, and it can never take your usage past your monthly limit. A 50-item batch sent with 10 renders remaining is rejected with `429 quota_exceeded` before anything renders — no images, no quota consumed. The error body reports what the batch asked for and what was left:
+
+```json
+{
+  "error": "quota_exceeded",
+  "message": "This batch needs 50 renders, but your monthly quota has only 10 left. Send a smaller batch, upgrade your plan, or wait for reset.",
+  "details": {
+    "requested": 50,
+    "remaining": 10,
+    "limit": 50000,
+    "used": 49990,
+    "plan": "pro",
+    "periodStart": "2026-12-01",
+    "upgradeUrl": "https://og-engine.com/pricing"
+  },
+  "docs": "https://og-engine.com/api-reference/errors#quota_exceeded"
+}
+```
+
+Because the check counts requested items and failed items are never billed, a batch is measured against its worst case. Read `details.remaining` (or [`GET /usage`](/api-reference/usage/)) and split the batch to use up the rest of a period.
 
 `X-RateLimit-Remaining` is **not** your monthly quota — it counts requests left in the current per-minute window. Read the monthly figure from [`GET /usage`](/api-reference/usage/).
 
@@ -155,6 +174,7 @@ The quota check runs before the batch, and it only asks whether you have *any* r
 | 401 | `unauthorized` | Missing or invalid API key |
 | 402 | `plan_required` | Batch endpoint not available on Free or Starter plan |
 | 429 | `quota_exceeded` | Monthly render quota already exhausted when the batch arrived |
+| 429 | `quota_exceeded` | Fewer renders remain this period than the batch requested |
 | 429 | `rate_limited` | Per-minute request window exhausted |
 | 500 | `server_error` | Internal error |
 
