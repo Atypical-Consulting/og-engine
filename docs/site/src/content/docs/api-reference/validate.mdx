@@ -1,6 +1,6 @@
 ---
 title: POST /validate
-description: Check whether text fits a layout without generating an image. Free, unlimited, no auth required.
+description: Check whether text fits a layout without generating an image. Free, never metered against your render quota, no auth required.
 ---
 
 Validates whether title and description text will fit within the specified format's layout constraints. Returns line count, max lines, and overflow status for each text block. Does not generate an image.
@@ -10,7 +10,8 @@ POST https://og-engine.com/validate
 ```
 
 **Authentication:** Optional — accepts `Authorization: Bearer` header but does not require it
-**Cost:** Free, unlimited, never metered against your plan quota
+**Cost:** Free — never metered against your plan quota
+**Rate limit:** 100 requests per minute per IP, like the render endpoints
 
 ## Request Body
 

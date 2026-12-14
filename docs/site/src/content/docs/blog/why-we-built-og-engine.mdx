@@ -1,6 +1,6 @@
 ---
 title: Why We Built OG Engine
-description: Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with 10MB — 6-30x faster. Here's why and how.
+description: Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine to render the same images in ~22ms with 10MB — 6-30x faster. Here's why and how.
 head:
   - tag: script
     attrs:
@@ -10,7 +10,7 @@ head:
         "@context": "https://schema.org",
         "@type": "Article",
         "headline": "Why We Built OG Engine",
-        "description": "Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with 10MB — 6-30x faster.",
+        "description": "Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine to render the same images in ~22ms with 10MB — 6-30x faster.",
         "author": {
           "@type": "Organization",
           "name": "OG Engine",
@@ -47,22 +47,22 @@ This takes ~130ms per image (warm browser) or ~660ms (cold start). At 50,000 ima
 
 For rendering text on a background — which is 95% of OG image use cases — this is like driving a semi truck to pick up a letter from the mailbox.
 
-## What Pretext Changes
+## What Replaces the Browser
 
-[Pretext](https://github.com/chenglou/pretext) is a JavaScript text measurement engine built by Cheng Lou. It handles:
+Almost nothing, it turns out. Measuring text server-side needs two primitives that already ship with the runtime:
 
-- **Unicode segmentation** — correctly identifies grapheme clusters, word boundaries, and line break opportunities
-- **Bidirectional text** — Arabic, Hebrew, and mixed-direction content
-- **CJK line breaking** — Chinese, Japanese, Korean text wrapping rules
-- **Emoji handling** — multi-codepoint emoji sequences treated as single glyphs
+- **`measureText`** from a server-side Canvas 2D context (`@napi-rs/canvas`, backed by Skia) — glyph widths for a given font string
+- **`Intl.Segmenter`** — ICU word boundaries for scripts that do not use spaces, and grapheme clusters for everything else
 
-Pretext computes exact text layout — line breaks, heights, overflow — without a browser. The measurement step that takes Chrome 200ms+ takes Pretext under 0.1ms.
+On top of those sit a greedy line-fitting loop and two sets of kinsoku (Japanese line-break prohibition) characters. That is the whole layout engine: 252 lines in [`src/engine/text-measure.ts`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/text-measure.ts) and [`src/engine/line-break.ts`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/line-break.ts). No browser, no DOM, no layout tree.
+
+Measured on an Apple M1 Max, a full cold layout of a 10-word English title takes 0.031 ms; a 40-character Japanese/Latin title takes 0.062 ms, because it takes the ICU segmentation path instead of a whitespace split. Results are cached on `(text, font, maxWidth)`, so a repeat is a map lookup. The [deep-dive](/blog/how-og-engine-measures-text/) has the runnable version.
 
 ## The Architecture
 
-OG Engine combines Pretext with server-side Canvas rendering:
+OG Engine pairs that measurement step with server-side Canvas rendering:
 
-1. **Pretext measures text** — computes line breaks, line count, total height (< 0.1ms)
+1. **Measure the text** — line breaks, line count, total height (0.03–0.07 ms)
 2. **Canvas draws the image** — gradient, grid pattern, accent bar, text, decorations (~0.05ms)
 3. **PNG encode** — Canvas to binary (~21ms)
 
@@ -77,9 +77,12 @@ Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates
 | Concurrency | 5–10/instance | 500+/instance |
 | Infrastructure | Chrome + Xvfb | Node.js |
 
-There is no cold-start row because we do not measure process start-up separately for
-either side. What Puppeteer's browser launch costs is already inside the ~660ms cold
-render above.
+There is no cold-start row because it is the dimension where we win least. We do measure it
+now: from a cold process to a first image, OG Engine takes 349.28ms and Puppeteer 696.99ms —
+2.0x at P50, 3.4x at P95 ([measured](/benchmarks/#process-cold-start)). Real, but far smaller
+than the 6x above, and most of our 349ms is our own first render warming up rather than
+anything architectural. It belongs on [the comparison page](/compare/puppeteer/) with its
+caveats attached, not in a four-row summary table.
 
 At 50,000 images/month, OG Engine Pro costs €39/mo and requires zero infrastructure management. Self-hosting runs on a $5/month container.
 

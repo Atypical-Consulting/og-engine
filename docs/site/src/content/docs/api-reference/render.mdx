@@ -145,9 +145,11 @@ On success, the response body is the raw binary image. The HTTP status is `200`.
 | `X-Title-Lines` | `2` | Number of lines the title was wrapped to |
 | `X-Desc-Lines` | `3` | Number of lines the description was wrapped to |
 | `X-Layout-Overflow` | `false` | `true` if any text was truncated with ellipsis |
-| `X-RateLimit-Limit` | `500` | Monthly render quota |
-| `X-RateLimit-Remaining` | `483` | Renders remaining this month |
-| `X-RateLimit-Reset` | `1735689600` | Unix timestamp (seconds) of next quota reset |
+| `X-RateLimit-Limit` | `100` | Requests allowed per 60-second window, per IP |
+| `X-RateLimit-Remaining` | `97` | Requests left in the current 60-second window |
+| `X-RateLimit-Reset` | `1735689600` | Unix timestamp (seconds) when the current window rolls over |
+
+These three headers describe the request rate limit — 100 requests per 60 seconds per IP — and not your monthly render quota. They are identical on every plan. For quota, call [`GET /usage`](/api-reference/usage/).
 
 ### Overflow Handling
 
@@ -164,7 +166,8 @@ To prevent truncation, use `/validate` before rendering to check fit, and adjust
 | 400 | `invalid_font` | `style.font` is not a supported font |
 | 400 | `invalid_file` | Background image is too large or corrupt |
 | 401 | `unauthorized` | Missing or invalid API key |
-| 429 | `rate_limited` | Monthly quota exceeded |
+| 429 | `quota_exceeded` | Monthly render quota exceeded |
+| 429 | `rate_limit_exceeded` | Per-IP request window exhausted (100 per minute) |
 | 500 | `server_error` | Internal error |
 
 ## Try It Live
