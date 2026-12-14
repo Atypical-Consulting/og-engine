@@ -227,7 +227,7 @@ Your plan's monthly render quota has been exhausted.
 | `details.periodStart` | ISO 8601 timestamp of when the **current** period began — not when it resets |
 | `details.upgradeUrl` | Where to change plan |
 
-**Fix:** [Upgrade your plan](/pricing/), or wait for the period to roll over. The payload reports `periodStart`, the beginning of the current period — it carries **no** reset timestamp, so do not try to read one out of the response. Paid plans reset when Stripe settles the next invoice, on the anniversary of your signup date; free plans reset on the 1st of each month at 00:05 UTC. Remember that `/validate` is always free and does not count toward your quota.
+**Fix:** [Upgrade your plan](/pricing/), or wait for the period to roll over. The payload reports `periodStart`, the beginning of the current period — it carries **no** reset timestamp, so do not try to read one out of the response. Paid plans reset when Stripe settles the next invoice, on your subscription's billing anniversary; free plans reset on the 1st of each month at 00:05 UTC. Remember that `/validate` is always free and does not count toward your quota.
 
 Branch on `error`, never on the status code alone — all three 429s below would otherwise collapse into one case:
 
