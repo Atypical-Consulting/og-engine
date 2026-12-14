@@ -198,12 +198,27 @@ Optional `overrides` lets you override specific fields (e.g. `tag`) while keepin
 ```json
 {
   "status": "ok",
-  "fonts": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans AR"],
-  "formats": ["og", "twitter", "square", "linkedin", "story"],
-  "templates": ["default", "social-card", "blog-hero", "email-banner", "product-card", "event", "testimonial", "github-repo", "news-article", "pricing", "profile-card", "announcement"],
-  "version": "0.1.0"
+  "fonts": [
+    "Inter", "Roboto", "Open Sans", "Lato", "Montserrat", "Poppins", "Outfit", "Sora",
+    "Noto Sans JP", "Noto Sans Arabic", "Noto Sans SC", "Noto Sans KR"
+  ],
+  "formats": ["og", "twitter", "square", "linkedin", "story", "readme"],
+  "templates": ["default", "social-card", "blog-hero", "email-banner", "event", "github-repo", "product-card", "readme-banner", "testimonial", "news-article", "pricing", "profile-card", "announcement"],
+  "version": "0.3.0",
+  "build": {
+    "commit": "32b7db1b8d1fbccc8ef1749de5f2575ed2043159",
+    "image": "registry.fly.io/og-engine:deployment-01M9V5Y6WR7ME1N33NBMDRZ8MT",
+    "machineVersion": "01M9V5Z01RGD8WENY7FECH7FXQ"
+  }
 }
 ```
+
+`fonts` is the only truncated field above: it shows the first eight Latin families
+and the four Noto families that close the list. The real response returns all **53**
+registered families, in registration order. `formats`, `templates` and `build` are
+verbatim. `build` identifies the running deployment, so its values differ per
+release — call `GET /health` for the authoritative response rather than copying
+this snapshot.
 
 ## Formats
 
