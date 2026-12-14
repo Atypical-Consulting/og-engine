@@ -25,8 +25,10 @@ baseline on [the benchmarks page](/benchmarks/).
 | Metric | Puppeteer | OG Engine | Improvement |
 |---|---|---|---|
 | **Render time** | ~130ms (warm) / ~660ms (cold) | **~22ms** | 6x faster (warm) / 30x faster (cold) |
-| **Memory per render** | 200–500 MB | **~10 MB** | 20–50x less |
-| **Concurrency per instance** | One Chrome process per parallel render | **500+** concurrent renders in one Node.js process | Architectural — see below |
+| **Memory per render** | 200–500 MB | **+~4.3 MB** per concurrent `og` render, **+~11.3 MB** per `story`, on a ~90 MB idle floor | ~46–116x less (`og`) / ~18–44x less (`story`) |
+| **Concurrency per instance** | One Chrome process per parallel render | One Node.js process serves all of them — **250** concurrent `og` renders on a 2 GB machine, **100** on 512 MB; `story` is heavier, at **150** and **35**. [Measured per machine size](/self-hosting/docker/) | Architectural — see below |
+
+<sub>**Capacity and memory source:** the concurrency ladder in `scripts/probe-concurrency.sh`, run by `.github/workflows/container-concurrency-probe.yml`. It runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Confirmed on `ubuntu-latest` (linux/amd64) against `dev` `620e6c3`. **250 was the ladder's own highest rung for `og`, not the machine's ceiling** — a 2 GB machine served it fully and we do not know where it actually stops. A rung that serves N/N proves a machine holds N at once, not that it holds N indefinitely: this is a burst measurement, not a soak, and `shared-cpu-1x` is a burst-credit CPU class that is slower under sustained load than the runner this was measured on, so a real machine reaches its cliff sooner. The per-machine-size table, and the arithmetic for a size we did not measure, are on the [self-hosting page](/self-hosting/docker/). The `200–500 MB` Puppeteer figure is a published one rather than our measurement, and we have not measured Puppeteer's concurrency ceiling on comparable hardware — so the memory ratio above is arithmetic on the two cells beside it, and the concurrency row claims no multiple at all.</sub>
 
 ### Cold start, and why it is not a row in that table
 
@@ -63,10 +65,11 @@ benchmark behind either of them, so **we are not publishing a multiplier for the
 - **CPU per render.** Puppeteer runs a full layout and paint pass through Blink. OG Engine
   does a text measure and a draw — no layout, no paint, no compositor. We have not measured
   CPU per render for either side, so there is no ratio to quote.
-- **Concurrency ceiling.** The `500+` above is our own figure for a single Node.js process.
-  We have not measured where Puppeteer's ceiling actually sits on comparable hardware, so
-  the row states the mechanism — one Chrome process per parallel render against one process
-  for all of them — and not a multiple.
+- **Concurrency ceiling.** The concurrency numbers above are ours, measured per machine
+  size and output format, and `250` is the highest rung the ladder tested for `og` rather
+  than the point where a 2 GB machine stops. We have not measured where Puppeteer's ceiling
+  actually sits on comparable hardware, so the row states the mechanism — one Chrome
+  process per parallel render against one process for all of them — and not a multiple.
 
 ## Infrastructure Cost
 

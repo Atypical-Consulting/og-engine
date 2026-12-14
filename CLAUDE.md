@@ -38,10 +38,24 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 | | Puppeteer | OG Engine |
 |---|---|---|
 | Render time | ~130ms (warm) / ~660ms (cold) | ~22ms ([benchmarked](/benchmarks/)) |
-| Memory per render | ~200-500MB | ~10MB |
+| Memory per render | ~200-500MB | ~4.3MB (OG) / ~11.3MB (Story), on a ~90MB idle floor |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | Node.js process |
-| Concurrency | ~5-10 per instance | ~500+ per instance |
+| Concurrency | One Chrome process per parallel render | 250 concurrent OG renders on a 2 GB machine, 150 Story ([measured](/self-hosting/docker/)) |
 | Languages | All (full browser) | All (Pretext handles bidi, CJK, emoji, grapheme clusters) |
+
+> **Do not copy the capacity row without its qualifiers.** The memory and concurrency figures
+> come from the ATY-241 concurrency ladder (`scripts/probe-concurrency.sh` via
+> `.github/workflows/container-concurrency-probe.yml`), run on the production image under a real
+> cgroup cap with `--cpus 1`, confirmed on `ubuntu-latest` linux/amd64. They are **per machine size
+> and per output format**: 512 MB holds 100 concurrent `og` or 35 concurrent `story`, 1 GB holds
+> 200/75, 2 GB holds 250/150. 250 was the ladder's highest rung for `og`, not the machine's ceiling.
+> A figure published without its machine size and format is a defect — that is what ATY-262 and
+> ATY-263 were opened to fix. The canonical table lives on the self-hosting page.
+>
+> The Puppeteer column is **not** our measurement. We have measured neither its concurrency
+> ceiling nor its per-render memory on comparable hardware, so that column states the mechanism
+> rather than a number we cannot cite, and no concurrency multiplier is available in either
+> direction. Do not re-introduce `~5-10 per instance`; it was never sourced.
 
 ---
 

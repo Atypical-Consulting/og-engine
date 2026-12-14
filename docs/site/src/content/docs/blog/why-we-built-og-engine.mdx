@@ -66,15 +66,15 @@ OG Engine pairs that measurement step with server-side Canvas rendering:
 2. **Canvas draws the image** — gradient, grid pattern, accent bar, text, decorations (~0.05ms)
 3. **PNG encode** — Canvas to binary (~21ms)
 
-Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates; text layout + canvas draw take under 1ms. No browser, no DOM, no Xvfb. A single Node.js process handles 500+ concurrent renders.
+Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates; text layout + canvas draw take under 1ms. No browser, no DOM, no Xvfb. A single Node.js process handles 250 concurrent OG renders on a 2 GB machine, or 150 Story renders — [measured per machine size and format](/self-hosting/docker/), and 250 is the highest rung we tested rather than the machine's ceiling.
 
 ## The Numbers
 
 | | Puppeteer | OG Engine |
 |---|---|---|
 | Render | ~130ms (warm) / ~660ms (cold) | ~22ms |
-| Memory | ~200–500MB | ~10MB |
-| Concurrency | 5–10/instance | 500+/instance |
+| Memory | ~200–500MB | ~4.3MB (OG) / ~11.3MB (Story) per concurrent render, on a ~90MB idle floor |
+| Concurrency | 5–10/instance | 250 concurrent OG / 150 Story on a 2 GB instance; 100 OG / 35 Story at 512MB |
 | Infrastructure | Chrome + Xvfb | Node.js |
 
 There is no cold-start row because it is the dimension where we win least. We do measure it
