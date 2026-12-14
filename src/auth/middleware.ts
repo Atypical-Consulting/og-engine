@@ -1,5 +1,6 @@
 import type { Context, Next } from 'hono';
 import { findSessionByToken, findUserById, refreshSession } from '../db/index';
+import { ensureCurrentFreePeriod } from '../db/quota';
 
 /**
  * Parse a named cookie from the Cookie header.
@@ -51,11 +52,15 @@ export function sessionMiddleware() {
       return c.redirect(`/auth/login?returnTo=${returnTo}`);
     }
 
-    const user = findUserById(session.user_id);
-    if (!user) {
+    const stored = findUserById(session.user_id);
+    if (!stored) {
       clearSessionCookie(c);
       return c.redirect('/auth/login');
     }
+
+    // Keep the dashboard's usage figures on the current free-tier period even if
+    // the monthly reset cron missed a month (ATY-271). See src/db/quota.ts.
+    const user = ensureCurrentFreePeriod(stored);
 
     // Refresh session expiry on each valid request
     refreshSession(session.id);
