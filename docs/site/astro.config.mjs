@@ -93,7 +93,7 @@ export default defineConfig({
                   name: 'Starter',
                   price: '10',
                   priceCurrency: 'EUR',
-                  description: '10,000 renders/month with WebP output',
+                  description: '10,000 renders/month, all fonts, all formats, all templates',
                 },
                 {
                   '@type': 'Offer',
