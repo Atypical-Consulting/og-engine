@@ -29,6 +29,7 @@ on:
       - 'scripts/download-fonts.ts'
       - 'scripts/probe-glyph-coverage.ts'
       - 'scripts/assert-template-glyphs.ts'
+      - 'scripts/lib/**'
       - 'src/schemas/request.ts'
       - 'Dockerfile'
       - '.github/workflows/container-render-probe.yml'
