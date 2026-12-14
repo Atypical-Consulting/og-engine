@@ -46,7 +46,7 @@ export default function BenchmarkCounters() {
         <div className="bench-hero-value">
           {heroNumber}<span className="bench-hero-suffix">x</span>
         </div>
-        <div className="bench-hero-label">faster than cold-start headless Chrome</div>
+        <div className="bench-hero-label">faster than cold-start Puppeteer</div>
       </div>
 
       {/* Side-by-side comparison */}
