@@ -24,7 +24,7 @@ import { reportStripePriceConfig } from './billing/prices';
 import { dashboardRoutes } from './dashboard/routes';
 import { registerFonts } from './engine/fonts';
 import { pageViewTracking } from './middleware/analytics';
-import { authMiddleware, optionalAuthMiddleware, planGate, usageTracking } from './middleware/auth';
+import { authMiddleware, optionalAuthMiddleware, planGate, quotaGate, usageTracking } from './middleware/auth';
 import { errorHandler } from './middleware/error-handler';
 import { rateLimit } from './middleware/rate-limit';
 import { openapiRoutes } from './openapi/swagger';
@@ -72,29 +72,41 @@ app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20 }));
 const authEnabled = process.env.AUTH_ENABLED !== 'false';
 
 if (authEnabled) {
-  // Protected endpoints — require API key + track usage
-  app.use('/render', authMiddleware(), usageTracking('/render'));
-  app.use('/render/batch', authMiddleware(), planGate('batch'), usageTracking('/render/batch'));
-  app.use('/render/from-url', authMiddleware(), usageTracking('/render/from-url'));
+  // Metered endpoints — require API key, enforce quota, track usage.
+  // quotaGate() is deliberately explicit here rather than folded into
+  // authMiddleware(): it belongs to routes that *consume* renders, not to
+  // authentication (ATY-298). Adding a new render endpoint means adding both.
+  app.use('/render', authMiddleware(), quotaGate(), usageTracking('/render'));
+  app.use('/render/batch', authMiddleware(), quotaGate(), planGate('batch'), usageTracking('/render/batch'));
+  app.use('/render/from-url', authMiddleware(), quotaGate(), usageTracking('/render/from-url'));
 
   // Optional auth for /validate (per DECISIONS.md Decision 3)
   app.use('/validate', optionalAuthMiddleware());
 
-  // Usage endpoint — requires auth
+  // Usage endpoint — requires auth, and NO quota gate. GET /usage is the only
+  // way to read your remaining quota (no response header reports it), so it has
+  // to answer when you are at quota — that is the moment it matters (ATY-298).
+  // Do not add quotaGate() here — tests/middleware/quota-gate-mounts.test.ts
+  // reads this file and fails if you do.
   app.use('/usage', authMiddleware());
 
   // Custom templates — auth is applied per-route in src/api/templates.ts
   // so it doesn't shadow the /templates/gallery/ docs page. planGate stays
   // path-wide: it no-ops when no apiKey is set in context, so docs requests
-  // fall through to the static handler.
+  // fall through to the static handler. No quota gate: template CRUD renders
+  // nothing.
   app.use('/templates', planGate('custom_templates'));
   app.use('/templates/*', planGate('custom_templates'));
 
-  // Webhook triggers — requires auth
+  // Webhook triggers — requires auth. Creating, listing and deleting a trigger
+  // consumes no renders, so those are not quota-gated. Firing one does: it runs
+  // a real renderCard(), so /triggers/:id/fire keeps the gate (ATY-298).
   app.use('/triggers', authMiddleware());
   app.use('/triggers/*', authMiddleware());
+  app.use('/triggers/:id/fire', quotaGate());
 
-  // Billing portal — requires auth
+  // Billing portal — requires auth, and NO quota gate: this is the Stripe
+  // portal link, i.e. the upgrade path a user at quota is being sent to.
   app.use('/billing/*', authMiddleware());
 }
 

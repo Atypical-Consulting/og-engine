@@ -26,7 +26,16 @@ export function canAccessFeature(plan: Plan, feature: string): boolean {
 
 /**
  * Required auth middleware — rejects unauthenticated requests.
- * Checks user-level quota and increments usage.
+ *
+ * Authentication only. It resolves the API key and user into the context and
+ * stops there; it deliberately does NOT enforce quota (ATY-298). Quota is a
+ * separate, opt-in gate — see `quotaGate()` — because this middleware also
+ * guards reads that consume nothing (`GET /usage`, `GET /billing/portal`,
+ * template and trigger CRUD). When the quota check lived here, every route
+ * mounted with `authMiddleware()` silently inherited a 429 it did not want,
+ * and the one endpoint that reports your quota became unreadable at quota.
+ *
+ * Any route that consumes renders MUST compose `quotaGate()` after this.
  */
 export function authMiddleware() {
   return async (c: Context, next: Next) => {
@@ -58,13 +67,38 @@ export function authMiddleware() {
 
     const user = record.user_id ? findUserById(record.user_id) : null;
 
-    // Known limitation (ATY-247): this is an "any room left?" check, not a
-    // "room for N renders?" check. It cannot be, because the request body is not
-    // parsed here and a batch's billable count is only known once the renders
-    // settle. A user at 49,999/50,000 sending a 50-item batch is therefore
-    // admitted and metered to 50,049 — the period can overshoot its limit by at
-    // most batch_max - 1 = 49 renders, once, and the next request is rejected.
-    // A pre-flight reservation would close that; see ATY-250.
+    c.set('apiKey', record);
+    if (user) c.set('user', user);
+    await next();
+  };
+}
+
+/**
+ * Quota gate — returns 429 when the user has no monthly renders left.
+ *
+ * Mount this ONLY on endpoints that consume renders, and always after
+ * `authMiddleware()` (it reads the `user` this sets in context). Endpoints that
+ * merely read or configure must not carry it: `GET /usage` is the only way to
+ * read your remaining quota, so gating it made the number unreadable at exactly
+ * the moment it matters, and `GET /billing/portal` is the upgrade path itself
+ * (ATY-298).
+ *
+ * No user in context = no gate. That matches `authMiddleware()`, which admits a
+ * valid key whose `user_id` does not resolve, and keeps this middleware a pure
+ * add-on rather than a second authentication check.
+ *
+ * Known limitation (ATY-247): this is an "any room left?" check, not a
+ * "room for N renders?" check. It cannot be, because the request body is not
+ * parsed here and a batch's billable count is only known once the renders
+ * settle. A user at 49,999/50,000 sending a 50-item batch is therefore
+ * admitted and metered to 50,049 — the period can overshoot its limit by at
+ * most batch_max - 1 = 49 renders, once, and the next request is rejected.
+ * A pre-flight reservation would close that; see ATY-250.
+ */
+export function quotaGate() {
+  return async (c: Context, next: Next) => {
+    const user = c.get('user' as never) as UserRecord | undefined;
+
     if (user && user.calls_used >= user.calls_limit) {
       return c.json(
         {
@@ -83,8 +117,6 @@ export function authMiddleware() {
       );
     }
 
-    c.set('apiKey', record);
-    if (user) c.set('user', user);
     await next();
   };
 }

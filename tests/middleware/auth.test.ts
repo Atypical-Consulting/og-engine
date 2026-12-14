@@ -1,7 +1,13 @@
 import { Hono } from 'hono';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { type ApiKeyRecord, closeDb, createApiKey, createUser, updatePlan } from '../../src/db';
-import { authMiddleware, canAccessFeature, optionalAuthMiddleware, planGate } from '../../src/middleware/auth';
+import {
+  authMiddleware,
+  canAccessFeature,
+  optionalAuthMiddleware,
+  planGate,
+  quotaGate,
+} from '../../src/middleware/auth';
 
 beforeEach(() => {
   closeDb();
@@ -52,20 +58,74 @@ describe('authMiddleware', () => {
     expect(body.email).toBe('auth@example.com');
   });
 
-  it('rejects when quota exceeded', async () => {
+  // ATY-298: authentication does not enforce quota. The gate used to live here,
+  // which meant every route mounted with authMiddleware() inherited a 429 —
+  // including GET /usage, the only endpoint that reports your remaining quota.
+  // A route that consumes renders composes quotaGate() explicitly.
+  it('admits a request at quota — quota is not an auth concern', async () => {
     const user = createUser('quota@example.com');
     const record = createApiKey(user.id);
-    // Exhaust quota by setting calls_used = calls_limit on the user
-    const { getDb } = await import('../../src/db');
-    getDb().prepare('UPDATE users SET calls_used = calls_limit WHERE id = ?').run(user.id);
+    await exhaustQuota(user.id);
 
     const app = createApp();
     const res = await app.request('/protected', {
       headers: { Authorization: `Bearer ${record.key}` },
     });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.email).toBe('quota@example.com');
+  });
+});
+
+/** Drives calls_used up to calls_limit for the given user. */
+async function exhaustQuota(userId: string) {
+  const { getDb } = await import('../../src/db');
+  getDb().prepare('UPDATE users SET calls_used = calls_limit WHERE id = ?').run(userId);
+}
+
+describe('quotaGate', () => {
+  function createApp() {
+    const app = new Hono();
+    app.use('/metered', authMiddleware(), quotaGate());
+    app.get('/metered', (c) => c.text('rendered'));
+    return app;
+  }
+
+  it('returns 429 quota_exceeded when at the limit', async () => {
+    const user = createUser('gate-at-limit@example.com');
+    const record = createApiKey(user.id);
+    await exhaustQuota(user.id);
+
+    const res = await createApp().request('/metered', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
     expect(res.status).toBe(429);
     const body = await res.json();
     expect(body.error).toBe('quota_exceeded');
+    expect(body.details.limit).toBe(500);
+    expect(body.details.used).toBe(500);
+    expect(body.details.plan).toBe('free');
+    expect(body.details.upgradeUrl).toBe('https://og-engine.com/pricing');
+  });
+
+  it('passes through below the limit', async () => {
+    const user = createUser('gate-under-limit@example.com');
+    const record = createApiKey(user.id);
+
+    const res = await createApp().request('/metered', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('rendered');
+  });
+
+  it('is a no-op with no user in context', async () => {
+    const app = new Hono();
+    app.use('/metered', quotaGate());
+    app.get('/metered', (c) => c.text('rendered'));
+
+    const res = await app.request('/metered');
+    expect(res.status).toBe(200);
   });
 });
 

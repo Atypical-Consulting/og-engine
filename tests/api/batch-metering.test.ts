@@ -26,7 +26,7 @@ const { batchRoute } = await import('../../src/api/batch');
 const { renderRoute } = await import('../../src/api/render');
 const { renderFromUrlRoute } = await import('../../src/api/render-from-url');
 const { closeDb, createApiKey, createUser, findUserById, incrementUsage, updatePlan } = await import('../../src/db');
-const { authMiddleware, usageTracking } = await import('../../src/middleware/auth');
+const { authMiddleware, quotaGate, usageTracking } = await import('../../src/middleware/auth');
 
 beforeEach(() => {
   closeDb();
@@ -41,7 +41,7 @@ afterAll(() => {
 /** Mirrors the /render/batch stack in src/index.ts, minus planGate. */
 function batchApp() {
   const app = new Hono();
-  app.use('/render/batch', authMiddleware(), usageTracking('/render/batch'));
+  app.use('/render/batch', authMiddleware(), quotaGate(), usageTracking('/render/batch'));
   app.route('/', batchRoute);
   return app;
 }
@@ -133,9 +133,10 @@ describe('POST /render/batch — quota is metered per render, not per request', 
   });
 
   // The quota gate is "any room left?", not "room for N?" — see the comment on
-  // authMiddleware. This pins the real behaviour so that changing it is a
-  // deliberate act: the batch is admitted whole and the period overshoots by at
-  // most batch_max - 1, once; the next request is then rejected.
+  // quotaGate (ATY-298 moved it out of authMiddleware). This pins the real
+  // behaviour so that changing it is a deliberate act: the batch is admitted
+  // whole and the period overshoots by at most batch_max - 1, once; the next
+  // request is then rejected.
   it('admits a 50-item batch at 49,990/50,000, overshoots to 50,040, then 429s', async () => {
     const { user, record } = proUser('batch-overshoot@example.com');
     const app = batchApp();
@@ -160,7 +161,7 @@ describe('single-render endpoints still bill exactly 1', () => {
   it('bills 1 per /render call', async () => {
     const { user, record } = proUser('single-render@example.com');
     const app = new Hono();
-    app.use('/render', authMiddleware(), usageTracking('/render'));
+    app.use('/render', authMiddleware(), quotaGate(), usageTracking('/render'));
     app.route('/', renderRoute);
 
     const before = callsUsed(user.id);
@@ -179,7 +180,7 @@ describe('single-render endpoints still bill exactly 1', () => {
   it('bills 1 per /render/from-url call', async () => {
     const { user, record } = proUser('single-from-url@example.com');
     const app = new Hono();
-    app.use('/render/from-url', authMiddleware(), usageTracking('/render/from-url'));
+    app.use('/render/from-url', authMiddleware(), quotaGate(), usageTracking('/render/from-url'));
     app.route('/', renderFromUrlRoute);
 
     // The route's only outbound call is the page fetch; stub it rather than
