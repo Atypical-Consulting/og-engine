@@ -42,11 +42,11 @@ POST https://og-engine.com/render/batch
 
 | Field | Type | Required | Constraints | Description |
 |---|---|---|---|---|
-| `items` | array | Yes | 1–100 items | Array of render request objects |
+| `items` | array | Yes | 1–50 items | Array of render request objects |
 
 Each item in `items` is a full render request body. See [POST /render](/api-reference/render/) for the complete field reference. Items can have different formats, templates, and styles. Each item may also include `variables` and `images` fields to supply template interpolation data or named server-fetched images for that specific render.
 
-**Maximum items per request:** 100
+**Maximum items per request:** 50. A batch of 51 or more returns `400 invalid_request`.
 
 ## Example Request
 
@@ -135,22 +135,27 @@ If **all** items fail, the API returns a `400` JSON error response instead of a 
 }
 ```
 
-## Rate Limiting
+## Quota
 
-Each successfully rendered item in the batch consumes one render from your monthly quota. A batch of 50 items uses 50 renders. Failed items do not consume quota.
+Each successfully rendered item in the batch consumes one render from your monthly quota. A batch of 50 items uses 50 renders. Failed items do not consume quota, and a batch in which every item fails consumes none.
 
-The `X-RateLimit-Remaining` header in the response reflects the quota after the batch completes.
+The number billed is the same number the response reports in `X-Batch-Count`.
+
+The quota check runs before the batch, and it only asks whether you have *any* renders left — not whether you have room for every item. A batch sent with 10 renders remaining is therefore accepted in full and can take your usage past the limit by up to 49 renders; the next request is then rejected with `quota_exceeded`. Read `GET /usage` before a large batch if you need to stay strictly inside the limit.
+
+`X-RateLimit-Remaining` is **not** your monthly quota — it counts requests left in the current per-minute window. Read the monthly figure from [`GET /usage`](/api-reference/usage/).
 
 ## Error Responses
 
 | Status | Code | Cause |
 |---|---|---|
 | 400 | `invalid_request` | `items` is missing, empty, or not an array |
-| 400 | `invalid_request` | `items` contains more than 100 entries |
+| 400 | `invalid_request` | `items` contains more than 50 entries |
 | 400 | `invalid_request` | Every item failed, so there are no images to return |
 | 401 | `unauthorized` | Missing or invalid API key |
 | 402 | `plan_required` | Batch endpoint not available on Free or Starter plan |
-| 429 | `rate_limited` | Not enough quota remaining to complete the batch |
+| 429 | `quota_exceeded` | Monthly render quota already exhausted when the batch arrived |
+| 429 | `rate_limited` | Per-minute request window exhausted |
 | 500 | `server_error` | Internal error |
 
 ## SDK Example
