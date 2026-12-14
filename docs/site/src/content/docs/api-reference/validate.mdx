@@ -85,6 +85,7 @@ curl -X POST https://og-engine.com/validate \
 | `title.lines` | number | Number of lines the title wraps to |
 | `title.maxLines` | number | Maximum lines allowed — your `maxTitleLines`, or the format's limit |
 | `title.overflow` | boolean | `true` if `lines > maxLines` |
+| `description` | object | **Omitted entirely** when the request carried no `description` |
 | `description.lines` | number | Number of lines the description wraps to |
 | `description.maxLines` | number | Maximum lines allowed — your `maxDescLines`, or the format's limit |
 | `description.overflow` | boolean | `true` if `lines > maxLines` |

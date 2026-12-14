@@ -102,6 +102,20 @@ describe('POST /validate', () => {
     expect(body.description.lines).toBeGreaterThan(0);
   });
 
+  // The other half of the SDK's `description?:` — if the server ever started
+  // emitting the key (as `null`, or as zero lines), consumers narrowing on
+  // `result.description?.overflow` would silently read a measurement of
+  // nothing. Omission is the contract, on both the plain and autoFit paths.
+  it.each([{ autoFit: false }, { autoFit: true }])(
+    'omits description entirely when none was sent (%o)',
+    async (opts) => {
+      const res = await post({ format: 'og', title: 'Hello world', ...opts });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect('description' in body).toBe(false);
+    },
+  );
+
   // No single number is the default: the route falls back to the requested
   // format's own limit. The spec advertised `maxTitleLines: 3`, which is right
   // for og/twitter/linkedin and wrong for square (4), story (5) and readme (2).
