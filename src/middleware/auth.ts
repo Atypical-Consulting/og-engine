@@ -8,6 +8,7 @@ import {
   type Plan,
   type UserRecord,
 } from '../db';
+import { ensureCurrentFreePeriod } from '../db/quota';
 
 // Plan feature access per DECISIONS.md
 // Output formats are never gated: png, webp and pdf all cost one render on every
@@ -56,7 +57,12 @@ export function authMiddleware() {
       );
     }
 
-    const user = record.user_id ? findUserById(record.user_id) : null;
+    const stored = record.user_id ? findUserById(record.user_id) : null;
+    // Roll a free user into the current calendar month before judging their
+    // quota. The monthly reset cron failed six times and skipped a month
+    // (ATY-271); without this, that leaves capped free users capped forever.
+    // No-op for paid plans and inside the current period. See src/db/quota.ts.
+    const user = stored ? ensureCurrentFreePeriod(stored) : null;
 
     // Known limitation (ATY-247): this is an "any room left?" check, not a
     // "room for N renders?" check. It cannot be, because the request body is not
