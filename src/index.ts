@@ -100,10 +100,19 @@ if (authEnabled) {
 
   // Webhook triggers — requires auth. Creating, listing and deleting a trigger
   // consumes no renders, so those are not quota-gated. Firing one does: it runs
-  // a real renderCard(), so /triggers/:id/fire keeps the gate (ATY-298).
+  // a real renderCard(), so /triggers/:id/fire keeps the gate (ATY-298) and is
+  // metered like every other render endpoint (ATY-302). The gate alone only
+  // stopped a user already *at* the limit; without usageTracking nothing
+  // counted the renders that got them there, so trigger fires were free and
+  // invisible to GET /usage.
+  //
+  // '/triggers/fire' is the permanent render_history.endpoint key for this
+  // path. It is not the route pattern (no ':id') on purpose: the analytics
+  // split is per endpoint, not per trigger, and renaming it later would break
+  // the historical series.
   app.use('/triggers', authMiddleware());
   app.use('/triggers/*', authMiddleware());
-  app.use('/triggers/:id/fire', quotaGate());
+  app.use('/triggers/:id/fire', quotaGate(), usageTracking('/triggers/fire'));
 
   // Billing portal — requires auth, and NO quota gate: this is the Stripe
   // portal link, i.e. the upgrade path a user at quota is being sent to.

@@ -53,6 +53,8 @@ POST https://og-engine.com/triggers/:id/fire
 
 Re-renders the image using the saved config and POSTs the binary result to your callback URL.
 
+Firing a trigger produces a real render, so it **costs one render against your monthly quota** — the same as a `POST /render` call. It shows up in `GET /usage` under the `/triggers/fire` endpoint, and returns `429 quota_exceeded` once your quota is used up. Creating, listing and deleting triggers are free.
+
 ### Optional Content Overrides
 
 Pass a JSON body to override title, description, author, or tag without changing the saved config:
@@ -125,3 +127,4 @@ DELETE https://og-engine.com/triggers/:id
 | 400 | `invalid_request` | Invalid URL or render config |
 | 401 | `unauthorized` | Missing API key |
 | 404 | `not_found` | Trigger not found or doesn't belong to you |
+| 429 | `quota_exceeded` | Monthly render quota used up (fire only) |

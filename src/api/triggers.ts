@@ -110,6 +110,19 @@ triggersRoute.delete('/triggers/:id', async (c) => {
  *
  * Body (optional): { "title": "new title", "description": "new desc" }
  * These override the saved renderConfig values.
+ *
+ * Metered: this runs a real renderCard(), so it costs one render and is
+ * mounted with usageTracking('/triggers/fire') in src/index.ts (ATY-302).
+ * Two consequences are deliberate:
+ *
+ *  - The response carries X-Render-Time-Ms. usageTracking reads that header to
+ *    fill render_history.render_time_ms; without it the row lands with a null
+ *    duration and the endpoint drops out of every latency figure.
+ *  - A failed callback delivery still bills. The render was produced and paid
+ *    for in CPU before we ever dialled the caller's URL, and the handler
+ *    answers 200 with deliveryStatus: 'failed' precisely because the render
+ *    succeeded. Not billing it would let anyone render for free by pointing a
+ *    trigger at a URL that refuses the POST.
  */
 triggersRoute.post('/triggers/:id/fire', async (c) => {
   const record = c.get('apiKey' as never) as ApiKeyRecord | undefined;
@@ -137,6 +150,7 @@ triggersRoute.post('/triggers/:id/fire', async (c) => {
   };
 
   // Render
+  const t0 = performance.now();
   const result = await renderCard({
     title: config.title,
     description: config.description ?? '',
@@ -157,6 +171,8 @@ triggersRoute.post('/triggers/:id/fire', async (c) => {
     outputQuality: config.output?.quality ?? 90,
   });
 
+  const renderTimeMs = (performance.now() - t0).toFixed(2);
+
   // Deliver to callback URL (fire-and-forget with error capture)
   let deliveryStatus = 'delivered';
   let deliveryError: string | undefined;
@@ -168,7 +184,7 @@ triggersRoute.post('/triggers/:id/fire', async (c) => {
         'Content-Type': result.contentType,
         'X-Webhook-Id': webhook.id,
         'X-Webhook-Secret': webhook.secret,
-        'X-Render-Time-Ms': '0',
+        'X-Render-Time-Ms': renderTimeMs,
       },
       body: new Uint8Array(result.buffer),
     });
@@ -181,6 +197,8 @@ triggersRoute.post('/triggers/:id/fire', async (c) => {
     deliveryStatus = 'failed';
     deliveryError = err instanceof Error ? err.message : 'Unknown error';
   }
+
+  c.header('X-Render-Time-Ms', renderTimeMs);
 
   return c.json({
     triggered: true,
