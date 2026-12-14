@@ -4,6 +4,12 @@ import react from '@astrojs/react';
 
 export default defineConfig({
   site: 'https://og-engine.com',
+  redirects: {
+    // ATY-183: this post was unpublished (it described a library OG Engine does
+    // not use). The slug is in the production sitemap, so it redirects to the
+    // blog index rather than 404ing.
+    '/blog/how-pretext-measures-text/': '/blog/',
+  },
   integrations: [
     starlight({
       title: 'OG Engine',
@@ -190,7 +196,6 @@ export default defineConfig({
           items: [
             { label: 'All Posts', link: '/blog/' },
             { label: 'Why We Built OG Engine', link: '/blog/why-we-built-og-engine/' },
-            { label: 'How Pretext Measures Text', link: '/blog/how-pretext-measures-text/' },
             { label: 'Multilingual OG Images', link: '/blog/multilingual-og-images/' },
           ],
         },

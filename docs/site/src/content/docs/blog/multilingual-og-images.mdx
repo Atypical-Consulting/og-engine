@@ -1,6 +1,6 @@
 ---
-title: "Multilingual OG Images: CJK, Arabic, and Mixed Scripts"
-description: Most OG image generators break on CJK and Arabic text. OG Engine handles bidirectional text, grapheme clusters, and mixed scripts natively. Emoji glyphs are not rendered.
+title: "Multilingual OG Images: What Renders, What Wraps, and What You Break Yourself"
+description: OG Engine renders CJK and Arabic glyphs from four bundled Noto families. Automatic line breaking is whitespace-based, so Japanese and Chinese titles need a literal newline. Emoji do not render.
 head:
   - tag: script
     attrs:
@@ -9,8 +9,8 @@ head:
       {
         "@context": "https://schema.org",
         "@type": "Article",
-        "headline": "Multilingual OG Images: CJK, Arabic, and Mixed Scripts",
-        "description": "Most OG image generators break on CJK and Arabic text. OG Engine handles bidirectional text, grapheme clusters, and mixed scripts natively. Emoji glyphs are not rendered.",
+        "headline": "Multilingual OG Images: What Renders, What Wraps, and What You Break Yourself",
+        "description": "OG Engine renders CJK and Arabic glyphs from four bundled Noto families. Automatic line breaking is whitespace-based, so Japanese and Chinese titles need a literal newline. Emoji do not render.",
         "author": {
           "@type": "Organization",
           "name": "OG Engine",
@@ -25,111 +25,166 @@ head:
             "url": "https://og-engine.com/og-image.svg"
           }
         },
-        "datePublished": "2026-04-01",
+        "datePublished": "2026-12-14",
+        "dateModified": "2026-12-14",
         "image": "https://og-engine.com/og-image.svg",
         "mainEntityOfPage": "https://og-engine.com/blog/multilingual-og-images/"
       }
 ---
 
-If your product serves users who write in Japanese, Arabic, Chinese or Korean, your OG image generator probably has bugs you haven't noticed yet. One up-front caveat before we start: OG Engine does not render emoji glyphs. If your titles contain emoji, read [Emoji: measured correctly, not drawn](#emoji-measured-correctly-not-drawn) first.
+Short answer, so you can stop reading early if it settles your question:
 
-## The Problem
+- **Glyphs render.** Japanese, Simplified Chinese, Korean and Arabic all draw correctly from four bundled Noto families. Arabic is shaped and reordered properly.
+- **Automatic line breaking is whitespace-based.** OG Engine wraps on spaces. A Japanese or Chinese title has no spaces, so it will not wrap on its own — it renders as one long line and runs off the edge of the card.
+- **The fix is one character.** Put a literal newline where you want the break. OG Engine honours it.
+- **Emoji do not render at all.** No bundled family is an emoji face, so an emoji comes out as an empty box.
 
-Most OG image solutions use one of two approaches:
+Everything below shows the measurements. All of it was run against the production API on 14 December 2026, on `v0.3.0`.
 
-1. **HTML/CSS in headless Chrome** — works for all scripts, but costs ~130ms warm and ~660ms cold ([benchmarked](/benchmarks/)), and 200MB per render
-2. **Simple Canvas text drawing** — fast, but breaks on:
-   - CJK line wrapping (breaks mid-word or at wrong characters)
-   - Arabic bidirectional text (renders backwards or disconnects letter forms)
-   - Emoji sequences (splits multi-codepoint emoji into broken symbols)
-   - Mixed scripts (Japanese + English in one title)
+## Check it yourself in one request
 
-OG Engine gets the CJK, Arabic and mixed-script cases right, because it uses Pretext for text segmentation rather than naive string splitting. It gets emoji *segmentation* right for the same reason — but it has no emoji font to draw with, so the glyph itself comes out as an empty box. That limitation is detailed below.
+`POST /validate` needs no API key. It returns the line count OG Engine would produce for a given title, format and font — which is exactly the number you need before you render anything.
 
-## CJK: Chinese, Japanese, Korean
+```bash
+curl -s -X POST https://og-engine.com/validate \
+  -H 'Content-Type: application/json' \
+  -d '{"format":"og","title":"サーバーサイドの画像生成ブラウザ不要の高速レンダリング","font":"Noto Sans JP"}'
+```
 
-CJK text doesn't use spaces between words. Line breaking follows specific rules:
+```json
+{"fits":true,"title":{"lines":1,"maxLines":3,"overflow":false},"computeTimeMs":16.89}
+```
 
-- **Can break** between most CJK characters
-- **Cannot break** before punctuation like `。`, `、`, `)`, `」`
-- **Cannot break** after opening punctuation like `(`, `「`
-- **Mixed text** (CJK + Latin) requires break opportunities at script boundaries
+One line. That title is 27 Japanese characters at the default title size of 48px; the `og` format gives you 1072px of content width, and those 27 characters measure 1295px. It does not fit, and `fits: true` is only telling you that one line is fewer than the three-line maximum — it is not telling you the line is narrower than the card.
 
-OG Engine ships with **Noto Sans JP** pre-loaded, covering all CJK Unified Ideographs, Hiragana, and Katakana.
+Now add the break:
 
-### Example
+```bash
+curl -s -X POST https://og-engine.com/validate \
+  -H 'Content-Type: application/json' \
+  -d '{"format":"og","title":"サーバーサイドの画像生成\nブラウザ不要の高速レンダリング","font":"Noto Sans JP"}'
+```
+
+```json
+{"fits":true,"title":{"lines":2,"maxLines":3,"overflow":false},"computeTimeMs":1.55}
+```
+
+Two lines, of 12 and 15 characters, measuring 575px and 720px. Both fit inside 1072px.
+
+| Title | Lines | Widest line | Result |
+|---|---|---|---|
+| 27 CJK characters, no newline | 1 | 1295px | clipped at the right edge |
+| Same title, one newline at the clause break | 2 | 720px | fits |
+
+## Why it breaks: the wrap is whitespace-based
+
+OG Engine measures text with the Skia text engine behind [`@napi-rs/canvas`](https://github.com/Brooooooklyn/canvas) and wraps it with a greedy word-fitting pass. The algorithm is small enough to describe in full:
+
+1. Split the string on newlines into paragraphs.
+2. Split each paragraph on `/\s+/` into words.
+3. Measure each word; start a new line when the next word would exceed the content width.
+
+That is all of it (`src/engine/text-measure.ts`). It is fast — the measurement phase of a render is about 0.1ms, against roughly 21ms for the PNG encode ([benchmarks](/benchmarks/)) — and it is correct for every script that separates words with spaces. It is also, deliberately, not where OG Engine's speed comes from; that is [the browser we never launch](/blog/why-we-built-og-engine/).
+
+It has no notion of a line-break opportunity *inside* a run of characters. Chinese, Japanese and Korean do not space their words, so step 2 yields exactly one "word": the entire title. There is nowhere to break, so nothing breaks.
+
+This is a real limitation, not a setting you missed. There is no `wordBreak` option that changes it today.
+
+## CJK: insert your own breaks
+
+The recipe, in order:
+
+1. Decide the break points yourself. For a title you are writing by hand that is trivial, and usually better than an algorithm would manage — you know where the clause ends.
+2. Send the title with a newline in it (`\n` inside the JSON string).
+3. Call `/validate` first if the title is user-generated and you cannot eyeball it.
+
+```bash
+curl -X POST https://og-engine.com/render \
+  -H "Authorization: Bearer oge_sk_..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "format": "og",
+    "title": "サーバーサイドの画像生成\nブラウザ不要の高速レンダリング",
+    "style": { "font": "Noto Sans JP" }
+  }' \
+  --output card-ja.png
+```
+
+If your titles are user-generated and you cannot insert breaks by hand, the honest options are: cap the title length so one line always fits, or segment the string yourself before you send it. The cap is easy to compute — full-width CJK glyphs in Noto Sans JP are square, so at the default 48px each one is 48px wide and exactly **22 of them fit** in the `og` format's 1072px. For `Intl.Segmenter`, which is in every current runtime, the word boundaries come out of the box:
+
+```js
+const seg = new Intl.Segmenter('ja', { granularity: 'word' });
+const words = [...seg.segment(title)].map((s) => s.segment);
+// group `words` into lines of your own chosen max length, then join those lines with '\n'
+```
+
+That moves the wrap decision into your code, where you can measure it against your own layout.
+
+## Arabic: works, with one alignment caveat
+
+Arabic is space-separated, so the wrap works normally. Shaping and bidirectional reordering are handled by Skia inside `@napi-rs/canvas`, and both come out correct — initial, medial, final and isolated letter forms join as they should, and each line's visual order is right-to-left.
+
+```bash
+curl -s -X POST https://og-engine.com/validate \
+  -H 'Content-Type: application/json' \
+  -d '{"format":"og","title":"إنشاء صور أوبن غراف بدون متصفح على الخادم بسرعة عالية","font":"Noto Sans Arabic"}'
+```
+
+```json
+{"fits":true,"title":{"lines":2,"maxLines":3,"overflow":false},"computeTimeMs":1.7}
+```
+
+The caveat: OG Engine aligns lines according to the template's `layout` setting, not according to the text's direction. With the default `"layout": "left"`, a two-line Arabic title is flush **left**, which reads wrong for RTL — the short line sits under the start of the long one instead of under its end.
+
+`"layout": "center"` reads correctly in both directions:
 
 ```json
 {
   "format": "og",
-  "title": "サーバーサイドの画像生成 — ブラウザ不要",
-  "description": "Pretextエンジンによる高速テキストレイアウト。22msでPNG生成。",
-  "style": { "font": "Noto Sans JP" }
+  "title": "إنشاء صور أوبن غراف بدون متصفح على الخادم بسرعة عالية",
+  "style": { "font": "Noto Sans Arabic", "layout": "center" }
 }
 ```
 
-## Arabic: Bidirectional Text
+Single-line Arabic titles are unaffected either way.
 
-Arabic text is right-to-left (RTL), but numbers and Latin text within Arabic are left-to-right. This creates bidirectional runs that must be reordered for display.
+## Emoji: not rendered
 
-Additionally, Arabic letters change shape based on position:
+None of the 53 bundled families is an emoji face, and there is no option to supply one. An emoji in a title renders as an empty box (`▯`) at the correct width and position — the layout is right, the glyph is missing.
 
-- **Isolated:** ع
-- **Initial:** عـ
-- **Medial:** ـعـ
-- **Final:** ـع
+`Ship Features, Not Browsers 🚀` comes back with the rocket drawn as a box. Keep emoji out of OG Engine titles and descriptions. If emoji are essential to your cards, a Satori-based renderer with its `graphemeImages` escape hatch, or a headless browser, will do what OG Engine does not — see [OG Engine vs Satori](/compare/satori/).
 
-Pretext handles the Unicode Bidirectional Algorithm (UAX #9), and the font shaping is handled by the Canvas text renderer (Skia via @napi-rs/canvas).
+## The fonts that cover non-Latin scripts
 
-OG Engine ships with **Noto Sans Arabic** pre-loaded.
+OG Engine bundles 53 font families. Four of them cover scripts outside Latin:
 
-### Example
-
-```json
-{
-  "format": "og",
-  "title": "إنشاء صور OG بدون متصفح",
-  "description": "محرك تخطيط النص بدون Chrome — 2 مللي ثانية لكل صورة",
-  "style": { "font": "Noto Sans Arabic" }
-}
-```
-
-## Emoji: measured correctly, not drawn
-
-This is the one case OG Engine does not handle today, and it is worth being precise about where the line falls.
-
-Modern emoji are surprisingly complex:
-
-- Flag emoji: 🇫🇷 = two regional indicator symbols
-- Skin tone: 👋🏽 = hand + skin tone modifier
-- Family: 👨‍👩‍👧‍👦 = four people joined by zero-width joiners (7 codepoints, 1 glyph)
-- Compound: ❤️‍🔥 = heart + ZWJ + fire
-
-Naive string operations (like `str.length` or `str.slice()`) break these sequences. Pretext uses grapheme cluster segmentation (UAX #29) to treat each visual emoji as a single unit for line breaking and measurement — so the *layout* is right: a family emoji counts as one cluster, not seven, and a line never breaks in the middle of a ZWJ sequence.
-
-What is missing is the glyph. None of OG Engine's pre-loaded font families is an emoji face, and there is no option to supply one, so an emoji in your text renders as an empty box (`▯`) — "tofu". A title like `Ship Features, Not Browsers 🚀` comes back with the rocket drawn as `▯`, at the correct width, in the correct position.
-
-So the practical guidance is: keep emoji out of OG Engine titles and descriptions for now. If emoji are essential to your cards, a Satori-based renderer with its `graphemeImages` escape hatch, or a headless browser, will do what OG Engine cannot — see [OG Engine vs Satori](/compare/satori/).
-
-## Mixed Script Content
-
-Real-world titles mix scripts: "新機能: OG Engine v0.2 リリース" contains Japanese, Latin, numbers, and punctuation. Pretext handles script boundary detection and applies appropriate break rules for each segment.
-
-## Pre-Loaded Fonts
-
-OG Engine ships with 8 font families covering major script systems:
-
-| Font | Scripts | Use Case |
+| Font | Scripts | Use for |
 |---|---|---|
-| Outfit | Latin | Default, modern geometric |
-| Inter | Latin | Technical, neutral |
-| Noto Sans JP | Latin + CJK | Japanese content |
-| Noto Sans Arabic | Latin + Arabic | Arabic content |
-| Playfair Display | Latin | Editorial, elegant |
-| Sora | Latin | Friendly, rounded |
-| Space Grotesk | Latin | Developer-focused |
-| JetBrains Mono | Latin | Code, monospace |
+| Noto Sans JP | Latin + Japanese | Hiragana, Katakana, Kanji |
+| Noto Sans SC | Latin + Simplified Chinese | Simplified Chinese |
+| Noto Sans KR | Latin + Korean | Hangul |
+| Noto Sans Arabic | Latin + Arabic | Arabic, Persian, Urdu |
 
-## Try It
+Each has Latin coverage too, so a mixed title such as `新機能: OG Engine v0.3 リリース` draws correctly in Noto Sans JP without a fallback — it measures 726px and sits on one line. But the break opportunities in a mixed title are only the spaces the Latin part happens to contribute; the Japanese runs still cannot be split. Budget the width or insert the break.
 
-Test multilingual rendering in the [Playground](/playground/) — no API key needed. Switch fonts, paste CJK or Arabic text, and see the result instantly.
+The live list is always available without a key:
+
+```bash
+curl -s https://og-engine.com/health | jq '.fonts'
+```
+
+## What to take away
+
+| | Works today | What you do |
+|---|---|---|
+| Japanese / Chinese / Korean glyphs | Yes | Pick the matching Noto family |
+| CJK automatic line breaking | No | Insert a newline, or segment with `Intl.Segmenter` |
+| Arabic shaping and bidi | Yes | Nothing |
+| Arabic multi-line alignment | Partially | Use `"layout": "center"` |
+| Emoji glyphs | No | Remove them, or use a different renderer |
+
+If your product is Latin-script with the occasional non-Latin title, OG Engine is fine: validate the title, insert a break when it is CJK, move on. If every title you render is Japanese and user-generated, do the segmentation on your side before you call the API.
+
+## Try it
+
+`POST /validate` needs no key — paste one of the curl commands above and see your own titles measured. When you want the image, [get a free key](/quick-start/) (500 renders/month, no card) or open the [Playground](/playground/) and paste a CJK title with and without a newline.

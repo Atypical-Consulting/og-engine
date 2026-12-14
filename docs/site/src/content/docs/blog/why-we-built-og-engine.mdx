@@ -1,6 +1,6 @@
 ---
 title: Why We Built OG Engine
-description: Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with 10MB — 6-30x faster. Here's why and how.
+description: Headless Chrome costs ~130ms (warm) and 200MB per OG image. OG Engine renders the same images in ~22ms with 10MB — 6x faster than a warm browser, 30x faster than a cold one. Here's why and how.
 head:
   - tag: script
     attrs:
@@ -10,7 +10,7 @@ head:
         "@context": "https://schema.org",
         "@type": "Article",
         "headline": "Why We Built OG Engine",
-        "description": "Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with 10MB — 6-30x faster.",
+        "description": "Headless Chrome costs ~130ms (warm) and 200MB per OG image. OG Engine renders the same images in ~22ms with 10MB — 6x faster than a warm browser, 30x faster than a cold one.",
         "author": {
           "@type": "Organization",
           "name": "OG Engine",
@@ -47,26 +47,31 @@ This takes ~130ms per image (warm browser) or ~660ms (cold start). At 50,000 ima
 
 For rendering text on a background — which is 95% of OG image use cases — this is like driving a semi truck to pick up a letter from the mailbox.
 
-## What Pretext Changes
+## What Actually Changes
 
-[Pretext](https://github.com/chenglou/pretext) is a JavaScript text measurement engine built by Cheng Lou. It handles:
+The win is the browser you never launch, not any one clever component inside the renderer.
 
-- **Unicode segmentation** — correctly identifies grapheme clusters, word boundaries, and line break opportunities
-- **Bidirectional text** — Arabic, Hebrew, and mixed-direction content
-- **CJK line breaking** — Chinese, Japanese, Korean text wrapping rules
-- **Emoji handling** — multi-codepoint emoji sequences treated as single glyphs
+That is worth being precise about, because it is easy to tell this story wrong. Text layout is not the expensive part of making an OG image. Here is where the 21.57ms baseline render actually goes ([benchmarked](/benchmarks/)):
 
-Pretext computes exact text layout — line breaks, heights, overflow — without a browser. The measurement step that takes Chrome 200ms+ takes Pretext under 0.1ms.
+| Phase | What it does | Typical time |
+|---|---|---|
+| Text measurement | Word-wrap computation for title + description | ~0.1ms |
+| Canvas draw | Gradient, grid, glow, text, decorations composited | ~0.05ms |
+| PNG encode | Canvas buffer encoded to PNG binary | ~21ms |
+
+Text layout is 0.5% of the time budget. A faster text measurer would not have made this product. What made it is that none of the other 128ms a warm Puppeteer spends — process launch, HTML parse, CSS cascade, layout tree, Blink paint, screenshot capture — happens at all.
+
+So the measurement step is deliberately ordinary: `@napi-rs/canvas` gives us Skia's `measureText`, and we wrap greedily on whitespace. That is correct for every space-separated script and it costs essentially nothing. It is not where the advantage comes from, and we don't pretend otherwise. (It does have a real limit — space-free scripts like Japanese and Chinese do not wrap on their own. See [Multilingual OG Images](/blog/multilingual-og-images/) for what that means in practice.)
 
 ## The Architecture
 
-OG Engine combines Pretext with server-side Canvas rendering:
+Three steps, no browser:
 
-1. **Pretext measures text** — computes line breaks, line count, total height (< 0.1ms)
+1. **Measure text** — Skia `measureText` plus a greedy whitespace wrap; line breaks, line count, total height (~0.1ms)
 2. **Canvas draws the image** — gradient, grid pattern, accent bar, text, decorations (~0.05ms)
 3. **PNG encode** — Canvas to binary (~21ms)
 
-Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates; text layout + canvas draw take under 1ms. No browser, no DOM, no Xvfb. A single Node.js process handles 500+ concurrent renders.
+Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates; text layout and canvas draw together take under 1ms. No browser, no DOM, no Xvfb. A single Node.js process handles 500+ concurrent renders.
 
 ## The Numbers
 
