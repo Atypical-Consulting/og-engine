@@ -112,7 +112,7 @@ If **all** items fail, the API returns a `400` JSON error response instead of a 
 
 Each successfully rendered item in the batch consumes one render from your monthly quota. A batch of 50 items uses 50 renders. Failed items do not consume quota.
 
-The `X-RateLimit-Remaining` header in the response reflects the quota after the batch completes.
+The `X-RateLimit-*` headers on the response do **not** report quota — they track the request rate limit, which counts the batch as a single request no matter how many items it contains. That is what makes batching the right way to stay under 100 requests per 60 seconds. To read quota after a batch, call [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`.
 
 ## Error Responses
 
