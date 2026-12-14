@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OG Engine API",
-    "description": "Server-side image generation API powered by Pretext's text measurement engine. Replaces Puppeteer/headless Chrome for generating OG images, social cards, email banners, and dynamic visual content. Sub-5ms renders, zero browser dependencies.",
+    "description": "Server-side image generation API powered by Pretext's text measurement engine. Replaces Puppeteer/headless Chrome for generating OG images, social cards, email banners, and dynamic visual content. ~22ms renders, zero browser dependencies.",
     "version": "0.1.0",
     "contact": {
       "name": "OG Engine Support",
@@ -897,8 +897,8 @@
                   {
                     "format": "twitter",
                     "template": "social-card",
-                    "title": "Sub-5ms Image Generation",
-                    "description": "300-500x faster than Puppeteer with zero browser dependencies.",
+                    "title": "~22ms Image Generation",
+                    "description": "6-30x faster than Puppeteer with zero browser dependencies.",
                     "author": "OG Engine",
                     "tag": "Performance",
                     "style": {
