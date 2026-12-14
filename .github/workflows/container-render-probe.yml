@@ -41,6 +41,9 @@ jobs:
   probe:
     name: Build image and render inside it
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@v7
@@ -142,6 +145,59 @@ jobs:
 
           file out/*.png | tee -a out/container-report.txt
 
+      # Stitch the band of each card that carries the glyphs under test into one
+      # strip, using the image's own @napi-rs/canvas so no extra tool is
+      # trusted. Written twice on purpose: the PNG is the lossless artifact, the
+      # WebP exists only to fit inside a PR comment (65 KB cap), which is the
+      # one channel a reviewer without Actions-artifact access can read. The
+      # glyph probe tile gets the same treatment.
+      - name: Compose a compact evidence strip
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/out:/out" og-engine:probe bun -e '
+            const { createCanvas, loadImage } = require("@napi-rs/canvas");
+            const { writeFileSync } = require("node:fs");
+
+            // [file, sourceY, height, caption] — the band of each card holding
+            // the codepoints this probe exists to settle.
+            const bands = [
+              ["/out/container-event-gallery.png", 380, 180, "event (gallery example): date U+1F4C5, location U+1F4CD, speaker U+2605"],
+              ["/out/container-github-repo.png",   510,  90, "github-repo (gallery example): stars U+2605"],
+              ["/out/container-caller-emoji.png",   55, 150, "default: caller-supplied emoji in title + description"],
+            ];
+
+            const W = 760, pad = 10, capH = 22;
+            const scale = W / 1200;
+            const rows = bands.map(([, , h]) => Math.round(h * scale) + capH + pad);
+            const canvas = createCanvas(W, rows.reduce((a, b) => a + b, pad));
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#11151f";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            let y = pad;
+            for (const [file, sy, h, caption] of bands) {
+              const img = await loadImage(file);
+              const dh = Math.round(h * scale);
+              ctx.fillStyle = "rgba(255,255,255,0.55)";
+              ctx.font = "12px sans-serif";
+              ctx.fillText(caption, 4, y + 14);
+              ctx.drawImage(img, 0, sy, 1200, h, 0, y + capH, W, dh);
+              y += dh + capH + pad;
+            }
+
+            writeFileSync("/out/container-evidence-strip.png", canvas.toBuffer("image/png"));
+            writeFileSync("/out/container-evidence-strip.webp", canvas.toBuffer("image/webp", 90));
+
+            // Same for the glyph tile, so both previews fit in one comment.
+            const tile = await loadImage("/out/container-glyph-probe.png");
+            const tc = createCanvas(tile.width, tile.height);
+            tc.getContext("2d").drawImage(tile, 0, 0);
+            writeFileSync("/out/container-glyph-probe.webp", tc.toBuffer("image/webp", 90));
+
+            console.log("strip:", canvas.width + "x" + canvas.height);
+          '
+          ls -l out/container-evidence-strip.* out/container-glyph-probe.*
+
       - name: Upload rendered evidence
         uses: actions/upload-artifact@v7
         if: always()
@@ -149,3 +205,43 @@ jobs:
           name: container-render-probe
           path: out/
           retention-days: 30
+
+      # The probe already fails the job when a required codepoint has no usable
+      # glyph, so the job status is the real verdict. This comment exists so the
+      # coverage table and the rendered bytes are readable without downloading
+      # an artifact — including by an agent that has no Actions API access.
+      - name: Report the probe result on the PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Container render probe — \`${{ job.status }}\`"
+            echo
+            echo "Built \`docker build .\` and rendered inside that image on \`ubuntu-latest\`."
+            echo "Commit: \`$(git rev-parse HEAD)\`"
+            echo
+            echo '```'
+            cat out/container-report.txt 2>/dev/null || echo "(no report produced)"
+            echo '```'
+            echo
+            echo "Lossless PNGs are in the \`container-render-probe\` artifact."
+            echo "The previews below are WebP only so they fit a PR comment."
+            echo
+            for f in out/container-glyph-probe.webp out/container-evidence-strip.webp; do
+              [ -f "$f" ] || continue
+              echo "<details><summary>$(basename "$f") — base64, $(wc -c < "$f") bytes decoded</summary>"
+              echo
+              echo '```'
+              base64 -w0 "$f"
+              echo
+              echo '```'
+              echo
+              echo "</details>"
+              echo
+            done
+          } > comment.md
+          wc -c comment.md
+          gh pr comment "$PR" --body-file comment.md
