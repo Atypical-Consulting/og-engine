@@ -257,3 +257,28 @@ jobs:
           exit 1
         env:
           GIT_SHA: ${{ github.sha }}
+
+      # The sync step stages the value; the deploy above is what applies it. If
+      # that hand-off ever fails quietly, GET /admin/stats answers 401 to a
+      # *correct* token — indistinguishable from a wrong one, and the two causes
+      # have opposite fixes (fix the carrier vs. rotate the value). Asserting the
+      # name landed turns that silent miss into a red run (ATY-136).
+      # `flyctl secrets list` returns names and digests only, never values.
+      - name: Verify ADMIN_STATS_TOKEN reached Fly
+        run: |
+          set -euo pipefail
+          if [ -z "${ADMIN_STATS_TOKEN:-}" ]; then
+            echo "::notice::ADMIN_STATS_TOKEN repo secret is unset — nothing was staged, so there is nothing to verify"
+            exit 0
+          fi
+          # Key case differs across flyctl versions, so accept either spelling.
+          if flyctl secrets list -a og-engine --json \
+            | jq -e 'any(.[]; (.Name // .name) == "ADMIN_STATS_TOKEN")' >/dev/null; then
+            echo "ADMIN_STATS_TOKEN is present in the Fly secret store for og-engine."
+          else
+            echo "::error::repo secret ADMIN_STATS_TOKEN is set, but the name is absent from flyctl secrets list after deploy — the stage/deploy hand-off did not carry it. GET /admin/stats will 401 even with the right token. Fix the carrier; do not rotate the value."
+            exit 1
+          fi
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          ADMIN_STATS_TOKEN: ${{ secrets.ADMIN_STATS_TOKEN }}
