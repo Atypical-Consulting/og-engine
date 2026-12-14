@@ -297,27 +297,72 @@ jobs:
           }
 
           # /health already confirmed this commit is serving, but a rolling
-          # machine can still answer from the previous env for a few seconds.
+          # machine can still answer from the previous env for a few seconds —
+          # and on that env the stats token is simply absent, so 401 is as
+          # transient here as a timeout. Every non-200 is therefore retried.
           stats=""
           for attempt in 1 2 3; do
             stats=$(probe /admin/stats) || stats="000"
             if [ "$stats" = "200" ]; then
               break
             fi
-            echo "attempt $attempt: GET /admin/stats -> $stats — retrying in 10s"
-            sleep 10
+            if [ "$attempt" -lt 3 ]; then
+              echo "attempt $attempt/3: GET /admin/stats -> $stats — retrying in 10s"
+              sleep 10
+            else
+              echo "attempt $attempt/3: GET /admin/stats -> $stats — no attempts left"
+            fi
           done
           if [ "$stats" != "200" ]; then
-            echo "::error::GET /admin/stats answered $stats to the repo-secret token. The value staged cleanly and the deploy reported success, so the stage/deploy hand-off did not reach the machines — fix the carrier, do not rotate the value."
+            # Three codes, three different fixes. Naming the wrong one costs a
+            # rotation that cannot help, or a carrier hunt for a network blip.
+            case "$stats" in
+              000)
+                echo "::error::GET /admin/stats never answered — curl failed to reach the edge on all 3 attempts. The split is unproven, not broken: re-run this job before touching either secret."
+                ;;
+              500)
+                echo "::error::GET /admin/stats answered 500. requireAdminBearer returns 500, not 401, when none of a route's accepted env vars is set (src/api/admin.ts), so neither ADMIN_STATS_TOKEN nor ADMIN_CRON_SECRET is present on the machines. That is an app-env fault, not a wrong value — do not rotate."
+                ;;
+              *)
+                echo "::error::GET /admin/stats answered $stats to the repo-secret token. The value staged cleanly and the deploy reported success, so the stage/deploy hand-off did not reach the machines — fix the carrier, do not rotate the value."
+                ;;
+            esac
             exit 1
           fi
           echo "GET /admin/stats -> 200 with ADMIN_STATS_TOKEN."
 
-          split=$(probe /admin/stripe-price-check) || split="000"
-          if [ "$split" != "401" ]; then
-            echo "::error::GET /admin/stripe-price-check answered $split to the stats token, expected 401. ADMIN_STATS_TOKEN and ADMIN_CRON_SECRET hold the same string: the read-only split has collapsed and the stats token carries the destructive cron authority. Rotate ADMIN_STATS_TOKEN to a fresh value — do not call /admin/reset-free-quotas to confirm."
-            exit 1
-          fi
-          echo "GET /admin/stripe-price-check -> 401 with ADMIN_STATS_TOKEN: the split holds."
+          # The 200 above proves the new env is live, so a 401 here is a real
+          # answer rather than a rolling artefact and needs no retry. The one
+          # thing still worth retrying is no answer at all: a transport blip
+          # must never be reported as "the split collapsed, rotate the token",
+          # which is the most expensive wrong diagnosis this step can emit.
+          split="000"
+          for attempt in 1 2 3; do
+            split=$(probe /admin/stripe-price-check) || split="000"
+            if [ "$split" != "000" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "attempt $attempt/3: GET /admin/stripe-price-check never answered — retrying in 10s"
+              sleep 10
+            fi
+          done
+          case "$split" in
+            401)
+              echo "GET /admin/stripe-price-check -> 401 with ADMIN_STATS_TOKEN: the split holds."
+              ;;
+            200)
+              echo "::error::GET /admin/stripe-price-check answered 200 to the stats token, expected 401. ADMIN_STATS_TOKEN and ADMIN_CRON_SECRET hold the same string: the read-only split has collapsed and the stats token carries the destructive cron authority. Rotate ADMIN_STATS_TOKEN to a fresh value — do not call /admin/reset-free-quotas to confirm."
+              exit 1
+              ;;
+            000)
+              echo "::error::GET /admin/stripe-price-check never answered on any of 3 attempts, so the split is unproven. This is not evidence of a collapse: do NOT rotate, re-run this job."
+              exit 1
+              ;;
+            *)
+              echo "::error::GET /admin/stripe-price-check answered $split to the stats token, expected 401. A 500 means ADMIN_CRON_SECRET itself is unset on the machines; any other code is unexpected. Either way the split is unproven rather than collapsed — investigate before rotating."
+              exit 1
+              ;;
+          esac
         env:
           ADMIN_STATS_TOKEN: ${{ secrets.ADMIN_STATS_TOKEN }}
