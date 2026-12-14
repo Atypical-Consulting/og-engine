@@ -25,8 +25,8 @@ with its baseline on [the benchmarks page](/benchmarks/).
 | Metric | Puppeteer | OG Engine | Improvement |
 |---|---|---|---|
 | **Render time** | ~130ms (warm) / ~660ms (cold) | **~22ms** | 6x faster (warm) / 30x faster (cold) |
-| **Memory per render** | 200–500 MB | **~10 MB** | 20–50x less |
-| **Concurrency per instance** | One Chrome process per parallel render | **500+** concurrent renders in one Node.js process | Architectural — see below |
+| **Memory per render** | ~130 MB | **Under 0.5 MB** | No measurable growth — see below |
+| **Concurrency per instance** | One Chrome process per parallel render | **One process for all of them** | Architectural — see below |
 
 Three further differences are real and matter to your bill, but we do not have a
 benchmark behind any of them, so **we are not publishing a multiplier for them.**
@@ -39,10 +39,11 @@ benchmark behind any of them, so **we are not publishing a multiplier for them.*
 - **CPU per render.** Puppeteer runs a full layout and paint pass through Blink. OG Engine
   does a text measure and a draw — no layout, no paint, no compositor. We have not measured
   CPU per render for either side, so there is no ratio to quote.
-- **Concurrency ceiling.** The `500+` above is our own figure for a single Node.js process.
-  We have not measured where Puppeteer's ceiling actually sits on comparable hardware, so
-  the row states the mechanism — one Chrome process per parallel render against one process
-  for all of them — and not a multiple.
+- **Concurrency ceiling.** We have not measured where either engine's ceiling actually sits
+  on comparable hardware, so the row states the mechanism — one Chrome process per parallel
+  render against one process for all of them — and not a number. `bun run bench:memory`
+  measures the render path in-process, not the HTTP server under real traffic, so it cannot
+  settle this either.
 
 ## Infrastructure Cost
 

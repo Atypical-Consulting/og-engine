@@ -52,14 +52,55 @@ The speed advantage over Puppeteer comes from architecture, not just raw encodin
 - **No browser launch** — zero cold start overhead
 - **No DOM/CSS** — text layout computed mathematically, not via Blink
 - **No Xvfb** — no headless display server required
-- **10MB vs 200-500MB** — per-render memory footprint
-- **500+ concurrent renders** — single Node.js process vs 5-10 Chrome instances
+- **Under 0.5MB vs ~130MB** — per-render memory footprint, measured below
+- **One process for all renders** — rather than one Chrome process per parallel render
+
+## Memory
+
+> Measured on Apple M1 Max, 10 cores, 64 GB, macOS, Bun 1.4.2. Your numbers will vary by hardware. Run `bun run bench:memory` to measure on your own machine.
+
+| Engine | Scenario | Floor (warm, idle) | Per render | Sustained peak | Settled after batch |
+|---|---|---|---|---|---|
+| OG Engine | OG (1200x630) | **238.5 MB** | **under 0.5 MB** | 689.5 MB | 299.5 MB |
+| OG Engine | Story (1080x1920) | **502.2 MB** | **under 0.5 MB** | 1736.1 MB | 658.9 MB |
+| Puppeteer | OG (1200x630) | 215–1413 MB | **~130 MB** | 2324.7 MB | 2183.0 MB |
+
+**Floor** is the resident set with the engine loaded, warm, collected and idle — the fixed
+cost of being ready to serve. **Size a deployment from this column**, not from the
+per-render one: for both engines the fixed cost dominates, and for OG Engine it is
+essentially the whole cost. **Sustained peak** is where RSS goes with renders arriving
+flat out and the collector falling behind; it is not divisible by a render count, and it
+is what decides whether a container OOMs.
+
+Two things this table is careful about:
+
+- **Puppeteer's floor is a range, not a figure.** Chrome runs as a ~19-process tree, and
+  summing per-process RSS counts every shared page once per process. 1413 MB is that sum —
+  an upper bound; 215 MB is its largest single process — a lower bound. The truth is
+  between them and we have not isolated it. OG Engine is one process, so its two bounds are
+  the same number. **We are not claiming OG Engine has the smaller idle footprint** — on
+  this data it may not.
+- **"Under 0.5 MB" is a measurement ceiling, not a rounded figure.** Across 20
+  single-render probes the largest growth observed was 0.4 MB, against a 2.88 MB RGBA
+  framebuffer. A warm process reuses pages it has already mapped, so an additional render
+  mostly costs nothing resident. The honest statement is that per-render growth is below
+  what RSS sampling can resolve — not that it is zero.
+
+Full table, method and caveats: [`benchmarks/results/2026-12-14-report.md`](https://github.com/Atypical-Consulting/og-engine/blob/main/benchmarks/results/2026-12-14-report.md).
+
+**Concurrency is not measured.** `bench:memory` exercises the render path in-process, not
+the HTTP server under real traffic, so it cannot support a claim about concurrent
+*requests*. No concurrency figure on this site is sourced to it.
 
 ## Methodology
 
 - **OG Engine:** 1000 iterations per scenario, 50 warmup discarded
 - **Puppeteer warm:** 50 iterations, browser reused, 5 warmup
 - **Puppeteer cold:** 10 iterations, fresh browser per render
+- **Memory:** RSS sampled every 5ms with `ps` from outside the measured process, so a
+  blocked event loop cannot hide the peak and Chrome's separate process tree is visible at
+  all; floor is the median over an 800ms idle window after a forced collection; per-render
+  is the median of 20 single-render probes, each taking its own floor immediately beforehand
 - All times measured with `performance.now()`
 - P50 (median) used for all headline numbers
 - Machine info captured in every report
@@ -82,7 +123,9 @@ bun run bench:full
 Results are saved to `benchmarks/results/`. The markdown report is human-readable; the JSON contains every individual timing for your own analysis.
 
 To measure OG Engine on its own and skip the Puppeteer baseline (no Chrome
-needed), run `bun run bench` instead.
+needed), run `bun run bench` instead. To measure only memory, run
+`bun run bench:memory` — or `BENCH_MEMORY_SKIP_PUPPETEER=1 bun run bench:memory`
+for the OG Engine side alone, which needs no Chrome binary.
 
 ## Source
 

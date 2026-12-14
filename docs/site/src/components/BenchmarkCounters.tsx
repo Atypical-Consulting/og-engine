@@ -69,12 +69,12 @@ export default function BenchmarkCounters() {
             <span className="bench-row-value bench-row-slow">~660ms</span>
           </div>
           <div className="bench-row">
-            <span className="bench-row-label">Memory</span>
-            <span className="bench-row-value bench-row-slow">~500MB</span>
+            <span className="bench-row-label">Memory per render</span>
+            <span className="bench-row-value bench-row-slow">~130MB</span>
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Concurrency</span>
-            <span className="bench-row-value bench-row-slow">5-10</span>
+            <span className="bench-row-value bench-row-slow">one Chrome process per render</span>
           </div>
         </div>
 
@@ -94,18 +94,18 @@ export default function BenchmarkCounters() {
             <span className="bench-row-value bench-row-fast">no browser to launch</span>
           </div>
           <div className="bench-row">
-            <span className="bench-row-label">Memory</span>
-            <span className="bench-row-value bench-row-fast">~10MB</span>
+            <span className="bench-row-label">Memory per render</span>
+            <span className="bench-row-value bench-row-fast">under 0.5MB</span>
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Concurrency</span>
-            <span className="bench-row-value bench-row-fast">500+</span>
+            <span className="bench-row-value bench-row-fast">one process for all renders</span>
           </div>
         </div>
       </div>
 
       <p className="bench-footnote">
-        Render times for og-engine and Puppeteer measured in the same <code>bun run bench:full</code> on an Apple M2, 24&nbsp;GB &middot; <a href="/benchmarks/">Full methodology &rarr;</a>
+        Render times measured on an Apple M2, 24&nbsp;GB; memory on an Apple M1 Max, 64&nbsp;GB &mdash; both engines in the same <code>bun run bench:full</code> &middot; <a href="/benchmarks/">Full methodology &rarr;</a>
       </p>
     </div>
   );

@@ -1,6 +1,6 @@
 ---
 title: Why We Built OG Engine
-description: Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with 10MB — 6-30x faster. Here's why and how.
+description: Headless Chrome costs ~130ms (warm) and ~130MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with under 0.5MB — 6-30x faster. Here's why and how.
 head:
   - tag: script
     attrs:
@@ -10,7 +10,7 @@ head:
         "@context": "https://schema.org",
         "@type": "Article",
         "headline": "Why We Built OG Engine",
-        "description": "Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with 10MB — 6-30x faster.",
+        "description": "Headless Chrome costs ~130ms (warm) and ~130MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with under 0.5MB — 6-30x faster.",
         "author": {
           "@type": "Organization",
           "name": "OG Engine",
@@ -66,15 +66,15 @@ OG Engine combines Pretext with server-side Canvas rendering:
 2. **Canvas draws the image** — gradient, grid pattern, accent bar, text, decorations (~0.05ms)
 3. **PNG encode** — Canvas to binary (~21ms)
 
-Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates; text layout + canvas draw take under 1ms. No browser, no DOM, no Xvfb. A single Node.js process handles 500+ concurrent renders.
+Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates; text layout + canvas draw take under 1ms. No browser, no DOM, no Xvfb. Concurrent renders are served from that one process, rather than one Chrome process per parallel render.
 
 ## The Numbers
 
 | | Puppeteer | OG Engine |
 |---|---|---|
 | Render | ~130ms (warm) / ~660ms (cold) | ~22ms |
-| Memory | ~200–500MB | ~10MB |
-| Concurrency | 5–10/instance | 500+/instance |
+| Memory per render | ~130MB | Under 0.5MB |
+| Concurrency | One Chrome process per parallel render | One process for all of them |
 | Infrastructure | Chrome + Xvfb | Node.js |
 
 There is no cold-start row because we do not measure process start-up separately for

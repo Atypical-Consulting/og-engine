@@ -38,9 +38,9 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 | | Puppeteer | OG Engine |
 |---|---|---|
 | Render time | ~130ms (warm) / ~660ms (cold) | ~22ms ([benchmarked](/benchmarks/)) |
-| Memory per render | ~200-500MB | ~10MB |
+| Memory per render | ~130MB | Under 0.5MB ([benchmarked](/benchmarks/)) |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | Node.js process |
-| Concurrency | ~5-10 per instance | ~500+ per instance |
+| Concurrency | One Chrome process per parallel render | One process for all of them |
 | Languages | All (full browser) | All (Pretext handles bidi, CJK, emoji, grapheme clusters) |
 
 ---

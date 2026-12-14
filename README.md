@@ -2,7 +2,6 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/render_time-~22ms-00d084?style=for-the-badge" alt="Render Time ~22ms" />
-  <img src="https://img.shields.io/badge/memory-10MB_per_render-blue?style=for-the-badge" alt="Memory 10MB" />
   <img src="https://img.shields.io/badge/zero-browser_deps-purple?style=for-the-badge" alt="Zero Browser Dependencies" />
 </p>
 
@@ -30,7 +29,7 @@
 
 ## Features
 
-- **Millisecond OG images** — generate Open Graph images, social cards and email banners server-side in ~22ms, ~10MB per render
+- **Millisecond OG images** — generate Open Graph images, social cards and email banners server-side in ~22ms, under 0.5MB of memory per render
 - **No browser** — Canvas-based text measurement instead of Puppeteer/Playwright, so no headless Chromium to ship or scale
 - **Drop-in replacement** — swap it in for an existing Puppeteer/Playwright image pipeline
 - **Multiple templates & formats** — a template system with several ready formats (incl. a README banner generator)
@@ -39,16 +38,16 @@
 
 ## Why OG Engine?
 
-Every time you generate an OG image with Puppeteer, you're spinning up a **full Chromium instance** to render some text on a rectangle. That's 500MB of RAM and ~130ms (warm) to ~660ms (cold) of latency — for a PNG.
+Every time you generate an OG image with Puppeteer, you're spinning up a **full Chromium instance** to render some text on a rectangle. That's ~130MB of RAM per render and ~130ms (warm) to ~660ms (cold) of latency — for a PNG.
 
 OG Engine measures text and renders images using server-side Canvas. No DOM, no browser, no headless anything.
 
 | | Puppeteer | **OG Engine** |
 |---|---|---|
 | Render time | ~130ms (warm) / ~660ms (cold) | **~22ms** |
-| Memory per render | ~200-500MB | **~10MB** |
+| Memory per render | ~130MB | **Under 0.5MB** |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | **Node.js process** |
-| Concurrency | ~5-10 per instance | **~500+ per instance** |
+| Concurrency | One Chrome process per parallel render | **One process for all of them** |
 | CJK / Arabic / Emoji | Yes (full browser) | **Yes** (native Unicode support) |
 
 ## Quick Start
@@ -399,7 +398,8 @@ OG Engine is designed to self-host. It's a single Bun/Node.js process with no ex
 **Requirements:**
 - Bun 1.0+ (recommended) or Node.js 20+
 - ~50MB disk (fonts + binary)
-- ~10MB RAM per concurrent render
+- 1GB RAM (2GB if you serve the Story format) — a warm process is ~238MB resident and
+  sustained load peaks at ~690MB; see [self-hosting memory](https://og-engine.com/self-hosting/docker/#production-recommendations)
 
 ```bash
 # Production

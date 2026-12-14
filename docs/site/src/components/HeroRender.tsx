@@ -208,14 +208,9 @@ export default function HeroRender() {
         </div>
         <div className="hr-metric-sep" />
         <div className="hr-metric">
-          <span className="hr-metric-value">~10</span>
+          <span className="hr-metric-value">&lt;0.5</span>
           <span className="hr-metric-unit">MB</span>
-          <span className="hr-metric-label">memory</span>
-        </div>
-        <div className="hr-metric-sep" />
-        <div className="hr-metric">
-          <span className="hr-metric-value">500+</span>
-          <span className="hr-metric-label">concurrent</span>
+          <span className="hr-metric-label">memory / render</span>
         </div>
         <div className="hr-metric-sep" />
         <div className="hr-metric">

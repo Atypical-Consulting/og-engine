@@ -110,7 +110,7 @@ fly launch --image ghcr.io/atypical-consulting/og-engine:latest
 fly scale count 2
 ```
 
-Fly.io auto-provisions TLS, a global anycast IP, and health-check-based rolling deployments. Recommended machine size: `shared-cpu-1x` with 512MB RAM for up to ~200 concurrent renders.
+Fly.io auto-provisions TLS, a global anycast IP, and health-check-based rolling deployments. Recommended machine size: `shared-cpu-1x` with 1 GB RAM, or 2 GB if you serve the Story format — see [memory](#production-recommendations) for the measured figures behind that.
 
 ### fly.toml
 
@@ -139,7 +139,9 @@ primary_region = "iad"
 [[vm]]
   cpu_kind = "shared"
   cpus = 1
-  memory_mb = 512
+  # 1024 for the OG-sized formats, 2048 if you serve Story (1080x1920).
+  # A warm process is already 238 MB resident; sustained load peaks at 690 MB.
+  memory_mb = 1024
 ```
 
 ## Railway Deployment
@@ -151,7 +153,14 @@ primary_region = "iad"
 
 ## Production Recommendations
 
-- **Memory:** Allocate at least 256MB. Canvas rendering uses ~10MB per concurrent render. At 512MB you can handle ~50 simultaneous renders comfortably.
+- **Memory:** Allocate at least **1 GB** for the OG-sized formats, and **2 GB** if you
+  serve the Story format (1080x1920). Almost all of it is a fixed cost, not a per-render
+  one: a warm process sits at **238 MB** resident with the 53 bundled font families
+  registered, and an individual render adds **under 0.5 MB** on top. What drives the
+  requirement is the peak under sustained load, where the collector falls behind the
+  render loop — **690 MB** for OG-sized output and **1736 MB** for Story, settling back to
+  300 MB and 659 MB once traffic stops. Measured by `bun run bench:memory`; see the
+  [benchmarks page](/benchmarks/) for the method and the committed report.
 - **Replicas:** Run at least 2 replicas behind a load balancer for zero-downtime deployments.
 - **Caching:** Place a CDN (Cloudflare, Fastly) in front of the API if you serve the same OG images repeatedly. Cache on the full request URL + body hash with a 24h TTL.
 - **Rate limiting:** The self-hosted image has no built-in rate limiting. Add Nginx or Traefik rate limiting in front if needed.

@@ -113,7 +113,7 @@ export default defineConfig({
               featureList: [
                 '~22ms render time (6-30x faster than Puppeteer)',
                 'Zero browser dependencies',
-                '500+ concurrent renders per instance',
+                'Concurrent renders served from one process, with no Chrome process per render',
                 'CJK and Arabic glyph support with right-to-left Arabic shaping (no emoji glyphs)',
                 'PNG, WebP and PDF output',
                 '6 image formats (OG, Twitter, Square, LinkedIn, Story, README)',

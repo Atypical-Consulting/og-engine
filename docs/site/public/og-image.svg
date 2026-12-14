@@ -69,12 +69,8 @@
     <text y="28" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="500" fill="#6b7a90" letter-spacing="0.04em">FASTER</text>
   </g>
   <g transform="translate(260, 380)">
-    <text font-family="system-ui, -apple-system, sans-serif" font-size="36" font-weight="800" fill="#38ef7d">50x</text>
-    <text y="28" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="500" fill="#6b7a90" letter-spacing="0.04em">LESS MEMORY</text>
-  </g>
-  <g transform="translate(460, 380)">
-    <text font-family="system-ui, -apple-system, sans-serif" font-size="36" font-weight="800" fill="#38ef7d">500+</text>
-    <text y="28" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="500" fill="#6b7a90" letter-spacing="0.04em">CONCURRENT</text>
+    <text font-family="system-ui, -apple-system, sans-serif" font-size="36" font-weight="800" fill="#38ef7d">&#60;0.5MB</text>
+    <text y="28" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="500" fill="#6b7a90" letter-spacing="0.04em">PER RENDER</text>
   </g>
 
   <!-- URL -->
