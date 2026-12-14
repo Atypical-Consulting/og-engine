@@ -333,7 +333,7 @@ export function createOpenApiSpec() {
           properties: {
             format: {
               type: 'string',
-              enum: ['og', 'twitter', 'square', 'linkedin', 'story'],
+              enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'],
               default: 'og',
               description: 'Output image format/dimensions',
             },
@@ -362,7 +362,7 @@ export function createOpenApiSpec() {
                 accent: { type: 'string', description: 'Accent color (hex)', default: '#38ef7d' },
                 layout: {
                   type: 'string',
-                  enum: ['left', 'center', 'right'],
+                  enum: ['left', 'center', 'bottom'],
                   default: 'left',
                 },
                 font: { type: 'string', default: 'Outfit' },
@@ -381,7 +381,7 @@ export function createOpenApiSpec() {
             output: {
               type: 'object',
               properties: {
-                format: { type: 'string', enum: ['png', 'webp'], default: 'png' },
+                format: { type: 'string', enum: ['png', 'webp', 'pdf'], default: 'png' },
                 quality: { type: 'integer', minimum: 1, maximum: 100, default: 90 },
               },
             },
@@ -391,7 +391,7 @@ export function createOpenApiSpec() {
           type: 'object',
           required: ['title'],
           properties: {
-            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story'], default: 'og' },
+            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'], default: 'og' },
             title: { type: 'string' },
             description: { type: 'string' },
             font: { type: 'string', default: 'Outfit' },
@@ -429,7 +429,7 @@ export function createOpenApiSpec() {
           required: ['url'],
           properties: {
             url: { type: 'string', format: 'uri', description: 'URL to fetch OG tags from' },
-            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story'], default: 'og' },
+            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'], default: 'og' },
             style: {
               type: 'object',
               properties: {

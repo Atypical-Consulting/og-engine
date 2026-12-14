@@ -19,7 +19,11 @@ const RESPONSE_LINES = [
 ];
 
 function useAnimatedNumber(target: number, duration: number, start: boolean) {
-  const [value, setValue] = useState(0);
+  // Seeded at the target, not at 0: this value is server-rendered under a
+  // "median, Apple M2 — reproduce it" benchmark attribution, so a crawler or a
+  // no-JS reader must never read 0.00ms there. The count-up still runs from 0
+  // once `start` flips on hydration, behind the .hr-stat opacity transition.
+  const [value, setValue] = useState(target);
   const raf = useRef<number>();
 
   useEffect(() => {
@@ -215,7 +219,7 @@ export default function HeroRender() {
         </div>
         <div className="hr-metric-sep" />
         <div className="hr-metric">
-          <span className="hr-metric-value">30x</span>
+          <span className="hr-metric-value">6-30x</span>
           <span className="hr-metric-label">vs Puppeteer</span>
         </div>
       </div>

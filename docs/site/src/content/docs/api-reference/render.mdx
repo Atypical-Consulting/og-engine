@@ -17,8 +17,8 @@ POST https://og-engine.com/render
 
 | Field | Type | Required | Default | Constraints |
 |---|---|---|---|---|
-| `format` | string | Yes | — | `og`, `twitter`, `square`, `linkedin`, `story` |
-| `template` | string | No | `"default"` | `default`, `social-card`, `blog-hero`, `email-banner`, `product-card`, `event`, `testimonial`, `github-repo`, `news-article`, `pricing`, `profile-card`, `announcement`, or `custom:<name>` (Scale plan) |
+| `format` | string | Yes | — | `og`, `twitter`, `square`, `linkedin`, `story`, `readme` |
+| `template` | string | No | `"default"` | `default`, `social-card`, `blog-hero`, `email-banner`, `product-card`, `readme-banner`, `event`, `testimonial`, `github-repo`, `news-article`, `pricing`, `profile-card`, `announcement`, or `custom:<name>` (Scale plan) |
 | `title` | string | Yes | — | Max 200 characters |
 | `description` | string | No | — | Max 500 characters |
 | `author` | string | No | — | Max 100 characters |
@@ -26,7 +26,7 @@ POST https://og-engine.com/render
 | `variables` | object | No | `{}` | Arbitrary key-value pairs (`Record<string, string>`) for template interpolation |
 | `images` | object | No | `{}` | Named image URLs fetched server-side (`Record<string, url>`) for use in template image layers |
 | `style.accent` | string | No | `"#38ef7d"` | Valid hex color (`#rrggbb` or `#rgb`) |
-| `style.font` | string | No | `"Outfit"` | One of the 8 supported fonts |
+| `style.font` | string | No | `"Outfit"` | One of the 53 pre-loaded fonts — see [Available Fonts](/fonts/available-fonts/) |
 | `style.titleSize` | number | No | `48` | 28–72 |
 | `style.descSize` | number | No | `22` | 14–32 |
 | `style.layout` | string | No | `"left"` | `left`, `center`, `bottom` |
