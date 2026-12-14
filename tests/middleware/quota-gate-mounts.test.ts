@@ -4,20 +4,26 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 /**
- * Pins WHERE the quota gate is mounted, not what it does (that is covered
- * behaviourally in tests/middleware/auth.test.ts and the per-route tests).
+ * Pins WHERE the quota gate and the usage meter are mounted, not what they do
+ * (that is covered behaviourally in tests/middleware/auth.test.ts,
+ * tests/api/batch-metering.test.ts, tests/api/trigger-metering.test.ts and the
+ * per-route tests).
  *
  * This reads src/index.ts as source on purpose. Every other test in this repo
  * mirrors the real middleware stack by hand, which means a mirror test can
  * never catch the mount drifting — the mirror drifts with it. src/index.ts
  * cannot be imported in a unit test (it calls start() and binds a port), so a
  * source-level assertion is the only thing that fails when someone reattaches
- * quotaGate() to a read endpoint.
+ * quotaGate() to a read endpoint or drops usageTracking() from a render one.
  *
  * Background: ATY-298. The quota check used to live inside authMiddleware(),
  * so every route mounted with it inherited a 429 — including GET /usage, the
  * only endpoint that reports remaining quota, and GET /billing/portal, the
  * upgrade path itself. The gate is now opt-in per route.
+ *
+ * Background: ATY-302. Opt-in cuts both ways. /triggers/:id/fire had the gate
+ * but no meter, so it rendered for free and never appeared in GET /usage. Both
+ * halves are now asserted off the same METERED_PATHS list.
  */
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -33,8 +39,27 @@ function mountsFor(path: string): string[] {
   return [...indexSource.matchAll(pattern)].map((m) => m[1]);
 }
 
-/** Routes that consume renders. The gate must be on every one of them. */
+/**
+ * Routes that consume renders. The gate must be on every one of them, and so
+ * must the meter — a gated-but-unmetered route renders for free up to the limit.
+ */
 const METERED_PATHS = ['/render', '/render/batch', '/render/from-url', '/triggers/:id/fire'];
+
+/**
+ * The `render_history.endpoint` value each metered path logs under. These are
+ * stable analytics keys and the split in `GET /usage` -> `usage.byEndpoint` is
+ * built from them, so a rename destroys the historical series. Changing one has
+ * to be a deliberate edit here, not a side effect of editing src/index.ts.
+ *
+ * '/triggers/:id/fire' deliberately logs as '/triggers/fire': the split is per
+ * endpoint, not per trigger id (ATY-302).
+ */
+const METERED_ENDPOINT_KEYS: Record<string, string> = {
+  '/render': '/render',
+  '/render/batch': '/render/batch',
+  '/render/from-url': '/render/from-url',
+  '/triggers/:id/fire': '/triggers/fire',
+};
 
 /**
  * Routes that are authenticated but consume nothing. The gate must be on none
@@ -84,6 +109,53 @@ describe('quotaGate mount placement in src/index.ts', () => {
             `${path} relies on an earlier authMiddleware() mount that is missing`,
           ).toBeGreaterThan(-1);
         }
+      }
+    }
+  });
+});
+
+describe('usageTracking mount placement in src/index.ts', () => {
+  it('covers every metered path with a declared endpoint key', () => {
+    // Keeps the two lists in step: a new render endpoint added to
+    // METERED_PATHS must also declare the analytics key it bills under.
+    expect(Object.keys(METERED_ENDPOINT_KEYS).sort()).toEqual([...METERED_PATHS].sort());
+  });
+
+  it.each(METERED_PATHS)('meters %s', (path) => {
+    const chains = mountsFor(path);
+    expect(
+      chains.some((chain) => chain.includes('usageTracking')),
+      `${path} consumes renders and must keep usageTracking() — see ATY-302`,
+    ).toBe(true);
+  });
+
+  it.each(METERED_PATHS)('bills %s under its stable endpoint key', (path) => {
+    const key = METERED_ENDPOINT_KEYS[path];
+    const chains = mountsFor(path).filter((chain) => chain.includes('usageTracking'));
+    expect(
+      chains.some((chain) => chain.includes(`usageTracking('${key}')`)),
+      `${path} must bill as usageTracking('${key}') — renaming it breaks the historical split`,
+    ).toBe(true);
+  });
+
+  it.each(UNMETERED_AUTHED_PATHS)('does not meter %s', (path) => {
+    for (const chain of mountsFor(path)) {
+      expect(chain, `usageTracking() must not be mounted on ${path} — it renders nothing`).not.toContain(
+        'usageTracking',
+      );
+    }
+  });
+
+  it('keeps the gate ahead of the meter on every metered chain', () => {
+    // usageTracking() bills after next() returns. If it ran before the gate, a
+    // 429 would still be a 4xx and go unbilled — but the ordering is what makes
+    // that true, so pin it rather than rely on the status check alone.
+    for (const path of METERED_PATHS) {
+      for (const chain of mountsFor(path)) {
+        if (!chain.includes('quotaGate') || !chain.includes('usageTracking')) continue;
+        expect(chain.indexOf('quotaGate'), `quotaGate() must precede usageTracking() on ${path}`).toBeLessThan(
+          chain.indexOf('usageTracking'),
+        );
       }
     }
   });
