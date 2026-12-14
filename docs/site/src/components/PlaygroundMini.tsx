@@ -50,12 +50,17 @@ export default function PlaygroundMini() {
           className="pg-input" style={inputStyle} />
       </div>
       <div style={{ fontSize: 10, color: '#475569', textAlign: 'center' }}>
-        Rendered in{' '}
-        <span className={pulse ? 'pg-render-pulse' : ''} style={{ color: accent, fontVariantNumeric: 'tabular-nums', display: 'inline-block' }}>
-          {renderTime.toFixed(1)}ms
-        </span>
-        {' \u00b7 '}
-        <span style={{ color: '#fbbf24' }}>{Math.round(850 / Math.max(0.1, renderTime))}x faster</span> than Puppeteer
+        {renderTime > 0 ? (
+          <>
+            Preview drawn in your browser in{' '}
+            <span className={pulse ? 'pg-render-pulse' : ''} style={{ color: accent, fontVariantNumeric: 'tabular-nums', display: 'inline-block' }}>
+              {renderTime.toFixed(2)}ms
+            </span>
+            {' \u00b7 the /render API returns the same image in ~22ms'}
+          </>
+        ) : (
+          'Drawing preview\u2026'
+        )}
       </div>
     </div>
   );

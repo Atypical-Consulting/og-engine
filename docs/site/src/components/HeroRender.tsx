@@ -215,7 +215,7 @@ export default function HeroRender() {
         </div>
         <div className="hr-metric-sep" />
         <div className="hr-metric">
-          <span className="hr-metric-value">30x</span>
+          <span className="hr-metric-value">6-30x</span>
           <span className="hr-metric-label">vs Puppeteer</span>
         </div>
       </div>
