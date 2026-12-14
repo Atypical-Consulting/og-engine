@@ -34,6 +34,7 @@ LABEL="${3:-$IMAGE}"
 PORT="${PROBE_PORT:-3000}"
 EVENT_RENDERS="${EVENT_RENDERS:-50}"
 SUSTAINED_RENDERS="${SUSTAINED_RENDERS:-200}"
+STORY_RENDERS="${STORY_RENDERS:-200}"
 IDLE_SETTLE_S="${IDLE_SETTLE_S:-3}"
 POST_LOAD_SETTLE_S="${POST_LOAD_SETTLE_S:-5}"
 MACHINE_MB="${MACHINE_MB:-512}"
@@ -167,6 +168,33 @@ sleep "$POST_LOAD_SETTLE_S"
 read -r settled_rss settled_sum settled_hwm settled_n settled_name <<<"$(read_mem)"
 say "=== $LABEL: sustained peak $(mb "$peak_hwm") MB, settled $(mb "$settled_rss") MB"
 
+# Load phase 3 — Story, 1080x1920. Deliberately last, so every column above is
+# the OG-only figure it was before this phase existed.
+#
+# Story is 2.6x the pixels of OG and is the format that drove the 2 GB ask on
+# ATY-241: on macOS its warm floor alone measured 502 MB and its sustained peak
+# 1736 MB, against a 512 MB machine. The machine-size decision is "1 GB if we
+# only guarantee OG, 2 GB if Story stays supported", so without this phase the
+# Linux table answers only half of it.
+#
+# VmHWM is a high-water mark for the life of the process, so story_peak is by
+# construction >= the OG peak. What Story costs on top of OG is the delta
+# between the two, which is why both are reported rather than just the larger.
+story_bytes=0
+for i in $(seq 1 "$STORY_RENDERS"); do
+  n="$(render story "{
+    \"format\": \"story\",
+    \"template\": \"default\",
+    \"title\": \"Sustained story render $i\"
+  }")"
+  story_bytes=$((story_bytes + n))
+done
+read -r story_rss story_sum story_hwm story_n story_name <<<"$(read_mem)"
+
+sleep "$POST_LOAD_SETTLE_S"
+read -r story_settled_rss story_settled_sum story_settled_hwm story_settled_n story_settled_name <<<"$(read_mem)"
+say "=== $LABEL: story peak $(mb "$story_hwm") MB, settled $(mb "$story_settled_rss") MB"
+
 fonts_families="$(docker run --rm "$IMAGE" sh -c 'ls fonts | wc -l' | tr -d ' \r')"
 fonts_files="$(docker run --rm "$IMAGE" sh -c 'find fonts -name "*.ttf" | wc -l' | tr -d ' \r')"
 fonts_bytes="$(docker run --rm "$IMAGE" sh -c 'du -sb fonts | cut -f1' | tr -d ' \r')"
@@ -192,11 +220,16 @@ jq -n \
   --argjson event_hwm_kb "$event_hwm" \
   --argjson peak_hwm_kb "$peak_hwm" \
   --argjson settled_kb "$settled_rss" \
+  --argjson story_kb "$story_rss" \
+  --argjson story_hwm_kb "$story_hwm" \
+  --argjson story_settled_kb "$story_settled_rss" \
   --argjson procs "$peak_n" \
   --argjson event_renders "$EVENT_RENDERS" \
   --argjson sustained_renders "$SUSTAINED_RENDERS" \
+  --argjson story_renders "$STORY_RENDERS" \
   --argjson event_bytes "$event_bytes" \
   --argjson sustained_bytes "$sustained_bytes" \
+  --argjson story_bytes "$story_bytes" \
   --argjson fonts_families "$fonts_families" \
   --argjson fonts_files "$fonts_files" \
   --argjson fonts_bytes "$fonts_bytes" \
@@ -212,9 +245,14 @@ jq -n \
      event_peak_mb: ($event_hwm_kb / 1024 * 10 | round / 10),
      peak_mb:     ($peak_hwm_kb / 1024 * 10 | round / 10),
      settled_mb:  ($settled_kb  / 1024 * 10 | round / 10),
+     story_mb:         ($story_kb         / 1024 * 10 | round / 10),
+     story_peak_mb:    ($story_hwm_kb     / 1024 * 10 | round / 10),
+     story_settled_mb: ($story_settled_kb / 1024 * 10 | round / 10),
      processes_at_peak: $procs,
      event_renders: $event_renders, sustained_renders: $sustained_renders,
+     story_renders: $story_renders,
      event_bytes: $event_bytes, sustained_bytes: $sustained_bytes,
+     story_bytes: $story_bytes,
      fonts_families: $fonts_families, fonts_files: $fonts_files,
      fonts_bytes: $fonts_bytes, image_bytes: $image_bytes
    }' > "$OUT"

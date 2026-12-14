@@ -191,6 +191,20 @@ jobs:
               "| \(.settled_mb) MB " +
               "| \(.boot_ms) ms |"),
             "",
+            "Story is 1080x1920, 2.6x the pixels of OG, and is the format that decides",
+            "1 GB vs 2 GB. It renders last, so every column above is OG-only. `VmHWM` is a",
+            "high-water mark for the life of the process, so the story peak includes the OG",
+            "peak; the `on top of OG` column is what Story itself adds.",
+            "",
+            "| Ref | Story renders | RSS after story | Story peak | On top of OG | Settled |",
+            "|---|---|---|---|---|---|",
+            (.[] |
+              "| `\(.label)` | \(.story_renders) " +
+              "| \(.story_mb) MB " +
+              "| **\(.story_peak_mb) MB (\(pct(.story_peak_mb)))** " +
+              "| +\((.story_peak_mb - .peak_mb) * 10 | round / 10) MB " +
+              "| \(.story_settled_mb) MB |"),
+            "",
             "| Ref | Font families | .ttf files | Font bytes | Image size | OOM killed |",
             "|---|---|---|---|---|---|",
             (.[] |
@@ -204,6 +218,7 @@ jobs:
             (.[] |
               "- `\(.label)` — warm floor \(if .floor_mb > ($limit * 0.6) then "**over**" else "under" end) 60% of \($limit) MB; " +
               "sustained peak \(if .peak_mb > $limit then "**over the machine**" else "under the machine" end); " +
+              "story peak \(if .story_peak_mb > $limit then "**over the machine**" else "under the machine" end); " +
               "boot \(.boot_ms) ms vs the \(.boot_grace_ms) ms health grace period \(if .boot_ms > .boot_grace_ms then "— **over**" else "— ok" end)."),
             "",
             "<sub>Each request carries a unique title so the image cache cannot serve it",
@@ -217,7 +232,9 @@ jobs:
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           cat report.md
 
-          over="$(jq -r --argjson limit "$MACHINE_MB" '[.[] | select(.peak_mb > $limit)] | length' all.json)"
+          # Story counts: the machine has to hold the largest format it serves,
+          # not the smallest.
+          over="$(jq -r --argjson limit "$MACHINE_MB" '[.[] | select(.peak_mb > $limit or .story_peak_mb > $limit)] | length' all.json)"
           echo "over=$over" >> "$GITHUB_OUTPUT"
 
       - name: Upload the report
