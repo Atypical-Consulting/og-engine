@@ -105,7 +105,7 @@ export default function BenchmarkCounters() {
       </div>
 
       <p className="bench-footnote">
-        og-engine and Puppeteer measured in the same <code>bun run bench:full</code> on an Apple M2, 24&nbsp;GB &middot; <a href="/benchmarks/">Full methodology &rarr;</a>
+        Render times for og-engine and Puppeteer measured in the same <code>bun run bench:full</code> on an Apple M2, 24&nbsp;GB &middot; <a href="/benchmarks/">Full methodology &rarr;</a>
       </p>
     </div>
   );
