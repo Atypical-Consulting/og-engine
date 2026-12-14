@@ -1,5 +1,6 @@
 /**
- * Download all CURATED_FONTS as TTF files into the repo-root fonts/ dir.
+ * Download all CURATED_FONTS plus FALLBACK_FONTS as TTF files into the
+ * repo-root fonts/ dir.
  *
  * The API server (src/engine/fonts.ts) registers .ttf files with
  * @napi-rs/canvas. WOFF2 is not supported by the canvas backend.
@@ -14,7 +15,7 @@
 
 import { mkdir, writeFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CURATED_FONTS } from '../src/engine/font-catalog';
+import { CURATED_FONTS, FALLBACK_FONTS } from '../src/engine/font-catalog';
 
 const FONTS_DIR = join(import.meta.dir, '..', 'fonts');
 
@@ -76,13 +77,17 @@ async function downloadFont(family: string, slug: string, weight: number): Promi
 }
 
 async function main() {
-  console.log(`Downloading ${CURATED_FONTS.length} curated fonts into ${FONTS_DIR}\n`);
+  console.log(
+    `Downloading ${CURATED_FONTS.length} curated + ${FALLBACK_FONTS.length} fallback fonts into ${FONTS_DIR}\n`,
+  );
 
   let downloaded = 0;
   let cached = 0;
   let failed = 0;
 
-  for (const entry of CURATED_FONTS) {
+  // Fallback families (emoji) are downloaded through the same path as the
+  // curated ones so the production image never depends on a system font scan.
+  for (const entry of [...CURATED_FONTS, ...FALLBACK_FONTS]) {
     console.log(entry.name);
     for (const weight of entry.weights) {
       const result = await downloadFont(entry.family, entry.slug, weight);

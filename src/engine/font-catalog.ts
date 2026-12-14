@@ -379,6 +379,42 @@ export function isCuratedFont(name: string): boolean {
   return CURATED_NAMES.has(name);
 }
 
+/** A font registered for glyph fallback only — never selectable as `style.font`. */
+export interface FallbackFontEntry {
+  /** Family name the file is registered under */
+  name: string;
+  /** Google Fonts family to download */
+  family: string;
+  /** Directory name under /fonts/ */
+  slug: string;
+  /** Weights to download (emoji fonts ship a single weight) */
+  weights: number[];
+  /** Why this font is in the image at all */
+  reason: string;
+}
+
+/**
+ * Fonts present in the image purely as a glyph source for codepoints that no
+ * curated family covers.
+ *
+ * None of the 53 curated families carry the emoji planes, and the runtime image
+ * (`oven/bun:1`) ships no system fonts, so without this list a `📅` in a title
+ * — or in the built-in `event` template — has no glyph source anywhere and
+ * renders as `▯`. @napi-rs/canvas falls back across the whole registered
+ * collection, so registering these files is sufficient; they are deliberately
+ * kept out of CURATED_FONTS so they never appear in the picker, in
+ * `GET /health`'s `fonts` list, or as a valid `style.font` value.
+ */
+export const FALLBACK_FONTS: FallbackFontEntry[] = [
+  {
+    name: 'Noto Color Emoji',
+    family: 'Noto Color Emoji',
+    slug: 'noto-color-emoji',
+    weights: [400],
+    reason: 'Emoji planes (U+1F300–U+1FAFF, U+2600–U+27BF). No curated family covers them.',
+  },
+];
+
 /**
  * A tighter, tasteful subset surfaced in the playground font picker.
  * The full CURATED_FONTS list remains accepted by the API; this is
