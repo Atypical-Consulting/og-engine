@@ -126,9 +126,11 @@ Every successful `/render` response includes diagnostic headers alongside the im
 | `X-Title-Lines` | `2` | Number of lines the title was broken into |
 | `X-Desc-Lines` | `3` | Number of lines the description was broken into |
 | `X-Layout-Overflow` | `false` | Whether any text was truncated with ellipsis |
-| `X-RateLimit-Limit` | `500` | Your plan's monthly render limit |
-| `X-RateLimit-Remaining` | `483` | Renders remaining this month |
-| `X-RateLimit-Reset` | `1735689600` | Unix timestamp when quota resets |
+| `X-RateLimit-Limit` | `100` | Requests allowed per 60-second window, per IP |
+| `X-RateLimit-Remaining` | `97` | Requests left in the current 60-second window |
+| `X-RateLimit-Reset` | `1735689600` | Unix timestamp (seconds) when the current window rolls over |
+
+The three `X-RateLimit-*` headers track the request rate limit, not your monthly render quota — they are the same on every plan. To read quota, call [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`.
 
 You can use `X-Layout-Overflow: true` as a signal to call `/validate` with a smaller font size and retry — or simply display a warning in your UI.
 

@@ -264,15 +264,17 @@ An unexpected internal error occurred. This is always OG Engine's fault, not you
 
 ## Rate Limiting Headers
 
-Every response from authenticated endpoints includes these headers, even on successful responses:
+These headers describe the **request rate limit**, not your monthly render quota. They are returned by the rate-limited endpoints — `/render`, `/render/batch`, `/render/from-url`, `/validate`, `/auth/register` and `/auth/send-link` — on every response, including successful ones.
 
 | Header | Type | Description |
 |---|---|---|
-| `X-RateLimit-Limit` | integer | Your plan's total monthly render quota |
-| `X-RateLimit-Remaining` | integer | Renders remaining for the current month |
-| `X-RateLimit-Reset` | integer | Unix timestamp (seconds) of the next monthly quota reset |
+| `X-RateLimit-Limit` | integer | Requests allowed in the current window for your IP: `100` on the render endpoints and `/validate`, `20` on `/auth/register` and `/auth/send-link` |
+| `X-RateLimit-Remaining` | integer | Requests left in the current window |
+| `X-RateLimit-Reset` | integer | Unix timestamp (seconds) when the current window rolls over — 60 seconds out on the render endpoints and `/validate`, one hour on the auth endpoints |
 
-Monitor `X-RateLimit-Remaining` in your application and surface a warning when it drops below 10% of your limit. Paid plan quotas reset each billing cycle. Free plan quotas reset on the 1st of each month at 00:00 UTC.
+These are two separate limits. The headers above track how fast you are calling the API. Your monthly render quota is a different counter: it is keyed to your account, while these headers are keyed to your IP address. No response header reports quota, and no header value changes when you upgrade your plan.
+
+**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:00 UTC.
 
 ## Next Steps
 
