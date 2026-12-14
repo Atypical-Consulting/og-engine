@@ -70,7 +70,7 @@ Try editing the title below — the image updates instantly:
 
 <PlaygroundContextual client:visible panels={['content']} initialTitle="My First OG Image" initialDescription="Generated in ~22ms, no browser needed." />
 
-## Step 4 — Check If Text Fits (Free, Unlimited)
+## Step 4 — Check If Text Fits (Free, No Quota Cost)
 
 ```bash
 curl -X POST https://og-engine.com/validate \
@@ -85,6 +85,8 @@ curl -X POST https://og-engine.com/validate \
   "computeTimeMs": 0.12
 }
 ```
+
+`/validate` never touches your render quota and needs no API key. It is rate limited to 100 requests per minute per IP, like every other endpoint.
 
 ## Step 5 — Use the SDK (Optional)
 
@@ -134,6 +136,6 @@ const image = await og.renderFromUrl({
 
 ## Next Steps
 
-- Explore the [Templates Gallery](/templates/gallery/) to see all 12 available designs
+- Explore the [Templates Gallery](/templates/gallery/) to see all 13 available designs
 - Learn about [Formats & Templates](/guides/formats-and-templates/) for different platforms
 - Dive into the [API Reference](/api-reference/overview/) for full endpoint details
