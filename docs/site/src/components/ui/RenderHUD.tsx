@@ -35,9 +35,17 @@ export function RenderHUD({ renderTime, info, accent, variant = 'toolbar' }: Pro
 
   return (
     <div style={variant === 'overlay' ? overlayStyle : baseStyle}>
-      <span className={pulse ? 'pg-render-pulse' : ''} style={{ color: accent, fontVariantNumeric: 'tabular-nums' }}>
-        {renderTime.toFixed(1)}ms
-      </span>
+      {renderTime > 0 ? (
+        <span
+          className={pulse ? 'pg-render-pulse' : ''}
+          style={{ color: accent, fontVariantNumeric: 'tabular-nums' }}
+          title="In-browser canvas draw — not the /render API response time (~22ms, benchmarks.mdx:49)"
+        >
+          {renderTime.toFixed(2)}ms preview draw
+        </span>
+      ) : (
+        <span>Drawing preview…</span>
+      )}
       {info && (
         <>
           <span style={{ color: 'rgba(255,255,255,0.15)' }}>|</span>
@@ -50,13 +58,6 @@ export function RenderHUD({ renderTime, info, accent, variant = 'toolbar' }: Pro
           )}
         </>
       )}
-      <span style={{ color: 'rgba(255,255,255,0.15)' }}>|</span>
-      <span
-        style={{ color: '#fbbf24', fontVariantNumeric: 'tabular-nums' }}
-        title="Speedup vs Puppeteer warm render (~130ms baseline)"
-      >
-        {Math.round(130 / Math.max(0.1, renderTime))}× vs Puppeteer
-      </span>
     </div>
   );
 }
