@@ -1,6 +1,25 @@
 import { Hono } from 'hono';
-import { renderCard } from '../engine/renderer';
-import { batchSchema } from '../schemas/request';
+import { z } from 'zod';
+import { type RenderResult, renderCard } from '../engine/renderer';
+import { renderSchema } from '../schemas/request';
+
+const ERRORS_DOC = 'https://og-engine.com/api-reference/errors#invalid_request';
+
+// Only the envelope is validated up front. Each item is validated on its own so
+// that one bad item is reported in errors.json instead of failing the batch —
+// see the partial-failure contract in docs/api-reference/batch.mdx.
+const batchEnvelopeSchema = z.object({
+  items: z.array(z.unknown()).min(1).max(50),
+});
+
+/** One failed item, as it appears in errors.json and in the all-failed 400 body. */
+interface BatchItemError {
+  /** Zero-based position in the request's `items` array. */
+  index: number;
+  error: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
 
 export const batchRoute = new Hono();
 
@@ -11,13 +30,13 @@ batchRoute.post('/render/batch', async (c) => {
       {
         error: 'invalid_request',
         message: 'Request body must be valid JSON.',
-        docs: 'https://og-engine.com/api-reference/errors#invalid_request',
+        docs: ERRORS_DOC,
       },
       400,
     );
   }
 
-  const parsed = batchSchema.safeParse(raw);
+  const parsed = batchEnvelopeSchema.safeParse(raw);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => ({
       field: i.path.join('.'),
@@ -28,7 +47,7 @@ batchRoute.post('/render/batch', async (c) => {
         error: 'invalid_request',
         message: issues[0]?.message ?? 'Validation failed.',
         details: { fields: issues },
-        docs: 'https://og-engine.com/api-reference/errors#invalid_request',
+        docs: ERRORS_DOC,
       },
       400,
     );
@@ -37,10 +56,31 @@ batchRoute.post('/render/batch', async (c) => {
   const { items } = parsed.data;
   const t0 = performance.now();
 
-  // Render all items
-  const results = await Promise.all(
-    items.map(async (data) => {
-      const result = await renderCard({
+  // Validate each item, then dispatch the ones that passed. `index` is the
+  // item's position in the request, which is what errors.json reports.
+  const errors: BatchItemError[] = [];
+  const dispatched: { index: number; render: Promise<RenderResult> }[] = [];
+
+  items.forEach((rawItem, index) => {
+    const item = renderSchema.safeParse(rawItem);
+    if (!item.success) {
+      const fields = item.error.issues.map((i) => ({
+        field: i.path.join('.'),
+        message: i.message,
+      }));
+      errors.push({
+        index,
+        error: 'invalid_request',
+        message: fields[0]?.message ?? 'Validation failed.',
+        details: { fields },
+      });
+      return;
+    }
+
+    const data = item.data;
+    dispatched.push({
+      index,
+      render: renderCard({
         title: data.title,
         description: data.description,
         author: data.author,
@@ -58,16 +98,50 @@ batchRoute.post('/render/batch', async (c) => {
         autoFit: data.style.autoFit,
         outputFormat: data.output.format,
         outputQuality: data.output.quality,
-      });
-      return result;
-    }),
-  );
+      }),
+    });
+  });
+
+  const settled = await Promise.allSettled(dispatched.map((d) => d.render));
+
+  const results: RenderResult[] = [];
+  settled.forEach((outcome, i) => {
+    if (outcome.status === 'fulfilled') {
+      results.push(outcome.value);
+      return;
+    }
+    // Stable slug — the raw renderer message is human text, not a code.
+    errors.push({
+      index: dispatched[i].index,
+      error: 'render_failed',
+      message: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+    });
+  });
+
+  errors.sort((a, b) => a.index - b.index);
+
+  // Nothing rendered: a ZIP of zero images is useless, so report the failures.
+  if (results.length === 0) {
+    return c.json(
+      {
+        error: 'invalid_request',
+        message: `All ${items.length} batch item${items.length === 1 ? '' : 's'} failed to render.`,
+        details: { items: errors },
+        docs: ERRORS_DOC,
+      },
+      400,
+    );
+  }
 
   // Build ZIP archive (minimal implementation — local file headers + central directory)
   const files = results.map((r, i) => {
     const ext = r.contentType === 'image/webp' ? 'webp' : r.contentType === 'application/pdf' ? 'pdf' : 'png';
     return { name: `image-${String(i + 1).padStart(3, '0')}.${ext}`, data: r.buffer };
   });
+
+  if (errors.length > 0) {
+    files.push({ name: 'errors.json', data: Buffer.from(`${JSON.stringify(errors, null, 2)}\n`, 'utf8') });
+  }
 
   const zipBuffer = buildZip(files);
   const totalMs = (performance.now() - t0).toFixed(2);
@@ -77,8 +151,11 @@ batchRoute.post('/render/batch', async (c) => {
     headers: {
       'Content-Type': 'application/zip',
       'Content-Disposition': 'attachment; filename="og-engine-batch.zip"',
+      // Read by usageTracking() in src/middleware/auth.ts to populate
+      // render_log.render_time_ms — do not rename.
       'X-Render-Time-Ms': totalMs,
       'X-Batch-Count': String(results.length),
+      'X-Batch-Errors': String(errors.length),
     },
   });
 });
