@@ -9,22 +9,28 @@ All error responses from the OG Engine API share a consistent JSON structure. Th
 
 ```json
 {
-  "error": "invalid_font",
-  "message": "Font 'Roboto' is not available. See /health for supported fonts.",
+  "error": "invalid_request",
+  "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR",
   "details": {
-    "field": "style.font",
-    "provided": "Roboto",
-    "available": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans AR"]
+    "fields": [
+      {
+        "field": "style.font",
+        "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR"
+      }
+    ]
   },
-  "docs": "https://og-engine.com/api-reference/errors#invalid_font"
+  "docs": "https://og-engine.com/api-reference/errors#invalid_request"
 }
 ```
+
+The `…` above is a documentation truncation. The real `message` enumerates all
+**53** registered families in full — it is not an abbreviated list.
 
 | Field | Type | Always present | Description |
 |---|---|---|---|
 | `error` | string | Yes | Machine-readable error code |
-| `message` | string | Yes | Human-readable explanation |
-| `details` | object | No | Extra context: field name, provided value, allowed values, limits |
+| `message` | string | Yes | Human-readable explanation — the first failing field's message |
+| `details.fields` | array | On schema validation failures | One `{ field, message }` entry per failing field, `field` being the dotted path (e.g. `style.font`) |
 | `docs` | string | Yes | Link to this documentation page, anchored to the specific error |
 | `requestId` | string | Only on 500 | Unique ID for support escalation |
 
@@ -65,24 +71,34 @@ Required fields: `format` and `title` on `/render`; `format` and `title` on `/va
 
 ---
 
-#### `invalid_font`
+#### Unsupported font
 
-The value of `style.font` (or `font` on `/validate`) is not one of the supported fonts.
+The value of `style.font` (or `font` on `/validate`) is not one of the supported
+fonts. There is no dedicated `invalid_font` code — a rejected font is a schema
+validation failure, so it comes back under `invalid_request` with the offending
+path in `details.fields`.
+
+Verbatim response when `style.font` is `Noto Sans AR` rather than `Noto Sans Arabic`, with the font list abbreviated for print:
 
 ```json
 {
-  "error": "invalid_font",
-  "message": "Font 'Comic Sans' is not available.",
+  "error": "invalid_request",
+  "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR",
   "details": {
-    "field": "style.font",
-    "provided": "Comic Sans",
-    "available": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans AR"]
+    "fields": [
+      {
+        "field": "style.font",
+        "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR"
+      }
+    ]
   },
-  "docs": "https://og-engine.com/api-reference/errors#invalid_font"
+  "docs": "https://og-engine.com/api-reference/errors#invalid_request"
 }
 ```
 
 **Fix:** Use one of the font names returned by `GET /health`. Font names are case-sensitive.
+The Arabic family is named `Noto Sans Arabic` — `Noto Sans AR` is not a valid value
+and is rejected with a `400`.
 
 ---
 

@@ -198,12 +198,15 @@ Optional `overrides` lets you override specific fields (e.g. `tag`) while keepin
 ```json
 {
   "status": "ok",
-  "fonts": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans AR"],
+  "fonts": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans Arabic"],
   "formats": ["og", "twitter", "square", "linkedin", "story"],
   "templates": ["default", "social-card", "blog-hero", "email-banner", "product-card", "event", "testimonial", "github-repo", "news-article", "pricing", "profile-card", "announcement"],
   "version": "0.1.0"
 }
 ```
+
+`fonts` above is truncated to 8 entries. The real response lists all **53**
+registered families — call `GET /health` for the authoritative set.
 
 ## Formats
 
