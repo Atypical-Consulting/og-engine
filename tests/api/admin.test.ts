@@ -259,9 +259,43 @@ describe('GET /admin/stats', () => {
     // …and the exclusion is reported rather than silent.
     expect(before.synthetic_users_excluded).toBe(0);
     expect(after.synthetic_users_excluded).toBe(3);
+    // The probe's single render, and the probe itself as a would-be activation.
+    expect(before.synthetic_renders_excluded).toBe(0);
+    expect(after.synthetic_renders_excluded).toBe(1);
+    expect(after.synthetic_activated_users_excluded).toBe(1);
 
     // The rows are still in the database — excluded, not deleted.
     expect(findUserByEmail('probe-aty112@example.invalid')).not.toBeNull();
+  });
+
+  // The reason the three `synthetic_*_excluded` counters ship in the same
+  // payload as the totals they were removed from: one reading reconstructs the
+  // pre-exclusion funnel, so closing ATY-144 never needs a second reading taken
+  // against the pre-deploy build.
+  it('reports exclusions that add back to the unfiltered database counts', async () => {
+    const real = seedUser('dev@acme.com', 'free', 48);
+    seedRender(real.user.id, real.apiKey.id, 44);
+    const probe = seedUser('probe-aty112@example.invalid', 'free', 24);
+    seedRender(probe.user.id, probe.apiKey.id, 20);
+    seedRender(probe.user.id, probe.apiKey.id, 19);
+
+    const app = await createApp();
+    const body = await (await getStats(app, 'test_admin_secret')).json();
+
+    const d = getDb();
+    const countRaw = (sql: string) => (d.prepare(sql).get() as { n: number }).n;
+    const rawUsers = countRaw('SELECT COUNT(*) AS n FROM users');
+    const rawRenders = countRaw('SELECT COUNT(*) AS n FROM render_history');
+    const rawActivated = countRaw('SELECT COUNT(DISTINCT user_id) AS n FROM render_history');
+
+    expect(body.users_total + body.synthetic_users_excluded).toBe(rawUsers);
+    expect(body.renders_total + body.synthetic_renders_excluded).toBe(rawRenders);
+    expect(body.activated_users_total + body.synthetic_activated_users_excluded).toBe(rawActivated);
+
+    // Two probe renders collapse to one would-be activation, so the render and
+    // activation exclusions are genuinely separate numbers, not a duplicate.
+    expect(body.synthetic_renders_excluded).toBe(2);
+    expect(body.synthetic_activated_users_excluded).toBe(1);
   });
 
   // The deliberate exception to the exclusion. `split_identity_emails` gates the

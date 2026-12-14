@@ -823,6 +823,25 @@ export interface FunnelStats {
    * Note `split_identity_emails` is the one exception — see its own doc.
    */
   synthetic_users_excluded: number;
+  /**
+   * `render_history` rows removed from `renders_total` by that exclusion, and
+   * how many synthetic accounts among them would otherwise have counted as
+   * activated.
+   *
+   * These exist so that a *single* reading reconstructs the pre-exclusion
+   * funnel, with no second reading taken against the old build:
+   *
+   * - `users_total + synthetic_users_excluded` — pre-exclusion signups
+   * - `renders_total + synthetic_renders_excluded` — pre-exclusion renders
+   * - `activated_users_total + synthetic_activated_users_excluded` — ditto
+   *
+   * `median_hours_signup_to_first_render` stays irreducible: a median cannot be
+   * un-filtered by addition. But when `synthetic_activated_users_excluded` is
+   * 0, no synthetic account reached a first render, so the median is provably
+   * identical with or without the exclusion.
+   */
+  synthetic_renders_excluded: number;
+  synthetic_activated_users_excluded: number;
   generated_at: string;
 }
 
@@ -1071,6 +1090,21 @@ export function getFunnelStats(): FunnelStats {
     count: number;
   };
 
+  // The mirror image of REAL_RENDERS_SQL: exactly what the exclusion removed
+  // from `renders_total` and `activated_users_total`, so one reading is enough
+  // to recover the pre-exclusion figures. The two partition `render_history`
+  // cleanly because `user_id` is NOT NULL with ON DELETE CASCADE — no orphan
+  // row can fall into the NULL gap of the `IN` test and be lost from both.
+  const syntheticRenders = d
+    .prepare(
+      `SELECT
+         COUNT(*) AS renders,
+         COUNT(DISTINCT user_id) AS activated
+       FROM render_history
+       WHERE NOT (${REAL_RENDERS_SQL})`,
+    )
+    .get() as { renders: number; activated: number };
+
   const unattributed = attribution.empty_renders + attribution.batch_renders;
 
   return {
@@ -1110,6 +1144,8 @@ export function getFunnelStats(): FunnelStats {
     webp_users_by_plan: webpUsers,
     split_identity_emails: countSplitIdentityEmails(),
     synthetic_users_excluded: synthetic.count,
+    synthetic_renders_excluded: syntheticRenders.renders,
+    synthetic_activated_users_excluded: syntheticRenders.activated,
     generated_at: new Date().toISOString(),
   };
 }
