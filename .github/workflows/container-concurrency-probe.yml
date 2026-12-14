@@ -1,0 +1,268 @@
+name: Container concurrency probe
+
+# Measures how many simultaneous renders one og-engine machine actually serves.
+#
+# `fly.toml` declares `[http_service.concurrency] hard_limit = 250` against a
+# `[[vm]]` of 512 MB and one shared CPU. ATY-241 is open on two decisions —
+# what machine size, and what concurrency limit — and neither can be answered
+# from the sequential figures in `container-memory-probe.yml`: one render at a
+# time tells you the floor, not the capacity, because concurrent renders each
+# hold their own RGBA framebuffer at the same moment.
+#
+# Nothing in this repo load-tested the running service before this workflow.
+# That was the stated blocker on setting `hard_limit` from anything better than
+# arithmetic, so this produces the measurement instead of an estimate.
+#
+# Reports; does not gate. Being over the limit is a sizing decision (a board
+# approval) rather than a code defect. Dispatch with `fail_on_threshold` when
+# you want a rung failure below `hard_limit` to go red.
+
+on:
+  pull_request:
+    paths:
+      - 'fly.toml'
+      - 'src/engine/**'
+      - 'src/api/**'
+      - 'Dockerfile'
+      - 'scripts/probe-concurrency.sh'
+      - '.github/workflows/container-concurrency-probe.yml'
+  workflow_dispatch:
+    inputs:
+      refs:
+        description: Comma-separated branches/tags/SHAs to measure
+        required: false
+        default: ''
+      machine_mb:
+        description: Machine memory to judge against, in MB
+        required: false
+        default: '512'
+      ladder:
+        description: Space-separated concurrency levels
+        required: false
+        default: '1 5 10 25 50 100 150 200 250'
+      formats:
+        description: Space-separated formats to walk the ladder for
+        required: false
+        default: 'og story'
+      fail_on_threshold:
+        description: Fail when a ref cannot serve the declared hard_limit
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: container-concurrency-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Decide which refs to measure
+    runs-on: ubuntu-latest
+    outputs:
+      refs: ${{ steps.refs.outputs.json }}
+    steps:
+      - id: refs
+        env:
+          INPUT_REFS: ${{ inputs.refs }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          THIS_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_REFS" ]; then
+            json="$(jq -cRn --arg s "$INPUT_REFS" '$s | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))')"
+          elif [ -n "$BASE_REF" ]; then
+            json="$(jq -cn --arg b "$BASE_REF" --arg h "$HEAD_REF" '[$b, $h]')"
+          else
+            json="$(jq -cn --arg r "$THIS_REF" '[$r]')"
+          fi
+          echo "json=$json" | tee -a "$GITHUB_OUTPUT"
+
+  measure:
+    name: Ladder ${{ matrix.ref }}
+    needs: plan
+    runs-on: ubuntu-latest
+    # 250 renders in flight at 1080x1920 on one shared CPU is slow on purpose —
+    # that is the condition being measured. Generous, but bounded.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+    permissions:
+      contents: read
+    steps:
+      # Two checkouts, same reason as the memory probe: the ladder comes from
+      # this workflow's own ref so every row is measured by identical code,
+      # while the image is built from the ref under measurement.
+      - name: Check out the probe harness
+        uses: actions/checkout@v7
+        with:
+          path: harness
+
+      - name: Check out the ref under measurement
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          path: image-src
+
+      - name: Build the production image
+        working-directory: image-src
+        run: |
+          set -euo pipefail
+          echo "sha: $(git rev-parse HEAD)"
+          docker build -t og-engine:conc .
+
+      # `ref` goes through the environment and is never interpolated into the
+      # script body, so a branch name cannot become shell.
+      - name: Walk the concurrency ladder
+        env:
+          MACHINE_MB: ${{ inputs.machine_mb || '512' }}
+          LADDER: ${{ inputs.ladder || '1 5 10 25 50 100 150 200 250' }}
+          FORMATS: ${{ inputs.formats || 'og story' }}
+          REF: ${{ matrix.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          slug="$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "slug=$slug" >> "$GITHUB_ENV"
+          probe_rc=0
+          bash harness/scripts/probe-concurrency.sh \
+            og-engine:conc "out/conc-$slug.json" "$REF" || probe_rc=$?
+          if [ -s "out/conc-$slug.json" ]; then
+            jq --arg sha "$(git -C image-src rev-parse HEAD)" \
+               '. + {sha: $sha}' "out/conc-$slug.json" > "out/conc-$slug.tmp"
+            mv "out/conc-$slug.tmp" "out/conc-$slug.json"
+          fi
+          exit "$probe_rc"
+
+      - name: Upload the measurement
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: container-concurrency-${{ env.slug }}
+          path: out/
+          retention-days: 30
+
+  report:
+    name: Report the ladder
+    needs: measure
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: container-concurrency-*
+          merge-multiple: true
+          path: out
+
+      - name: Build the report
+        id: build
+        env:
+          MACHINE_MB: ${{ inputs.machine_mb || '512' }}
+          HARD_LIMIT: '250'
+        run: |
+          set -euo pipefail
+          ls -l out/ || true
+          if ! ls out/conc-*.json >/dev/null 2>&1; then
+            echo "## Container concurrency probe — no measurement produced" > report.md
+            echo >> report.md
+            echo "Every \`measure\` job failed before writing a result. Check the job logs." >> report.md
+            echo '[]' > all.json
+            cat report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "short=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -s 'sort_by(.label)' out/conc-*.json > all.json
+
+          jq -r --argjson limit "$MACHINE_MB" --argjson hard "$HARD_LIMIT" '
+            def pct($v): (($v / $limit) * 1000 | round / 10 | tostring) + "%";
+            "## Container concurrency probe — how many renders one machine serves at once",
+            "",
+            "The production image on `ubuntu-latest`, under a real **\($limit) MB** cgroup cap",
+            "with swap disabled and `--cpus \(.[0].cpus)`, matching `fly.toml` `[[vm]]`. Each rung",
+            "fires N renders genuinely at the same time and waits for all of them.",
+            "",
+            "`peak` is `VmHWM` from `/proc/<pid>/status` — the kernel'"'"'s own high-water mark,",
+            "which cannot miss a spike between two samples. It is monotonic over the",
+            "process'"'"'s life, so a rung'"'"'s peak includes every rung before it: it reads as",
+            "\"the machine reached this getting here\". A fresh container per format keeps",
+            "one format'"'"'s ladder out of the other'"'"'s.",
+            "",
+            "The ladder stops at the first rung that does not fully succeed — past that",
+            "the service is already shedding or dead.",
+            "",
+            (.[] |
+              "### `\(.label)` <br> `\(.sha[0:7])`",
+              "",
+              "| Format | In flight | Served | Peak RSS | Bytes/render | Wall clock | Container |",
+              "|---|---|---|---|---|---|---|",
+              (.rungs[] |
+                "| `\(.format)` | \(.concurrency) " +
+                "| \(if .failed == 0 then "\(.ok)/\(.concurrency)" else "**\(.ok)/\(.concurrency)**" end) " +
+                "| \(.peak_mb) MB (\(pct(.peak_mb))) " +
+                "| \(.mean_bytes) " +
+                "| \(.elapsed_ms) ms " +
+                "| \(if .oom_killed then "**OOM killed**" elif .died then "**died**" else "alive" end) |"),
+              "",
+              (.formats | to_entries[] |
+                "- **`\(.key)`** — warm floor \(.value.floor_mb) MB; fully served up to " +
+                "**\(.value.highest_fully_served) in flight**" +
+                (if .value.highest_fully_served < $hard
+                   then ", short of the `hard_limit = \($hard)` in `fly.toml`."
+                   else ", which covers `hard_limit = \($hard)`." end)),
+              ""),
+            "### What this does and does not say",
+            "",
+            "- A rung that serves N/N proves the machine holds N at once. It does not prove",
+            "  it holds N indefinitely — this is a burst, not a soak.",
+            "- `shared-cpu-1x` is a burst-credit CPU class, so a real Fly machine is slower",
+            "  than this runner under sustained load. That makes the cliff arrive sooner,",
+            "  not later; these rungs are optimistic about Fly, not pessimistic.",
+            "- `bytes/render` is there so a rung cannot claim renders it never performed.",
+            "  Story is 2.6x the pixels of OG, so its bytes must differ from OG'"'"'s.",
+            "",
+            "<sub>Each request carries a unique title so the image cache cannot serve it",
+            "without rendering. `AUTH_ENABLED=false` and `RATE_LIMIT_MAX` raised, so neither",
+            "auth nor the 100-per-minute per-IP limiter turns a render into a non-200;",
+            "neither changes what the renderer allocates.</sub>",
+            "",
+            "<sub>Kernel: \(.[0].kernel) · Bun \(.[0].bun) · produced by",
+            "`.github/workflows/container-concurrency-probe.yml`</sub>"
+          ' all.json > report.md
+
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+
+          short="$(jq -r --argjson hard "$HARD_LIMIT" \
+            '[.[] | .formats | to_entries[] | select(.value.highest_fully_served < $hard)] | length' all.json)"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the report
+        uses: actions/upload-artifact@v7
+        with:
+          name: container-concurrency-report
+          path: |
+            report.md
+            all.json
+          retention-days: 30
+
+      # The one channel readable without Actions-artifact access, which is how
+      # the other probes already report.
+      - name: Comment the ladder on the PR
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.number }}
+        run: gh pr comment "$PR" --body-file report.md
+
+      - name: Fail when a ref cannot serve the declared hard_limit
+        if: inputs.fail_on_threshold && steps.build.outputs.short != '0'
+        run: |
+          echo "::error::${{ steps.build.outputs.short }} format/ref pair(s) could not serve hard_limit at ${{ inputs.machine_mb || '512' }} MB"
+          exit 1
