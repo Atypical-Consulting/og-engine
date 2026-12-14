@@ -207,6 +207,25 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           ERROR_LOG_TOKEN: ${{ secrets.ERROR_LOG_TOKEN }}
 
+      # ADMIN_STATS_TOKEN is the read-only half of admin auth: it opens
+      # GET /admin/stats and nothing else (ATY-160). Without it the only bearer
+      # that reads funnel numbers also gates POST /admin/reset-free-quotas.
+      # Staged, not released on its own: the deploy below picks it up, so this
+      # costs no extra machine restart. The value is never echoed.
+      - name: Sync ADMIN_STATS_TOKEN to Fly
+        run: |
+          set -euo pipefail
+          # The `secrets` context is not usable in a step `if:`, so guard here.
+          if [ -z "${ADMIN_STATS_TOKEN:-}" ]; then
+            echo "::warning::ADMIN_STATS_TOKEN repo secret is unset — GET /admin/stats stays closed to the read-only token and still requires the destructive cron bearer"
+            exit 0
+          fi
+          printf '%s' "$ADMIN_STATS_TOKEN" \
+            | flyctl secrets set ADMIN_STATS_TOKEN=- --stage -a og-engine
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          ADMIN_STATS_TOKEN: ${{ secrets.ADMIN_STATS_TOKEN }}
+
       # GIT_SHA is the only field in GET /health that maps the running app back
       # to a commit — the Fly image ref answers "which deployment", not "which
       # code". Without this build arg the Dockerfile's `ARG GIT_SHA=""` default
