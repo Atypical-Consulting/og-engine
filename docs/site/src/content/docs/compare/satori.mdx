@@ -1,6 +1,6 @@
 ---
 title: A Satori Alternative That Skips the SVG Step and the Font Plumbing
-description: "Satori's layout engine is fast — 1.54ms measured. The cost is everything around it: rasterising the SVG, loading every font as a Buffer, and silent tofu for CJK. Measured side by side on the same machine."
+description: "Satori's layout engine is fast — 1.54ms measured. The cost is everything around it: rasterising the SVG to PNG, and loading every font you will ever need as a Buffer. Measured side by side on the same machine."
 ---
 
 If you are running [Satori](https://github.com/vercel/satori) directly — not through `@vercel/og`, but calling `satori()` yourself and rasterising the result — you already decided you do not want a headless browser. This page does not re-argue that. It is about the two costs that come after that decision: you own the SVG-to-PNG step, and you own every font file.
@@ -150,7 +150,7 @@ curl -X POST https://og-engine.com/render \
   --output cjk.png
 ```
 
-Executed; the Japanese renders correctly. Arabic does too, right-to-left with correct glyph joining, via `"font": "Noto Sans Arabic"`. Both were confirmed by inspecting the rendered PNGs, not by trusting the 200. And an unknown font name fails loudly rather than silently:
+Executed; the Japanese glyphs render correctly, with no font file anywhere in your repo. Arabic does too, right-to-left with correct glyph joining, via `"font": "Noto Sans Arabic"`. Both were confirmed by inspecting the rendered PNGs, not by trusting the 200. **This buys you the glyphs, not the line breaking — see [where Satori wins](#where-satori-wins-cjk-line-breaking) below.** And an unknown font name fails loudly rather than silently:
 
 ```json
 {"error":"invalid_request","message":"Font must be one of: Inter, Roboto, Open Sans, Lato, Montserrat, Poppins, Outfit, Sora, Space Grotesk, DM Sans, ..."}
@@ -182,7 +182,8 @@ OG Engine sidesteps this by not accepting CSS at all. You send structured fields
 | **Layout** | Arbitrary flex trees | 13 templates + style object |
 | **Fonts** | You load each one as a Buffer; TTF/OTF/WOFF, no WOFF2 | 53 families server-side, by name |
 | **Missing-glyph behaviour** | Silent tofu | Unknown font name → `400` with the valid list |
-| **CJK / Arabic** | Works once you ship the right font | Works by naming the font |
+| **CJK / Arabic glyphs** | Works once you ship the right font | Works by naming the font, nothing to ship |
+| **CJK line breaking** | **Wraps — breaks between characters** | Whitespace-based; a space-free title never wraps |
 | **Emoji** | `graphemeImages` escape hatch | **Not supported** — renders as `▯` |
 | **Licence / cost** | MPL-2.0, free, no vendor | 500/month free, then €10 / €39 / €99; or self-host |
 | **Network call** | None | One, unless you self-host |
@@ -215,6 +216,25 @@ Two caveats that matter. First, the first `resvg` call in a fresh process took 1
 
 All Satori behavioural claims on this page — the SVG return type, the font requirement, the `display: grid` rejection, the silent tofu, the CSS exclusions — were reproduced locally rather than taken from documentation alone. The quoted sentences come from [Satori's README](https://github.com/vercel/satori).
 
+## Where Satori wins: CJK line breaking
+
+Shipping a font per script is a real cost. It also buys Satori something OG Engine v0.2.0 gets wrong, and this is the one case where the font plumbing pays for itself outright.
+
+Japanese and Chinese are normally written without spaces. OG Engine breaks lines on whitespace, so a space-free title is a single unbreakable token. Same string, same 1032px content width, same Noto Sans JP file at 48px, laid out through `satori@0.33.5` and through OG Engine's own `measureLines`:
+
+| | Satori | OG Engine v0.2.0 |
+|---|---|---|
+| Lines for a 28-character Japanese title | 2 | 1 |
+| Widest line | 858.2px | 1336.8px |
+| Fits the 1032px content box | Yes | No — overruns by 305px |
+| What `/validate` reports | n/a | `"fits": true` |
+
+Satori breaks between characters rather than at word boundaries, which is not what a Japanese typesetter would choose, but it wraps — and wrapping is the part that decides whether the card is usable at all.
+
+Two honest qualifications. Explicit `\n` in the title is honoured by OG Engine, so you can break CJK yourself where you control the text. And scripts that do delimit words with spaces wrap correctly: a 74-character Arabic title validates at three lines, verified against production on 14 December 2026.
+
+**If you render CJK titles you do not author by hand, this row should decide it on its own. Stay on Satori.**
+
 ## Your next step
 
 Render the same card both ways and compare the files. Get a free key:
@@ -225,7 +245,7 @@ curl -X POST https://og-engine.com/auth/register \
   -d '{"email":"you@example.com"}'
 ```
 
-500 renders a month, no card, no trial clock. Then run the curl at the top of this page against a title in your actual content — ideally one with CJK or an awkward length — and see whether a template fits.
+500 renders a month, no card, no trial clock. Then run the curl at the top of this page against a title from your actual content — ideally an awkward length — and see whether a template fits. If your titles are CJK, read [where Satori wins](#where-satori-wins-cjk-line-breaking) first and check the rendered PNG rather than `/validate`.
 
 If it does, you delete two dependencies and your font files. If it does not, keep Satori; you are using it for the right reason. And if you want the API without the vendor, the [Docker image](https://og-engine.com/self-hosting/docker/) is open source with no per-render cost.
 
