@@ -32,12 +32,43 @@ Same content rendered via headless Chrome for apples-to-apples comparison:
 - **Warm:** Browser reused between renders (best case for Puppeteer)
 - **Cold:** Fresh browser launch per render (realistic for serverless)
 
+### Cold Start
+
+`bun run bench:startup` measures time from **process spawn to an image in hand**, for a
+process that did not exist when the clock started. This is not the same thing as the
+Puppeteer "cold" figure above: that one launches a browser from inside a process which has
+been running for minutes with Puppeteer already imported. A serverless invocation, a
+scaled-up container or a restarted machine pays for the process too, and nothing in
+`benchmarks/` measured that for either engine until this harness existed.
+
+Both engines are spawned the same way, under the same Bun binary, with the same scenario,
+so the runtime-boot row is a shared constant rather than a variable. The run reports a
+decomposition rather than one number, because a single total cannot say *where* the
+difference comes from:
+
+| Row | OG Engine | Puppeteer |
+|---|---|---|
+| **Spawn → runtime ready** | `exec`, dyld, interpreter init — timestamped by the parent, because nothing inside the child can observe it | same |
+| **Module load** | transpile `src/`, `dlopen` the `@napi-rs/canvas` binding | resolve and load `puppeteer` |
+| **Launch / font registration** | read TTFs off disk, register with `@napi-rs/canvas` | `puppeteer.launch()` |
+| **First render** | first `renderCard` — pays JIT and glyph faulting, so it is *not* the published steady-state P50 | first `newPage` → `screenshot` |
+| **Unattributed** | total minus boot minus all phases, published so a broken decomposition is visible | same |
+
+It does **not** measure container cold start (no image pull, no kernel boot — the machine
+is warm and Chrome is already on disk), per-request latency, or CPU seconds. No figure it
+produces can source a "less CPU" claim.
+
 ## Methodology
 
 - **OG Engine:** 1000 iterations per scenario, 50 warmup (discarded)
 - **Puppeteer warm:** 50 iterations, browser reused, 5 warmup
 - **Puppeteer cold:** 10 iterations, fresh browser per render
-- All times measured with `performance.now()`
+- **Cold start:** 20 freshly spawned processes per engine, **no warmup discarded** — a
+  discarded warmup would warm exactly what is being measured. Override with
+  `BENCH_STARTUP_ITERATIONS` for a smoke test; published reports use the default.
+- All times measured with `performance.now()`; cross-process marks use
+  `performance.timeOrigin + performance.now()` so parent and child timestamps subtract
+  directly
 - Machine info captured in every report
 
 ## Scenarios
@@ -66,6 +97,7 @@ figure is the same one a caller sees. It is what `/guides/batch-rendering/` cite
 
 - `results/YYYY-MM-DD-report.md` — human-readable report (committed)
 - `results/YYYY-MM-DD-batch.md` — batch throughput report (committed)
+- `results/YYYY-MM-DD-startup.md` — cold start report (committed)
 - `results/YYYY-MM-DD-raw.json` — full raw timings (gitignored, for audit)
 
 ## Running Individual Benchmarks
@@ -79,4 +111,7 @@ bun run benchmarks/puppeteer-baseline.ts
 
 # Batch throughput only
 bun run benchmarks/batch.ts
+
+# Cold start only (needs Chrome for the Puppeteer side)
+bun run benchmarks/startup.ts
 ```

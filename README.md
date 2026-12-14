@@ -28,45 +28,6 @@
 
 ---
 
-## Features
-
-- **Millisecond OG images** — generate Open Graph images, social cards and email banners server-side in ~22ms, ~10MB per render
-- **No browser** — Canvas-based text measurement instead of Puppeteer/Playwright, so no headless Chromium to ship or scale
-- **Drop-in replacement** — swap it in for an existing Puppeteer/Playwright image pipeline
-- **Multiple templates & formats** — a template system with several ready formats (incl. a README banner generator)
-- **Curated fonts** — a unified, bundled font set registered for consistent rendering
-- **Use it your way** — an in-process render API, an HTTP service, and an SDK
-
-## Why OG Engine?
-
-Every time you generate an OG image with Puppeteer, you're spinning up a **full Chromium instance** to render some text on a rectangle. That's 500MB of RAM and ~130ms (warm) to ~660ms (cold) of latency — for a PNG.
-
-OG Engine measures text and renders images using server-side Canvas. No DOM, no browser, no headless anything.
-
-| | Puppeteer | **OG Engine** |
-|---|---|---|
-| Render time | ~130ms (warm) / ~660ms (cold) | **~22ms** |
-| Memory per render | ~200-500MB | **~10MB** |
-| Infrastructure | Chrome binary, Xvfb, sandboxing | **Node.js process** |
-| Concurrency | ~5-10 per instance | **~500+ per instance** |
-| CJK / Arabic / Emoji | Yes (full browser) | **Yes** (native Unicode support) |
-
-## Quick Start
-
-### One-liner
-
-```bash
-curl -X POST http://localhost:3000/render \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Hello, OG Engine", "format": "og"}' \
-  --output card.png
-```
-
-### Run locally
-
-```bash
-# Clone & install
-
 <!-- portfolio-toc:start -->
 
 ## Table of Contents
@@ -90,6 +51,48 @@ curl -X POST http://localhost:3000/render \
 
 <!-- portfolio-toc:end -->
 
+## Features
+
+- **Millisecond OG images** — generate Open Graph images, social cards and email banners server-side in ~22ms, ~10MB per render
+- **No browser** — Canvas-based text measurement instead of Puppeteer/Playwright, so no headless Chromium to ship or scale
+- **Drop-in replacement** — swap it in for an existing Puppeteer/Playwright image pipeline
+- **Multiple templates & formats** — a template system with several ready formats (incl. a README banner generator)
+- **Curated fonts** — a unified, bundled font set registered for consistent rendering
+- **Use it your way** — an in-process render API, an HTTP service, and an SDK
+
+## Why OG Engine?
+
+Every time you generate an OG image with Puppeteer, you're spinning up a **full Chromium instance** to render some text on a rectangle. That's 500MB of RAM and ~130ms (warm) to ~660ms (cold) of latency — for a PNG.
+
+OG Engine measures text and renders images using server-side Canvas. No DOM, no browser, no headless anything.
+
+| | Puppeteer | **OG Engine** |
+|---|---|---|
+| Render time | ~130ms (warm) / ~660ms (cold) | **~22ms** |
+| Memory per render | ~200-500MB | **~10MB** |
+| Infrastructure | Chrome binary, Xvfb, sandboxing | **Node.js process** |
+| Concurrency | ~5-10 per instance | **~500+ per instance** |
+| CJK / Arabic glyphs | Yes (full browser) | **Yes** (Noto Sans JP, SC, KR and Arabic bundled) |
+| Emoji | Yes (system emoji font) | No — no emoji font is bundled, emoji draw as `▯` |
+
+## Quick Start
+
+### One-liner
+
+Start a keyless local server first — `AUTH_ENABLED=false bun run dev`, see
+[Run locally](#run-locally) — then:
+
+```bash
+curl -X POST http://localhost:3000/render \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Hello, OG Engine", "format": "og"}' \
+  --output card.png
+```
+
+### Run locally
+
+```bash
+# Clone & install
 git clone https://github.com/Atypical-Consulting/og-engine.git
 cd og-engine
 bun install
@@ -97,17 +100,28 @@ bun install
 # Download fonts (required on first run)
 bun run fonts:download
 
-# Start the server
-bun run dev
+# Start the server. API-key auth is ON by default; AUTH_ENABLED=false turns it
+# off so the cURL calls on this page work without a key.
+AUTH_ENABLED=false bun run dev
 # → Server running at http://localhost:3000
 ```
+
+> **About `AUTH_ENABLED=false`** — it is for local smoke tests, not production.
+> Start the server without it (the default) and `POST /render` requires an API
+> key: `Authorization: Bearer oge_sk_...`. Get a free key (500 renders/month) at
+> [og-engine.com](https://og-engine.com), or mint one against your own instance
+> with `curl -X POST http://localhost:3000/auth/register -H "Content-Type: application/json" -d '{"email":"you@example.com"}'`.
+> `POST /validate` is never metered and answers with or without a key.
 
 ### With Docker
 
 ```bash
 docker build -t og-engine .
-docker run -p 3000:3000 og-engine
+docker run -p 3000:3000 -e AUTH_ENABLED=false og-engine
 ```
+
+Drop `-e AUTH_ENABLED=false` to run the container in its production shape, with
+API-key auth on.
 
 ## API Reference
 
@@ -198,15 +212,27 @@ Optional `overrides` lets you override specific fields (e.g. `tag`) while keepin
 ```json
 {
   "status": "ok",
-  "fonts": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans Arabic"],
-  "formats": ["og", "twitter", "square", "linkedin", "story"],
-  "templates": ["default", "social-card", "blog-hero", "email-banner", "product-card", "event", "testimonial", "github-repo", "news-article", "pricing", "profile-card", "announcement"],
-  "version": "0.1.0"
+  "fonts": [
+    "Inter", "Roboto", "Open Sans", "Lato", "Montserrat", "Poppins", "Outfit", "Sora",
+    "Noto Sans JP", "Noto Sans Arabic", "Noto Sans SC", "Noto Sans KR"
+  ],
+  "formats": ["og", "twitter", "square", "linkedin", "story", "readme"],
+  "templates": ["default", "social-card", "blog-hero", "email-banner", "event", "github-repo", "product-card", "readme-banner", "testimonial", "news-article", "pricing", "profile-card", "announcement"],
+  "version": "0.3.0",
+  "build": {
+    "commit": "32b7db1b8d1fbccc8ef1749de5f2575ed2043159",
+    "image": "registry.fly.io/og-engine:deployment-01M9V5Y6WR7ME1N33NBMDRZ8MT",
+    "machineVersion": "01M9V5Z01RGD8WENY7FECH7FXQ"
+  }
 }
 ```
 
-`fonts` above is truncated to 8 entries. The real response lists all **53**
-registered families — call `GET /health` for the authoritative set.
+`fonts` is the only truncated field above: it shows the first eight Latin families
+and the four Noto families that close the list. The real response returns all **53**
+registered families, in registration order. `formats`, `templates` and `build` are
+verbatim. `build` identifies the running deployment, so its values differ per
+release — call `GET /health` for the authoritative response rather than copying
+this snapshot.
 
 ## Formats
 
@@ -310,6 +336,10 @@ app.get('/og/:slug', async (req, res) => {
 ```
 
 ### cURL
+
+Against a keyless local server (`AUTH_ENABLED=false bun run dev`). On an
+auth-enabled instance, add `-H "Authorization: Bearer oge_sk_..."` to the
+`/render` call — see [Run locally](#run-locally).
 
 ```bash
 # Generate an OG image
@@ -418,6 +448,7 @@ npx tsx src/index.ts
 |----------|---------|-------------|
 | `PORT` | `3000` | Server port |
 | `HOST` | `0.0.0.0` | Bind address |
+| `AUTH_ENABLED` | on | API-key auth on `/render`, `/render/batch`, `/render/from-url`, `/usage`, `/triggers`, `/billing`. On unless set to the exact string `false`. Set `AUTH_ENABLED=false` for keyless local smoke tests only. |
 
 ## Tech Stack
 
@@ -425,7 +456,7 @@ npx tsx src/index.ts
 |-----------|-----------|-----|
 | Runtime | [Bun](https://bun.sh) | Native TypeScript, fast startup |
 | HTTP | [Hono](https://hono.dev) | Ultra-light, runs everywhere |
-| Canvas | [@napi-rs/canvas](https://github.com/nicknisi/canvas) | Fastest server-side Canvas for Node/Bun |
+| Canvas | [@napi-rs/canvas](https://github.com/Brooooooklyn/canvas) | Fastest server-side Canvas for Node/Bun |
 | Validation | [Zod](https://zod.dev) | Type-safe request validation |
 | Fonts | Google Fonts (TTF) | Downloaded locally, zero runtime fetching |
 
@@ -489,9 +520,10 @@ og-engine/
 | Render speed | ~22ms | Not benchmarked | ~130ms (warm) / ~660ms (cold) | Not benchmarked |
 | Self-hostable | Yes | Vercel only | Yes | No |
 | No browser needed | Yes | Yes (Satori) | No | N/A |
-| CJK/Arabic/Emoji | Yes | Partial | Yes | Yes |
-| Multiple formats | 5 | 1 | Any | Many |
-| Custom fonts | 8 built-in | Manual setup | Any | Limited |
+| CJK / Arabic glyphs | Yes | Partial | Yes | Yes |
+| Emoji | No | Partial | Yes | Yes |
+| Multiple formats | 6 | 1 | Any | Many |
+| Custom fonts | 53 built-in | Manual setup | Any | Limited |
 | Text validation | Yes | No | No | No |
 | Batch rendering | Planned | No | Manual | Yes |
 | Open source | Yes | Yes | Yes | No |
