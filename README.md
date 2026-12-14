@@ -39,17 +39,16 @@
 
 ## Why OG Engine?
 
-Every time you generate an OG image with Puppeteer, you're spinning up a **full Chromium instance** to render some text on a rectangle. That's 500MB of RAM and ~129ms (warm) to ~658ms (cold) of latency — for a PNG.
+Every time you generate an OG image with Puppeteer, you're spinning up a **full Chromium instance** to render some text on a rectangle. That's 500MB of RAM and ~130ms (warm) to ~660ms (cold) of latency — for a PNG.
 
 OG Engine measures text and renders images using server-side Canvas. No DOM, no browser, no headless anything.
 
 | | Puppeteer | **OG Engine** |
 |---|---|---|
-| Render time | ~129ms (warm) / ~658ms (cold) | **~22ms** |
+| Render time | ~130ms (warm) / ~660ms (cold) | **~22ms** |
 | Memory per render | ~200-500MB | **~10MB** |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | **Node.js process** |
 | Concurrency | ~5-10 per instance | **~500+ per instance** |
-| Cold start | ~2-5s | **~50ms** |
 | CJK / Arabic / Emoji | Yes (full browser) | **Yes** (native Unicode support) |
 
 ## Quick Start
@@ -484,7 +483,7 @@ og-engine/
 
 | Feature | OG Engine | @vercel/og | Puppeteer | Cloudinary |
 |---------|-----------|-----------|-----------|------------|
-| Render speed | ~22ms | ~50-200ms | ~129ms (warm) / ~658ms (cold) | ~500ms |
+| Render speed | ~22ms | Not benchmarked | ~130ms (warm) / ~660ms (cold) | Not benchmarked |
 | Self-hostable | Yes | Vercel only | Yes | No |
 | No browser needed | Yes | Yes (Satori) | No | N/A |
 | CJK/Arabic/Emoji | Yes | Partial | Yes | Yes |
