@@ -12,7 +12,7 @@ const FAQS: FaqItem[] = [
   },
   {
     question: 'Does it handle non-Latin scripts?',
-    answer: 'CJK and Arabic glyphs render correctly from the bundled Noto Sans JP, SC, KR and Arabic fonts, including right-to-left Arabic shaping. Two limits apply today: no emoji font is bundled, so emoji render as a missing-glyph box, and line breaking splits on whitespace, so a Japanese or Chinese title longer than one line will not wrap.',
+    answer: 'CJK and Arabic glyphs render correctly from the bundled Noto Sans JP, SC, KR and Arabic fonts, including right-to-left Arabic shaping. Japanese, Chinese, Thai, Lao, Khmer and Burmese titles wrap on real word boundaries: OG Engine segments them with the ICU word segmenter built into the runtime and applies kinsoku shori, so a line never opens with closing punctuation. Korean wraps as well, by a different route: ICU ships no Hangul word dictionary, so a space-free Korean title is broken between syllables instead. One limit applies today: no emoji font is bundled, so emoji render as a missing-glyph box.',
   },
   {
     question: 'Can I validate text without generating an image?',
