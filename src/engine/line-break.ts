@@ -9,6 +9,14 @@
  * (`granularity: 'word'`), which Bun backs with full ICU. ICU's dictionary
  * segmentation gives real word boundaries for Han, Kana, Thai, Lao, Khmer and
  * Burmese, so lines break between words rather than mid-word.
+ *
+ * Korean is the exception that needs the second tier below. ICU has no Hangul
+ * dictionary for `granularity: 'word'`: Hangul syllables are UAX #29 ALetter,
+ * so a Korean run written without spaces segments as exactly one word no matter
+ * how long it is. Spaced Korean breaks on its spaces like Latin; a space-free
+ * Korean title has to break inside the token or not at all. `splitWithinToken`
+ * is that last resort, and matches what a browser does with the default
+ * `word-break: normal`, which permits a break between Hangul syllables.
  */
 
 export interface BreakToken {
@@ -34,6 +42,8 @@ const SPACE_FREE_SCRIPT = new RegExp(
     '\\u0E00-\\u0EFF' + // Thai, Lao
     '\\u1000-\\u109F' + // Myanmar
     '\\u1780-\\u17FF' + // Khmer
+    '\\u1100-\\u11FF\\u3130-\\u318F\\uA960-\\uA97F' + // Hangul Jamo, compatibility Jamo, Jamo ext. A
+    '\\uAC00-\\uD7A3\\uD7B0-\\uD7FF' + // Hangul syllables, Jamo ext. B
     ']|[\\u{20000}-\\u{2FA1F}]', // CJK unified ideographs extension B onwards
   'u',
 );
@@ -61,11 +71,18 @@ const NO_LINE_START = new Set(
 const NO_LINE_END = new Set('（〔［｛〈《「『【〖〘〝｟«‘“([{<');
 
 let wordSegmenter: Intl.Segmenter | null = null;
+let graphemeSegmenter: Intl.Segmenter | null = null;
 
 /** One ICU segmenter for the process; constructing one per call is not free. */
 function segmenter(): Intl.Segmenter {
   if (!wordSegmenter) wordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
   return wordSegmenter;
+}
+
+/** Grapheme segmenter, so a split never lands between a base and its combining jamo. */
+function graphemes(): Intl.Segmenter {
+  if (!graphemeSegmenter) graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  return graphemeSegmenter;
 }
 
 /** True when `text` contains a script that needs script-aware segmentation. */
@@ -122,4 +139,28 @@ export function breakTokens(para: string): BreakToken[] {
   }
 
   return tokens;
+}
+
+/**
+ * Last-resort break opportunities *inside* one token, for the case where the
+ * token is wider than the whole wrap width and so cannot start a line that
+ * fits. Pieces are graphemes, with the same kinsoku glue as `breakTokens`, so a
+ * piece never opens with closing punctuation or closes with an opening bracket.
+ *
+ * Callers must only reach for this when the token overflows on its own —
+ * splitting a token that fits would break text mid-word for no reason.
+ */
+export function splitWithinToken(text: string): string[] {
+  const pieces: string[] = [];
+
+  for (const { segment } of graphemes().segment(text)) {
+    const prev = pieces[pieces.length - 1];
+    if (prev && (NO_LINE_START.has(firstChar(segment)) || NO_LINE_END.has(lastChar(prev)))) {
+      pieces[pieces.length - 1] = prev + segment;
+      continue;
+    }
+    pieces.push(segment);
+  }
+
+  return pieces;
 }
