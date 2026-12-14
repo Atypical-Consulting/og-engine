@@ -28,7 +28,7 @@ const FAQS: FaqItem[] = [
   },
   {
     question: 'What about custom templates?',
-    answer: 'Scale plan (€99/mo) supports custom JSON templates. All plans get 4 built-in templates. A visual template builder is on the roadmap.',
+    answer: 'Scale plan (€99/mo) supports custom JSON templates. All plans get 13 built-in templates. A visual template builder is on the roadmap.',
   },
 ];
 
