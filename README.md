@@ -72,7 +72,8 @@ OG Engine measures text and renders images using server-side Canvas. No DOM, no 
 | Memory per render | ~200-500MB | **~10MB** |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | **Node.js process** |
 | Concurrency | ~5-10 per instance | **~500+ per instance** |
-| CJK / Arabic / Emoji | Yes (full browser) | **Yes** (native Unicode support) |
+| CJK / Arabic glyphs | Yes (full browser) | **Yes** (Noto Sans JP, SC, KR and Arabic bundled) |
+| Emoji | Yes (system emoji font) | No — no emoji font is bundled, emoji draw as `▯` |
 
 ## Quick Start
 
@@ -440,7 +441,7 @@ npx tsx src/index.ts
 |-----------|-----------|-----|
 | Runtime | [Bun](https://bun.sh) | Native TypeScript, fast startup |
 | HTTP | [Hono](https://hono.dev) | Ultra-light, runs everywhere |
-| Canvas | [@napi-rs/canvas](https://github.com/nicknisi/canvas) | Fastest server-side Canvas for Node/Bun |
+| Canvas | [@napi-rs/canvas](https://github.com/Brooooooklyn/canvas) | Fastest server-side Canvas for Node/Bun |
 | Validation | [Zod](https://zod.dev) | Type-safe request validation |
 | Fonts | Google Fonts (TTF) | Downloaded locally, zero runtime fetching |
 
@@ -504,9 +505,10 @@ og-engine/
 | Render speed | ~22ms | Not benchmarked | ~130ms (warm) / ~660ms (cold) | Not benchmarked |
 | Self-hostable | Yes | Vercel only | Yes | No |
 | No browser needed | Yes | Yes (Satori) | No | N/A |
-| CJK/Arabic/Emoji | Yes | Partial | Yes | Yes |
-| Multiple formats | 5 | 1 | Any | Many |
-| Custom fonts | 8 built-in | Manual setup | Any | Limited |
+| CJK / Arabic glyphs | Yes | Partial | Yes | Yes |
+| Emoji | No | Partial | Yes | Yes |
+| Multiple formats | 6 | 1 | Any | Many |
+| Custom fonts | 53 built-in | Manual setup | Any | Limited |
 | Text validation | Yes | No | No | No |
 | Batch rendering | Planned | No | Manual | Yes |
 | Open source | Yes | Yes | Yes | No |
