@@ -10,12 +10,26 @@ name: Container render probe
 # no system fonts at all, so the only honest answer comes from inside the
 # container — which is the exact trap ATY-232 was made of.
 #
-# workflow_dispatch only. The build is the full multi-stage image (deps + Astro
-# docs + 53 font families), so this is deliberately not on the PR path; CI's
-# `scan` job already builds the image for Trivy. Run this when a change touches
-# fonts, the renderer, or the Dockerfile's font story.
+# The build is the full multi-stage image (deps + Astro docs + 53 font
+# families), so this is NOT on every PR — only on the ones that can actually
+# break glyph resolution: the fonts themselves, the font/render code, the
+# download script, or the Dockerfile. CI's `scan` job already builds the image
+# for Trivy on every PR, so nothing else is lost by narrowing this.
+#
+# Also dispatchable by hand, for probing an arbitrary ref or re-checking a
+# deployed tag.
 
 on:
+  pull_request:
+    paths:
+      - 'fonts/**'
+      - 'src/engine/font*.ts'
+      - 'src/engine/renderer.ts'
+      - 'src/engine/templates/**'
+      - 'scripts/download-fonts.ts'
+      - 'scripts/probe-glyph-coverage.ts'
+      - 'Dockerfile'
+      - '.github/workflows/container-render-probe.yml'
   workflow_dispatch:
     inputs:
       ref:
