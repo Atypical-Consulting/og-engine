@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GlobalFonts } from '@napi-rs/canvas';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { FALLBACK_FONTS } from '../../src/engine/font-catalog';
+import { FALLBACK_FONTS, fontFamilyStack, GLYPH_FALLBACK_CHAIN } from '../../src/engine/font-catalog';
 import { filesCoveringCodepoint, fontCoversCodepoint, listFontFiles } from '../../src/engine/font-coverage';
 import { registerFonts } from '../../src/engine/fonts';
 
@@ -86,5 +86,54 @@ describe('fallback font registration', () => {
     for (const entry of FALLBACK_FONTS) {
       expect(files.filter((f) => f.includes(`/${entry.slug}/`))).not.toHaveLength(0);
     }
+  });
+});
+
+/**
+ * Registering a font does not make the canvas reach for it. Measured inside the
+ * production image: with all 115 files registered, `100px Outfit` drew ★ U+2605
+ * as a tofu box identical to an unmapped control, while the same codepoint drew
+ * a real glyph under `Outfit, "Noto Color Emoji", Inter`. These guard the
+ * family list that makes the difference.
+ */
+describe('fontFamilyStack', () => {
+  it('puts the caller’s family first', () => {
+    expect(fontFamilyStack('Outfit').startsWith('Outfit,')).toBe(true);
+  });
+
+  it('appends every fallback family, quoting the multi-word ones', () => {
+    const stack = fontFamilyStack('Outfit');
+    expect(stack).toBe('Outfit, "Noto Color Emoji", Inter');
+  });
+
+  it('quotes a multi-word primary family too', () => {
+    expect(fontFamilyStack('Plus Jakarta Sans').startsWith('"Plus Jakarta Sans",')).toBe(true);
+  });
+
+  it('never repeats the primary family when it is already in the chain', () => {
+    const stack = fontFamilyStack('Inter');
+    expect(stack.split(',').filter((f) => f.trim() === 'Inter')).toHaveLength(1);
+  });
+
+  it('keeps every chain family covered by a real file on disk', async () => {
+    for (const family of GLYPH_FALLBACK_CHAIN) {
+      const slug = family.toLowerCase().replace(/\s+/g, '-');
+      const files = await listFontFiles(FONTS_DIR);
+      expect(
+        files.filter((f) => f.includes(`/${slug}/`)),
+        `${family} has no .ttf in fonts/`,
+      ).not.toHaveLength(0);
+    }
+  });
+
+  it('reaches a font covering ★ U+2605, which Outfit lacks', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const outfit = await readFile(join(FONTS_DIR, 'outfit', 'outfit-regular.ttf'));
+    const inter = await readFile(join(FONTS_DIR, 'inter', 'inter-regular.ttf'));
+
+    // The premise: Outfit really does not have it, Inter really does.
+    expect(fontCoversCodepoint(outfit, 0x2605)).toBe(false);
+    expect(fontCoversCodepoint(inter, 0x2605)).toBe(true);
+    expect(fontFamilyStack('Outfit')).toContain('Inter');
   });
 });

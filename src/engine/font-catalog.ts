@@ -416,6 +416,46 @@ export const FALLBACK_FONTS: FallbackFontEntry[] = [
 ];
 
 /**
+ * Families appended, in order, after the caller's chosen family in every
+ * `ctx.font` family list.
+ *
+ * Registering a font is NOT enough. Measured inside the production image on
+ * 2026-12-14: with all 115 files registered, `ctx.font = '100px Outfit'` drew
+ * `★` U+2605 as a tofu box byte-identical to an unmapped control — even though
+ * 12 of the registered files cover it. @napi-rs/canvas does no implicit
+ * cross-family fallback there; only the *named* family's glyphs render. Naming
+ * the families explicitly is what makes them reachable.
+ *
+ * macOS hides this completely, because @napi-rs/canvas borrows the OS font
+ * stack on that platform. Do not "verify" a change to this list on a laptop.
+ *
+ * Deliberately short. Every entry widens the glyph surface of every render, so
+ * each one needs a reason:
+ *   - Noto Color Emoji — the emoji planes, which no curated family covers.
+ *   - Inter — symbols the geometric sans families lack, notably ★ U+2605 used
+ *     by the event and github-repo templates.
+ *
+ * The CJK/Arabic Noto families are NOT here: whether a Latin-default caller
+ * should silently get Japanese glyphs is a product question, and the claim that
+ * they currently render is unverified. See ATY-240.
+ */
+export const GLYPH_FALLBACK_CHAIN: string[] = ['Noto Color Emoji', 'Inter'];
+
+/** Quote a family name for a CSS font shorthand when it contains whitespace. */
+function quoteFamily(family: string): string {
+  return /\s/.test(family) ? `"${family}"` : family;
+}
+
+/**
+ * Build the CSS family list for a `ctx.font` shorthand: the caller's family
+ * first, then the fallback chain, with the caller's family never duplicated.
+ */
+export function fontFamilyStack(primary: string): string {
+  const families = [primary, ...GLYPH_FALLBACK_CHAIN.filter((f) => f !== primary)];
+  return families.map(quoteFamily).join(', ');
+}
+
+/**
  * A tighter, tasteful subset surfaced in the playground font picker.
  * The full CURATED_FONTS list remains accepted by the API; this is
  * purely a UI narrowing so first-time users don't drown in choice.
