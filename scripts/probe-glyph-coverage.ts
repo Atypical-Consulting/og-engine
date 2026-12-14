@@ -354,7 +354,8 @@ async function main() {
   // Visual artifact: the same string drawn three ways, so the difference
   // between "no glyph anywhere" and "glyph exists, renderer won't reach it" is
   // visible rather than inferred.
-  const SAMPLE = `📅 📍 🚀 ★ ✓ A \u{F0000} ${PROBES.filter((p) => p.text).map(probeText).join(' ')}`;
+  const sequences = PROBES.filter((p) => p.text);
+  const SAMPLE = `📅 📍 🚀 ★ ✓ A \u{F0000} ${sequences.map(probeText).join(' ')}`;
   const modes: [string, string][] = [
     [`bare family — "${family}" (diagnostic: no implicit fallback in this image)`, family],
     [`shipped stack — "${fontFamilyStack(family)}"`, fontFamilyStack(family)],
@@ -371,12 +372,12 @@ async function main() {
   ctx.fillText('Glyph probe — rendered inside this image', 40, 56);
   ctx.font = `18px ${family}`;
   ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.fillText('expected per row: calendar, pin, rocket, star, check, A, one tofu/blank,', 40, 86);
   ctx.fillText(
-    'expected per row: calendar, pin, rocket, star, check, A, one tofu/blank, then family + flag',
+    `then the ${sequences.length} multi-codepoint clusters — one glyph each, or several, by eye`,
     40,
-    86,
+    110,
   );
-  ctx.fillText('the last two are the ZWJ/flag sequences — one glyph each, or several, by eye', 40, 110);
 
   let y = 150;
   for (const [caption, fontSpec] of modes) {
