@@ -20,6 +20,7 @@
     "glyphs:assert": "bun run scripts/assert-template-glyphs.ts",
     "banners": "bun run scripts/generate-readme-banners.ts",
     "bench:full": "bun run benchmarks/run-full.ts",
+    "bench:batch": "bun run benchmarks/batch.ts",
     "prepare": "lefthook install"
   },
   "dependencies": {

@@ -62,11 +62,11 @@ export default function BenchmarkCounters() {
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Render, warm</span>
-            <span className="bench-row-value bench-row-slow">~129ms</span>
+            <span className="bench-row-value bench-row-slow">~130ms</span>
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Render, cold</span>
-            <span className="bench-row-value bench-row-slow">~658ms</span>
+            <span className="bench-row-value bench-row-slow">~660ms</span>
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Memory</span>
