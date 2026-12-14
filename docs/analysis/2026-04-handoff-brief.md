@@ -63,6 +63,40 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 | Concurrency | ~5-10 per instance | ~500+ per instance |
 | Languages | All (full browser) | All (Pretext handles bidi, CJK, emoji, grapheme clusters) |
 
+> ### What this table got wrong
+>
+> The four rows above are preserved as written in April 2026. Three of them are now known to be
+> false. They are left in place because a silently corrected archive stops being evidence of what
+> was believed — but do not quote any figure from this table. The corrections:
+>
+> **Concurrency — `~500+ per instance` was never sourced.** The measured capacity is **250
+> concurrent `og` renders on a 2 GB machine, 150 `story`**; 1 GB holds 200/75 and 512 MB holds
+> 100/35. The figures are per machine size *and* per output format, and **250 was the ladder's
+> highest rung, not the machine's ceiling** — the probe stopped there, it did not fail there.
+> Source: the ATY-241 concurrency ladder in `scripts/probe-concurrency.sh`, run by
+> `.github/workflows/container-concurrency-probe.yml` against the production image under a real
+> cgroup cap with `--cpus 1`. The canonical table is on the
+> [self-hosting page](/self-hosting/docker/); read it there rather than restating it.
+>
+> **Memory per render — `~10MB` is wrong in both directions.** Measured: **~4.3 MB for `og`,
+> ~11.3 MB for `story`**, on top of a **~90 MB idle floor** the single number omits entirely.
+>
+> **The Puppeteer column is not our measurement.** `~5-10 per instance` and `~200-500MB` were
+> never measured by us on comparable hardware. Do not re-introduce them, and do not derive a
+> speed or capacity multiple from them — no such multiplier is available in either direction.
+>
+> **Pretext handles nothing; it was never adopted.** `@chenglou/pretext` is absent from
+> `package.json` and imported nowhere. Text measurement is `@napi-rs/canvas`'s `measureText()` in
+> `src/engine/text-measure.ts`, with script-aware line breaking in `src/engine/line-break.ts`.
+> Bidi, CJK, emoji and grapheme-cluster handling are properties of that path and of the font
+> registry, not of a dependency we do not have. Relatedly, the Arabic family is named
+> **`Noto Sans Arabic`** — `Noto Sans AR` is not a valid value and is rejected with a 400 (ATY-91).
+>
+> One further error outside this table: §12 lists the `@napi-rs/canvas` repository as
+> `github.com/nicknisi/canvas`. The correct URL is `github.com/Brooooooklyn/canvas`.
+>
+> Render time (`~22ms`) is the one row that still holds; see [benchmarks](/benchmarks/).
+
 ---
 
 ## 3. Technical Architecture
