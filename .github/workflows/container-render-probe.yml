@@ -28,6 +28,8 @@ on:
       - 'src/engine/templates/**'
       - 'scripts/download-fonts.ts'
       - 'scripts/probe-glyph-coverage.ts'
+      - 'scripts/assert-template-glyphs.ts'
+      - 'src/schemas/request.ts'
       - 'Dockerfile'
       - '.github/workflows/container-render-probe.yml'
   workflow_dispatch:
@@ -72,6 +74,24 @@ jobs:
           set -euo pipefail
           docker run --rm -v "$PWD/out:/out" og-engine:probe \
             bun run scripts/probe-glyph-coverage.ts /out/container-glyph-probe.png \
+            | tee -a out/container-report.txt
+
+      # The regression guard. The step above probes a hand-written codepoint
+      # list at one synthetic size; this one runs all 13 built-in templates
+      # against a recording canvas and asserts that EVERY codepoint they draw
+      # rasterizes to something other than the tofu box, at the exact `ctx.font`
+      # string the template sets — weight included. A template that starts
+      # drawing a glyph no family in the stack carries fails here, without
+      # anyone remembering to add it to a list.
+      #
+      # `always()` so a failure in the probe above does not hide this verdict:
+      # the two answer different questions and a reviewer needs both.
+      - name: Assert every template glyph rasterizes inside the container
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm og-engine:probe bun run scripts/assert-template-glyphs.ts \
             | tee -a out/container-report.txt
 
       # The end-to-end proof: the real HTTP service, in the real image, serving
