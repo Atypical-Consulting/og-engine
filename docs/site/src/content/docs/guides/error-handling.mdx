@@ -144,16 +144,19 @@ Returned when a background image upload is rejected.
 ```json
 {
   "error": "rate_limited",
-  "message": "Monthly render quota exceeded. Resets at next billing cycle.",
+  "message": "Monthly render quota exceeded. Upgrade your plan or wait for reset.",
   "details": {
     "limit": 500,
     "used": 500,
-    "resetAt": "2026-05-15T00:00:00Z",
+    "plan": "free",
+    "periodStart": "2026-05-01T00:05:11.204Z",
     "upgradeUrl": "https://og-engine.com/pricing"
   },
   "docs": "https://og-engine.com/api-reference/errors#rate_limited"
 }
 ```
+
+`details.periodStart` marks the start of the current quota period, not the end of it. The body carries no reset timestamp, so there is nothing here to retry against: [upgrade](/pricing/), or wait for the next reset — the billing cycle anniversary on a paid plan, the 1st of the month shortly after 00:00 UTC on the Free plan. [`GET /usage`](/api-reference/usage/) returns the same `periodStart` with `quota.used` and `quota.remaining`, and is the only way to observe the current period.
 
 ### server_error (500)
 

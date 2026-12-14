@@ -207,18 +207,21 @@ Your plan's monthly render quota has been exhausted.
 ```json
 {
   "error": "rate_limited",
-  "message": "Monthly render quota exceeded. Resets at next billing cycle.",
+  "message": "Monthly render quota exceeded. Upgrade your plan or wait for reset.",
   "details": {
     "limit": 500,
     "used": 500,
-    "resetAt": "2026-05-15T00:00:00Z",
+    "plan": "free",
+    "periodStart": "2026-05-01T00:05:11.204Z",
     "upgradeUrl": "https://og-engine.com/pricing"
   },
   "docs": "https://og-engine.com/api-reference/errors#rate_limited"
 }
 ```
 
-**Fix:** Wait for the quota to reset at the timestamp in `details.resetAt`, or [upgrade your plan](/pricing/). Remember that `/validate` is always free and does not count toward your quota.
+`details.periodStart` is the ISO 8601 timestamp at which the **current** quota period began — it is not a reset time, and the response carries no reset timestamp.
+
+**Fix:** [Upgrade your plan](/pricing/) to restore capacity immediately, or wait for the next reset: paid plans reset on the billing cycle anniversary, and the Free plan resets on the 1st of each month, shortly after 00:00 UTC. Retrying before then will not help. Call [`GET /usage`](/api-reference/usage/) to read the current period — it returns the same `periodStart` along with `quota.used` and `quota.remaining`, and it is the only way to observe where you are in the period. Remember that `/validate` is always free and does not count toward your quota.
 
 ---
 
