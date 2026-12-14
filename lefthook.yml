@@ -1,7 +1,24 @@
+# Pre-commit checks the STAGED set, not the whole tree.
+#
+# `biome check src/ tests/` here used to fail on *any* dirty file in the
+# checkout — including work you are not committing — which trains everyone to
+# pass `--no-verify` (ATY-228). The whole-tree check belongs in CI:
+# .github/workflows/ci.yml, job "Lint, Type-check & Test", runs `bun run lint`
+# on every push and pull request to main and dev.
+#
+# Jobs invoke the local binaries through `bun x` so they do not depend on
+# node_modules/.bin being on PATH in whatever shell git spawns the hook from.
 pre-commit:
   parallel: true
   jobs:
     - name: lint
-      run: bun run lint
+      # Only files biome.json actually covers; lefthook skips the job entirely
+      # when the staged set matches none of these.
+      glob:
+        - 'src/**/*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc}'
+        - 'tests/**/*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc}'
+      # --no-errors-on-unmatched: staging only files biome.json ignores
+      # (src/data/*.json, src/static/*.min.js) is a no-op, not an error.
+      run: bun x biome check --no-errors-on-unmatched {staged_files}
     - name: type-check
-      run: bun run type-check
+      run: bun x tsc --noEmit
