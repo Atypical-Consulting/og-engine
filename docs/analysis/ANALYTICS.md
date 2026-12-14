@@ -81,23 +81,25 @@ process on the first recorded page view).
 
 ### Via the API (what to paste into a report)
 
-Both endpoints are read-only, aggregate-only, and use the existing `ADMIN_CRON_SECRET` bearer token —
-the same one `/admin/reset-free-quotas` uses. No new secret.
+Both endpoints are read-only and aggregate-only, and take the read-only `ADMIN_STATS_TOKEN` bearer —
+the same one `GET /admin/stats` takes. `ADMIN_CRON_SECRET` is still accepted so existing callers keep
+working, but hand out the stats token instead: it cannot reach the destructive
+`/admin/reset-free-quotas`. No new secret.
 
 ```bash
 # Question 1 — per-page traffic with source/referrer broken out
-curl -s -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/pages?days=30" | jq
 
 # Question 2 — sessions → signups per page, plus attribution confidence
-curl -s -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/funnel?days=30" | jq
 ```
 
 A compact table from the funnel endpoint:
 
 ```bash
-curl -s -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/funnel?days=30" \
   | jq -r '["PAGE","SESSIONS","SIGNUPS","CONV%"], (.rows[] | [.path, .sessions, .signups, .conversionRate]) | @tsv' \
   | column -t

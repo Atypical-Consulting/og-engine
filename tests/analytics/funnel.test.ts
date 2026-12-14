@@ -39,6 +39,7 @@ beforeEach(() => {
   closeDb();
   process.env.DATABASE_URL = 'file::memory:';
   process.env.ADMIN_CRON_SECRET = ADMIN_SECRET;
+  delete process.env.ADMIN_STATS_TOKEN;
   delete process.env.ANALYTICS_ENABLED;
   analyticsDb();
   app = buildApp();
@@ -48,6 +49,7 @@ afterAll(() => {
   closeDb();
   delete process.env.DATABASE_URL;
   delete process.env.ADMIN_CRON_SECRET;
+  delete process.env.ADMIN_STATS_TOKEN;
 });
 
 function view(path: string, opts: { ip?: string; ua?: string; referer?: string } = {}) {
@@ -287,5 +289,60 @@ describe('GET /admin/analytics/*', () => {
     const body = await res.json();
     expect(body.rows).toEqual([]);
     expect(body.totals).toMatchObject({ pageviews: 0, sessions: 0, signups: 0 });
+  });
+});
+
+/**
+ * ATY-174: reading the funnel must not require the credential that can reset
+ * every free quota and log out every session. Both analytics routes take the
+ * read-only ADMIN_STATS_TOKEN, and keep taking ADMIN_CRON_SECRET so the caller
+ * that exists today does not break while the narrow token rolls out.
+ *
+ * If any of these flip, either the read-only grant stopped working or an
+ * endpoint that reports traffic became reachable without a credential.
+ */
+describe('GET /admin/analytics/* token scoping', () => {
+  const STATS_TOKEN = 'test-stats-token';
+  const ROUTES = ['/admin/analytics/pages', '/admin/analytics/funnel'] as const;
+
+  function get(path: string, token?: string) {
+    const headers: Record<string, string> = {};
+    if (token !== undefined) headers.Authorization = `Bearer ${token}`;
+    return app.request(path, { headers });
+  }
+
+  it.each(ROUTES)('accepts ADMIN_STATS_TOKEN on %s', async (path) => {
+    process.env.ADMIN_STATS_TOKEN = STATS_TOKEN;
+    expect((await get(path, STATS_TOKEN)).status).toBe(200);
+  });
+
+  it.each(ROUTES)('still accepts ADMIN_CRON_SECRET on %s', async (path) => {
+    process.env.ADMIN_STATS_TOKEN = STATS_TOKEN;
+    expect((await get(path, ADMIN_SECRET)).status).toBe(200);
+  });
+
+  it.each(ROUTES)('rejects a wrong or absent bearer on %s with 401', async (path) => {
+    process.env.ADMIN_STATS_TOKEN = STATS_TOKEN;
+    expect((await get(path, 'wrong-token')).status).toBe(401);
+    expect((await get(path)).status).toBe(401);
+  });
+
+  it.each(ROUTES)('serves %s on ADMIN_STATS_TOKEN alone while the cron secret is unset', async (path) => {
+    delete process.env.ADMIN_CRON_SECRET;
+    process.env.ADMIN_STATS_TOKEN = STATS_TOKEN;
+    expect((await get(path, STATS_TOKEN)).status).toBe(200);
+  });
+
+  it.each(ROUTES)('does not authenticate an empty-string credential on %s', async (path) => {
+    process.env.ADMIN_STATS_TOKEN = '';
+    expect((await get(path, '')).status).toBe(401);
+  });
+
+  it.each(ROUTES)('answers 500 rather than crashing or opening %s when neither is configured', async (path) => {
+    delete process.env.ADMIN_CRON_SECRET;
+    delete process.env.ADMIN_STATS_TOKEN;
+    // No credential is configured, so there is nothing a caller could present.
+    expect((await get(path, 'anything')).status).toBe(500);
+    expect((await get(path)).status).toBe(500);
   });
 });
