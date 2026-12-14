@@ -79,7 +79,7 @@ export default defineConfig({
               applicationCategory: 'DeveloperApplication',
               operatingSystem: 'Any',
               url: 'https://og-engine.com',
-              description: 'Server-side image generation API powered by Pretext text measurement. Generate OG images, social cards, and email banners in ~22ms — 6-30x faster than Puppeteer, zero browser dependencies.',
+              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms with @napi-rs/canvas — 6-30x faster than Puppeteer, zero browser dependencies.',
               offers: [
                 {
                   '@type': 'Offer',

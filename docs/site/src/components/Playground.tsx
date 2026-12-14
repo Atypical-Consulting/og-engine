@@ -19,7 +19,7 @@ const DEFAULTS = {
   title: 'Server-Side Text Layout Without a Browser',
   description:
     'Pure JavaScript text measurement replaces Puppeteer and headless Chrome. Sub-millisecond layout for OG images, PDFs, and dynamic content.',
-  author: 'Pretext Engine',
+  author: 'OG Engine',
   tag: 'Open Source',
   format: 'og' as FormatKey,
   template: 'default',

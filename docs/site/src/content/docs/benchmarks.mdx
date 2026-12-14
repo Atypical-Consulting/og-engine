@@ -55,9 +55,31 @@ The speed advantage over Puppeteer comes from architecture, not just raw encodin
 - **10MB vs 200-500MB** — per-render memory footprint
 - **500+ concurrent renders** — single Node.js process vs 5-10 Chrome instances
 
+## Batch Throughput
+
+`POST /render/batch` dispatches its items with `Promise.all`, but rendering is CPU-bound,
+so per-image cost does not fall as the batch grows. Batch saves the per-image HTTP round
+trip, not the render.
+
+> Measured on Apple M1 Max, 64 GB RAM, macOS — **not** the Apple M2 used for the tables
+> above, so the per-image figure here is slower than the 21.57ms baseline. Run
+> `bun run bench:batch` to measure on your own machine.
+
+| Items | Server time (P50) | Server time (P95) | Per image (P50) |
+|---|---|---|---|
+| 1 | **33.27ms** | 42.56ms | 33.27ms |
+| 10 | **332.69ms** | 358.23ms | 33.27ms |
+| 25 | **832.22ms** | 845.92ms | 33.29ms |
+| 50 | **1,667.06ms** | 1,705.18ms | 33.34ms |
+
+Server time is the `X-Render-Time-Ms` response header, which the route measures across all
+renders plus the ZIP build. `items` is capped at 50 per request; 51 or more returns
+`400 invalid_request`, so there is no figure above 50.
+
 ## Methodology
 
 - **OG Engine:** 1000 iterations per scenario, 50 warmup discarded
+- **Batch:** 20 iterations at 1 and 10 items, 10 iterations at 25 and 50, 3 warmup discarded
 - **Puppeteer warm:** 50 iterations, browser reused, 5 warmup
 - **Puppeteer cold:** 10 iterations, fresh browser per render
 - All times measured with `performance.now()`
@@ -82,7 +104,8 @@ bun run bench:full
 Results are saved to `benchmarks/results/`. The markdown report is human-readable; the JSON contains every individual timing for your own analysis.
 
 To measure OG Engine on its own and skip the Puppeteer baseline (no Chrome
-needed), run `bun run bench` instead.
+needed), run `bun run bench` instead. For the batch table, run `bun run bench:batch` —
+it also needs no Chrome.
 
 ## Source
 
