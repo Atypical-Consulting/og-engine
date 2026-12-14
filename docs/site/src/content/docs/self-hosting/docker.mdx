@@ -110,7 +110,38 @@ fly launch --image ghcr.io/atypical-consulting/og-engine:latest
 fly scale count 2
 ```
 
-Fly.io auto-provisions TLS, a global anycast IP, and health-check-based rolling deployments. Recommended machine size: `shared-cpu-1x` with 512MB RAM for up to ~200 concurrent renders.
+Fly.io auto-provisions TLS, a global anycast IP, and health-check-based rolling deployments. Pick the machine size from the measured capacity table below rather than from the `shared-cpu-1x` default — the right size depends on which output format you serve.
+
+### Measured capacity per machine size
+
+How many renders one machine actually serves **at the same time**, measured rather than estimated:
+
+| Machine (`memory_mb`) | Concurrent `og` renders | Concurrent `story` renders |
+|---|---|---|
+| 512 MB | **100** | **35** |
+| 1 GB | **200** | **75** |
+| 2 GB | **250** | **150** |
+
+Formats differ because a concurrent render holds its own RGBA framebuffer for its whole life. `story` is 1080×1920; `og` is 1200×630, 2.6x fewer pixels.
+
+**Size a machine we did not measure yourself.** The cost is linear, with no cliff or plateau in between:
+
+- **~90 MB floor** — the warm, idle process (font registration, paid at boot).
+- **+~4.3 MB per concurrent `og` render.**
+- **+~11.3 MB per concurrent `story` render.**
+
+So `90 + 11.3 × N ≤ memory_mb` for `story`, and `90 + 4.3 × N ≤ memory_mb` for `og`. Leave margin: at 100 concurrent `og` renders a 512 MB machine peaks at **518.6 MB — 101.3% of the cap**. It survives only because the kernel reclaims page cache, so there is no headroom at that number.
+
+**A machine has to hold the largest format it serves.** If a 512 MB instance accepts `story` requests at all, its capacity is 35, not 100 — the 40-concurrent `story` rung **OOM-killed the container**. With `min_machines_running = 1` that is your only machine going dark.
+
+Two things make these figures the optimistic end of the range, not the pessimistic one:
+
+- `shared-cpu-1x` is a burst-credit CPU class, so a real Fly machine is slower than the CI runner this was measured on under sustained load. That makes the cliff arrive sooner.
+- An instance whose image cache is already full starts ~71 MB above an empty one (`IMAGE_CACHE_MAX=200` entries × ~374 KB of resident PNG). The ladder warms its cache as it climbs.
+
+A rung that serves N/N proves the machine holds N at once. It does not prove it holds N indefinitely — this is a burst measurement, not a soak.
+
+<sub>**Source:** the concurrency ladder in `scripts/probe-concurrency.sh`, run by `.github/workflows/container-concurrency-probe.yml`. It runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1` matching `[[vm]] cpus`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Every request carries a unique title so the image cache cannot answer it without rendering. Confirmed on `ubuntu-latest` (linux/amd64 — the OS *and* architecture Fly's `shared-cpu-1x` runs) against `dev` `620e6c3`.</sub>
 
 ### fly.toml
 
@@ -133,14 +164,24 @@ primary_region = "iad"
 
   [http_service.concurrency]
     type = "requests"
-    hard_limit = 500
-    soft_limit = 400
+    # Sized for `story`, the largest format this instance can be asked for,
+    # on the 512 MB machine declared below. Measured capacity is 35.
+    hard_limit = 35
+    soft_limit = 28
 
 [[vm]]
   cpu_kind = "shared"
   cpus = 1
   memory_mb = 512
 ```
+
+**The `hard_limit` above assumes this instance may be asked for `story` output.** 35 is the measured `story` capacity of a 512 MB machine, and Fly's limit is format-blind — it cannot admit 100 of one format and 35 of another, so it has to be sized for the largest format you serve. If your instance only ever renders `og`, raise it to `hard_limit = 100` / `soft_limit = 80`; if you move to a larger machine, take both numbers from the capacity table above.
+
+:::caution[`type = "requests"` counts requests, not renders]
+One request is not one render. [`POST /render/batch`](/api-reference/batch/) accepts **up to 50 items** and starts all of them at once, so a single request can hold 50 concurrent renders. At `hard_limit = 35`, Fly will happily admit 35 batch requests — up to **1,750 concurrent renders** — against a machine measured to hold 35.
+
+A request-based `hard_limit` is therefore a floor on safety, not a guarantee. If your instance exposes `/render/batch`, either keep batch traffic off these machines, or divide the limit by your largest batch size, or put a render-aware gate in front. `/render` alone is one render per request, and the table above applies directly.
+:::
 
 ## Railway Deployment
 
@@ -151,7 +192,7 @@ primary_region = "iad"
 
 ## Production Recommendations
 
-- **Memory:** Allocate at least 256MB. Canvas rendering uses ~10MB per concurrent render. At 512MB you can handle ~50 simultaneous renders comfortably.
+- **Memory:** Size it from the [measured capacity table](#measured-capacity-per-machine-size), not from a round number. A concurrent render costs ~4.3MB (`og`) to ~11.3MB (`story`) on top of a ~90MB idle floor, so a 512MB machine holds 100 concurrent `og` renders or 35 concurrent `story` renders — and the format you serve decides which of those two numbers is yours.
 - **Replicas:** Run at least 2 replicas behind a load balancer for zero-downtime deployments.
 - **Caching:** Place a CDN (Cloudflare, Fastly) in front of the API if you serve the same OG images repeatedly. Cache on the full request URL + body hash with a 24h TTL.
 - **Rate limiting:** The self-hosted image has no built-in rate limiting. Add Nginx or Traefik rate limiting in front if needed.
