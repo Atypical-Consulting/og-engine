@@ -1,6 +1,6 @@
 {
   "name": "@atypical-consulting/og-engine-sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "TypeScript SDK for the OG Engine API — generate OG images, social cards, and banners without a browser",
   "type": "module",
   "main": "./dist/index.js",
