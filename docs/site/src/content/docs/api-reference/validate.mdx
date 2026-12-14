@@ -16,7 +16,7 @@ POST https://og-engine.com/validate
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `format` | string | Yes | — | `og`, `twitter`, `square`, `linkedin`, `story`, `readme` |
+| `format` | string | No | `"og"` | `og`, `twitter`, `square`, `linkedin`, `story`, `readme` |
 | `title` | string | Yes | — | The title text to measure |
 | `description` | string | No | — | The description text to measure |
 | `font` | string | No | `"Outfit"` | Font family to use for measurement |
@@ -46,6 +46,7 @@ curl -X POST https://og-engine.com/validate \
 ```json
 {
   "fits": true,
+  "format": "og",
   "title": {
     "lines": 3,
     "maxLines": 3,
@@ -65,6 +66,7 @@ curl -X POST https://og-engine.com/validate \
 | Field | Type | Description |
 |---|---|---|
 | `fits` | boolean | `true` if both title and description are within limits |
+| `format` | string | The format the measurement was taken against — echoed so an omitted `format` is unambiguous |
 | `title.lines` | number | Number of lines the title wraps to |
 | `title.maxLines` | number | Maximum lines allowed (from request or default) |
 | `title.overflow` | boolean | `true` if `lines > maxLines` |
@@ -88,6 +90,7 @@ curl -X POST https://og-engine.com/validate \
 ```json
 {
   "fits": false,
+  "format": "og",
   "title": {
     "lines": 4,
     "maxLines": 3,
@@ -125,6 +128,7 @@ curl -X POST https://og-engine.com/validate \
 ```json
 {
   "fits": true,
+  "format": "og",
   "autoFit": {
     "titleSize": 38,
     "descSize": 32
@@ -162,7 +166,7 @@ Always match the `font` and size values you plan to use in `/render` — differe
 
 | Status | Code | Cause |
 |---|---|---|
-| 400 | `missing_field` | `format` or `title` not provided |
+| 400 | `missing_field` | `title` not provided |
 | 400 | `invalid_format` | `format` is not a recognized value |
 | 400 | `invalid_font` | `font` is not a supported font family |
 

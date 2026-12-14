@@ -397,9 +397,9 @@ export function createOpenApiSpec() {
         },
         ValidateRequest: {
           type: 'object',
-          required: ['format', 'title'],
+          required: ['title'],
           properties: {
-            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'] },
+            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'], default: 'og' },
             title: { type: 'string' },
             description: { type: 'string' },
             font: { type: 'string', default: 'Outfit' },
@@ -413,6 +413,11 @@ export function createOpenApiSpec() {
           type: 'object',
           properties: {
             fits: { type: 'boolean' },
+            format: {
+              type: 'string',
+              enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'],
+              description: 'The format the measurement was taken against, including the default',
+            },
             title: {
               type: 'object',
               properties: {

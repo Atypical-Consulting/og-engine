@@ -4,6 +4,7 @@ import { Hono } from 'hono';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { validateRoute } from '../../src/api/validate';
 import { registerFonts } from '../../src/engine/fonts';
+import { FORMATS } from '../../src/engine/formats';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = new Hono();
@@ -44,8 +45,32 @@ describe('POST /validate', () => {
     expect(body.title.lines).toBeGreaterThan(3);
   });
 
-  it('returns 400 for missing format', async () => {
-    const res = await post({ title: 'Hello' });
+  // The minimum viable body on the one free, no-auth, unmetered endpoint. This
+  // is the promise the published openapi.json has always made (`required:
+  // ['title']`, `format` default `og`), so anything generated from the spec
+  // sends exactly this. If it 400s again, time to first value regresses for
+  // every SDK generator, Postman import and MCP tool definition at once.
+  it('defaults format to og so a title alone is a valid request', async () => {
+    const res = await post({ title: 'Hello world' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.format).toBe('og');
+    expect(body.fits).toBe(true);
+    expect(body.title.maxLines).toBe(FORMATS.og.maxTitleLines);
+  });
+
+  // og, twitter and linkedin all cap the title at 3 lines but measure at
+  // 1200x630 / 1200x675 / 1200x627, so line counts alone cannot tell a caller
+  // which geometry produced them. The echo makes the default self-documenting.
+  it('echoes the format it measured against', async () => {
+    const res = await post({ format: 'readme', title: 'Hello world' });
+    const body = await res.json();
+    expect(body.format).toBe('readme');
+    expect(body.title.maxLines).toBe(FORMATS.readme.maxTitleLines);
+  });
+
+  it('still rejects a format the engine does not ship', async () => {
+    const res = await post({ format: 'tiktok', title: 'Hello' });
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error).toBe('invalid_request');

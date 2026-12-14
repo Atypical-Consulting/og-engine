@@ -57,6 +57,7 @@ validateRoute.post('/validate', async (c) => {
 
     return c.json({
       fits: true,
+      format: data.format,
       autoFit: {
         titleSize: fitted.titleSize,
         descSize: fitted.descSize,
@@ -111,6 +112,7 @@ validateRoute.post('/validate', async (c) => {
 
   return c.json({
     fits,
+    format: data.format,
     title: {
       lines: tLines.length,
       maxLines: maxT,
