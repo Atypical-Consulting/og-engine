@@ -74,7 +74,7 @@ export default function BenchmarkCounters() {
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Concurrency</span>
-            <span className="bench-row-value bench-row-slow">5-10</span>
+            <span className="bench-row-value bench-row-slow">1 Chrome per render</span>
           </div>
         </div>
 
@@ -95,17 +95,17 @@ export default function BenchmarkCounters() {
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Memory</span>
-            <span className="bench-row-value bench-row-fast">~10MB</span>
+            <span className="bench-row-value bench-row-fast">~4.3MB per OG render</span>
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Concurrency</span>
-            <span className="bench-row-value bench-row-fast">500+</span>
+            <span className="bench-row-value bench-row-fast">100 OG at 512MB</span>
           </div>
         </div>
       </div>
 
       <p className="bench-footnote">
-        og-engine and Puppeteer measured in the same <code>bun run bench:full</code> on an Apple M2, 24&nbsp;GB &middot; <a href="/benchmarks/">Full methodology &rarr;</a>
+        Render times: og-engine and Puppeteer in the same <code>bun run bench:full</code> on an Apple M2, 24&nbsp;GB. Memory and concurrency: the container ladder on <code>ubuntu-latest</code>, under a real cgroup cap at 1&nbsp;vCPU &mdash; a 512&nbsp;MB machine holds 100 concurrent <code>og</code> renders or 35 <code>story</code>, which cost ~4.3&nbsp;MB and ~11.3&nbsp;MB each. Puppeteer&rsquo;s figures are published ones, not ours &middot; <a href="/benchmarks/">Full methodology &rarr;</a>
       </p>
     </div>
   );
