@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vitest';
 
 const WORKFLOW = '.github/workflows/ci.yml';
 const STEP_NAME = 'Verify the admin token split on the running machines';
+const ERROR_LOG_STEP_NAME = 'Verify ERROR_LOG_TOKEN on the running machines';
 
 /** Lift a step's `run: |` block scalar out of the workflow, dedented. */
 function extractRunScript(workflow: string, stepName: string): string {
@@ -73,10 +74,19 @@ function stubProbe(script: string): string {
 }
 
 const SCRIPT = stubProbe(extractRunScript(WORKFLOW, STEP_NAME));
+const ERROR_LOG_SCRIPT = stubProbe(extractRunScript(WORKFLOW, ERROR_LOG_STEP_NAME));
 
 function runProbe(codes: string, token = 'stats-token'): { code: number; out: string } {
   const result = spawnSync('bash', ['-c', SCRIPT], {
     env: { ...process.env, ADMIN_STATS_TOKEN: token, CODES: codes },
+    encoding: 'utf8',
+  });
+  return { code: result.status ?? -1, out: `${result.stdout}${result.stderr}` };
+}
+
+function runErrorLogProbe(codes: string, token = 'error-log-token'): { code: number; out: string } {
+  const result = spawnSync('bash', ['-c', ERROR_LOG_SCRIPT], {
+    env: { ...process.env, ERROR_LOG_TOKEN: token, CODES: codes },
     encoding: 'utf8',
   });
   return { code: result.status ?? -1, out: `${result.stdout}${result.stderr}` };
@@ -144,5 +154,98 @@ describe('deploy job: admin token split probe', () => {
     const { code, out } = runProbe('000,000,000');
     expect(code).toBe(1);
     expect(out).toContain('unproven, not broken');
+  });
+});
+
+/**
+ * The /admin/errors probe (ATY-178) answers a different question with the same
+ * machinery: not "is the split intact" but "is the value CI stages the value
+ * the machines hold". Nothing reads either value back, so a wrong branch here is
+ * a wrong credential decision too — and on this route the rolling-deploy
+ * artefact lands in the 500 arm as well as the 401 arm, because /admin/errors
+ * returns 500 before any comparison when the env var is empty.
+ */
+describe('deploy job: ERROR_LOG_TOKEN probe', () => {
+  it('passes on a 200 first try', () => {
+    const { code, out } = runErrorLogProbe('200');
+    expect(code).toBe(0);
+    expect(out).toContain('matches the value on the machines');
+    expect(out).not.toContain('::error::');
+  });
+
+  it('is inert when the repo secret is unset, so it never blocks a deploy', () => {
+    const { code, out } = runErrorLogProbe('200', '');
+    expect(code).toBe(0);
+    expect(out).toContain('::notice::');
+    expect(out).not.toContain('::error::');
+  });
+
+  it('retries a 401 instead of calling it a divergence — the shape of a rotation deploy', () => {
+    const { code, out } = runErrorLogProbe('401,200');
+    expect(code).toBe(0);
+    expect(out).toContain('matches the value on the machines');
+    expect(out).not.toContain('::error::');
+    expect(out).not.toContain('DIVERGED');
+  });
+
+  it('retries a 500 instead of blaming the app env — the same artefact, other arm', () => {
+    const { code, out } = runErrorLogProbe('500,200');
+    expect(code).toBe(0);
+    expect(out).toContain('matches the value on the machines');
+    expect(out).not.toContain('::error::');
+  });
+
+  it('calls a persisting 401 a divergence and says rotate', () => {
+    const { code, out } = runErrorLogProbe('401,401,401');
+    expect(code).toBe(1);
+    expect(out).toContain('::error::');
+    expect(out).toContain('DIVERGED');
+    expect(out).toContain('Rotate');
+  });
+
+  it('reads a persisting 500 as "no value on the machines", and never as a rotation', () => {
+    const { code, out } = runErrorLogProbe('500,500,500');
+    expect(code).toBe(1);
+    expect(out).toContain('App-env / carrier fault');
+    expect(out).toContain('do NOT rotate');
+    expect(out).not.toContain('DIVERGED');
+  });
+
+  it('reports a total outage as unproven, not broken, and never advises rotating', () => {
+    const { code, out } = runErrorLogProbe('000,000,000');
+    expect(code).toBe(1);
+    expect(out).toContain('unproven, not broken');
+    expect(out).toContain('Do NOT rotate');
+    expect(out).not.toContain('DIVERGED');
+  });
+
+  it('reads a 404 as "the reader is not deployed", not a secret problem', () => {
+    const { code, out } = runErrorLogProbe('404,404,404');
+    expect(code).toBe(1);
+    expect(out).toContain('route is not deployed');
+    expect(out).toContain('do not touch either secret');
+  });
+
+  it('emits no verdict at all before the three attempts are exhausted', () => {
+    const { out } = runErrorLogProbe('401,500,200');
+    expect(out).not.toContain('::error::');
+    expect(out).not.toContain('DIVERGED');
+    expect(out).not.toContain('carrier fault');
+  });
+
+  /**
+   * ATY-123 made this company policy: og-engine is a public repository, Actions
+   * logs are world-readable, and a 200 from /admin/errors carries production
+   * `message` and `stack` rows that redactSensitive does not fully scrub. The
+   * step may assert a status code; it may never print a body.
+   */
+  it('never reads the response body — status code only, body to /dev/null', () => {
+    const raw = extractRunScript(WORKFLOW, ERROR_LOG_STEP_NAME);
+    expect(raw).toContain("-o /dev/null -w '%{http_code}'");
+    expect(raw).not.toMatch(/\bcat\b/);
+    expect(raw).not.toMatch(/set -x/);
+    // The only -o target is /dev/null; nothing is written to a path that could
+    // later be echoed or uploaded as an artifact.
+    expect(raw.match(/-o \S+/g)).toEqual(['-o /dev/null']);
   });
 });

@@ -366,3 +366,99 @@ jobs:
           esac
         env:
           ADMIN_STATS_TOKEN: ${{ secrets.ADMIN_STATS_TOKEN }}
+
+      # ERROR_LOG_TOKEN gets the same post-deploy assertion, for the same reason
+      # and with a different status-code map (ATY-178). The sync step above only
+      # stages the value; the deploy is what applies it. Nobody can read either
+      # value back — Actions secrets are write-only and `flyctl secrets list`
+      # prints digests — so "does the value CI stages equal the value the
+      # machines hold" is unanswerable by anyone except from inside CI, which
+      # already holds it. An unauthenticated 401 proves a value is *present*,
+      # never that it matches. This step is the only instrument that can tell.
+      #
+      # One probe, not two. /admin/stats needs a negative probe because
+      # requireAdminBearer accepts ADMIN_CRON_SECRET there too, so a 200 proves
+      # *an* accepted token worked and not which one. /admin/errors never calls
+      # that helper: it compares against ERROR_LOG_TOKEN inline and accepts
+      # exactly one credential (src/api/admin.ts), so a 200 is already
+      # unambiguous about which token opened it. The wrong-bearer behaviour is
+      # asserted four times in tests/api/errors.test.ts; a post-deploy probe
+      # that can only fail because of a code bug belongs there, not in a
+      # config-hand-off check.
+      #
+      # ?limit=1 because the handler clamps limit into [1, ERROR_LOG_MAX_ROWS]
+      # and defaults to 20. The body is discarded either way, but there is no
+      # reason to make production materialise twenty stack traces to serve a
+      # status code.
+      #
+      # NEVER echo the response body. This repo is public and Actions logs and
+      # artifacts are world-readable; a 200 returns the stored rows with
+      # `message` and `stack`, and redactSensitive strips only five known
+      # credential/email patterns — a customer name or a serialised request body
+      # inside an exception message is stored verbatim (COO policy, ATY-123).
+      # Status code to /dev/null, nothing else: no `cat`, no `set -x`, no
+      # artifact upload, not even while developing this step.
+      - name: Verify ERROR_LOG_TOKEN on the running machines
+        run: |
+          set -euo pipefail
+          if [ -z "${ERROR_LOG_TOKEN:-}" ]; then
+            echo "::notice::ERROR_LOG_TOKEN repo secret is unset — nothing was staged, so there is nothing to verify"
+            exit 0
+          fi
+
+          # The token is passed through the env and never interpolated into a
+          # logged command line. The body goes to /dev/null, so it never lands
+          # in a variable that something downstream could echo.
+          probe() {
+            curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+              -H "Authorization: Bearer $ERROR_LOG_TOKEN" "https://og-engine.com$1"
+          }
+
+          # /health already confirmed this commit is serving, but a rolling
+          # machine can still answer from the previous env for a few seconds,
+          # and on this route that artefact splits by cause: a previous env
+          # holding a *different* value answers 401, while one holding *no*
+          # value answers 500 — the route returns before any comparison when
+          # the var is empty. Neither is a finding, so the loop breaks only on
+          # 200 and no verdict is emitted until the attempts are exhausted.
+          # 401-then-200 is not hypothetical: it is the shape of the first
+          # deploy after a rotation (ATY-134).
+          status=""
+          for attempt in 1 2 3; do
+            status=$(probe "/admin/errors?limit=1") || status="000"
+            if [ "$status" = "200" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "attempt $attempt/3: GET /admin/errors -> $status — retrying in 10s"
+              sleep 10
+            else
+              echo "attempt $attempt/3: GET /admin/errors -> $status — no attempts left"
+            fi
+          done
+          if [ "$status" != "200" ]; then
+            # Four codes, four different fixes, and exactly one of them is a
+            # rotation. Naming the wrong one either rotates a working secret or
+            # sends someone carrier-hunting a network blip.
+            case "$status" in
+              000)
+                echo "::error::GET /admin/errors never answered — curl failed to reach the edge on all 3 attempts. The staged value is unproven, not broken: re-run this job. Do NOT rotate ERROR_LOG_TOKEN."
+                ;;
+              500)
+                echo "::error::GET /admin/errors answered 500 on all 3 attempts. The route returns 500 before comparing anything when ERROR_LOG_TOKEN is empty in the process env (src/api/admin.ts), so no value is present on the machines at all. Staging is additive and never unsets, so an ordinary deploy cannot cause this: look for an explicit 'flyctl secrets unset', or a machine or app provisioned before the secret existed (app recreate, disaster recovery, restored volume). App-env / carrier fault — do NOT rotate."
+                ;;
+              401)
+                echo "::error::GET /admin/errors answered 401 to the repo-secret token on all 3 attempts. A value IS present on the machines — an absent one returns 500 before any comparison — and it is not the one CI stages: the staged Actions secret and the machine value have DIVERGED. Rotate: set the ERROR_LOG_TOKEN Actions secret and the vault entry to one fresh string, then re-run dev (ATY-134)."
+                ;;
+              404)
+                echo "::error::GET /admin/errors answered 404 on all 3 attempts — the route is not deployed, so the running commit predates 8c448fa. Deploy the reader; do not touch either secret."
+                ;;
+              *)
+                echo "::error::GET /admin/errors answered $status on all 3 attempts, which this step has no diagnosis for. The staged value is unproven rather than wrong — investigate before rotating."
+                ;;
+            esac
+            exit 1
+          fi
+          echo "GET /admin/errors?limit=1 -> 200 with ERROR_LOG_TOKEN: the staged Actions secret matches the value on the machines."
+        env:
+          ERROR_LOG_TOKEN: ${{ secrets.ERROR_LOG_TOKEN }}
