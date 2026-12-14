@@ -57,6 +57,13 @@ BOOT_GRACE_MS="${BOOT_GRACE_MS:-5000}"
 # the middleware is still mounted and still on the request path, so its own
 # per-IP Map still grows exactly as it does in production.
 PROBE_RATE_LIMIT_MAX="${PROBE_RATE_LIMIT_MAX:-1000000}"
+# The cgroup cap the container actually runs under. Without one, the container
+# can use the whole runner, `State.OOMKilled` is false by construction, and
+# "OOM killed: no" says nothing about a 512 MB machine. Fly enforces a hard
+# limit with no swap, so `--memory-swap` matches `--memory` to disable swap
+# rather than letting Docker's default grant another MACHINE_MB of it.
+# Set to 0 to measure uncapped.
+MEMORY_LIMIT_MB="${MEMORY_LIMIT_MB:-$MACHINE_MB}"
 
 CONTAINER="og-mem-probe-$$"
 WORK="$(mktemp -d)"
@@ -152,8 +159,28 @@ phase_check() { # <phase> <expected> <failures-before> <bytes> -> failures in ph
   printf '%s' "$failed"
 }
 
+# A container that gets OOM-killed stops answering `docker exec`, which would
+# surface as a confusing read_mem failure several lines later. Checked after
+# every phase so the kill is reported as the result it is.
+require_alive() { # <phase>
+  local running oom
+  running="$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || printf 'false')"
+  [ "$running" = "true" ] && return 0
+  oom="$(docker inspect -f '{{.State.OOMKilled}}' "$CONTAINER" 2>/dev/null || printf 'unknown')"
+  say "::error::$LABEL: the server died during $1 under a ${MEMORY_LIMIT_MB} MB cap (OOMKilled=$oom) — this machine size does not hold this load"
+  docker logs --tail 50 "$CONTAINER" >&2 2>&1 || true
+  exit 1
+}
+
+limit_args=()
+if [ "$MEMORY_LIMIT_MB" != "0" ]; then
+  limit_args=(--memory "${MEMORY_LIMIT_MB}m" --memory-swap "${MEMORY_LIMIT_MB}m")
+  say "=== $LABEL: capped at ${MEMORY_LIMIT_MB} MB, swap disabled"
+fi
+
 say "=== $LABEL: starting $IMAGE"
 docker run -d --name "$CONTAINER" -p "$PORT:3000" \
+  "${limit_args[@]+"${limit_args[@]}"}" \
   -e AUTH_ENABLED=false \
   -e "RATE_LIMIT_MAX=$PROBE_RATE_LIMIT_MAX" \
   "$IMAGE" >/dev/null
@@ -207,6 +234,7 @@ for i in $(seq 1 "$EVENT_RENDERS"); do
   }")"
   event_bytes=$((event_bytes + n))
 done
+require_alive "the event phase"
 event_failures="$(phase_check "event x$EVENT_RENDERS" "$EVENT_RENDERS" "$event_fail_before" "$event_bytes")"
 read -r event_rss event_sum event_hwm event_n event_name <<<"$(read_mem)"
 say "=== $LABEL: after $EVENT_RENDERS event renders, RSS $(mb "$event_rss") MB, peak $(mb "$event_hwm") MB"
@@ -224,6 +252,7 @@ for i in $(seq 1 "$SUSTAINED_RENDERS"); do
   }")"
   sustained_bytes=$((sustained_bytes + n))
 done
+require_alive "the og phase"
 sustained_failures="$(phase_check "og x$SUSTAINED_RENDERS" "$SUSTAINED_RENDERS" "$sustained_fail_before" "$sustained_bytes")"
 read -r peak_rss peak_sum peak_hwm peak_n peak_name <<<"$(read_mem)"
 
@@ -253,6 +282,7 @@ for i in $(seq 1 "$STORY_RENDERS"); do
   }")"
   story_bytes=$((story_bytes + n))
 done
+require_alive "the story phase"
 story_failures="$(phase_check "story x$STORY_RENDERS" "$STORY_RENDERS" "$story_fail_before" "$story_bytes")"
 read -r story_rss story_sum story_hwm story_n story_name <<<"$(read_mem)"
 
@@ -277,6 +307,7 @@ jq -n \
   --arg bun "$bun_v" \
   --arg oom "$oom" \
   --argjson machine_mb "$MACHINE_MB" \
+  --argjson memory_limit_mb "$MEMORY_LIMIT_MB" \
   --argjson boot_grace_ms "$BOOT_GRACE_MS" \
   --argjson boot_ms "$boot_ms" \
   --argjson boot_kb "$boot_rss" \
@@ -305,7 +336,8 @@ jq -n \
   '{
      label: $label, image: $image, kernel: $kernel, bun: $bun,
      oom_killed: ($oom == "true"),
-     machine_mb: $machine_mb, boot_grace_ms: $boot_grace_ms,
+     machine_mb: $machine_mb, memory_limit_mb: $memory_limit_mb,
+     boot_grace_ms: $boot_grace_ms,
      boot_ms: $boot_ms,
      boot_mb:     ($boot_kb     / 1024 * 10 | round / 10),
      floor_mb:    ($floor_kb    / 1024 * 10 | round / 10),

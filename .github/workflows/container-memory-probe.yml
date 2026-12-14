@@ -185,7 +185,9 @@ jobs:
             "`/proc/<pid>/status` inside the container: `VmRSS` for the live number,",
             "`VmHWM` for the peak, so no spike can slip between two samples.",
             "",
-            "Judged against **\($limit) MB**, `fly.toml` `[[vm]]`.",
+            "Judged against **\($limit) MB**, `fly.toml` `[[vm]]`. The container runs",
+            "under a real \(.[0].memory_limit_mb // 0) MB cgroup cap with swap disabled, so",
+            "`OOM killed` is the kernel'"'"'s answer and not a formality.",
             "",
             # A phase whose requests did not return 200 did not render the load
             # the column claims. Say so at the top, not in a footnote.
