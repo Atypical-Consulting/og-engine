@@ -49,15 +49,24 @@ app.use(
       'X-RateLimit-Limit',
       'X-RateLimit-Remaining',
       'X-RateLimit-Reset',
+      // Not CORS-safelisted, so a browser client cannot read the 429's reset
+      // without this — the other three are already exposed for the same reason.
+      'Retry-After',
     ],
   }),
 );
 
-// Rate limiting on render endpoints
-app.use('/render', rateLimit());
-app.use('/render/batch', rateLimit());
-app.use('/render/from-url', rateLimit());
-app.use('/validate', rateLimit());
+// Rate limiting. Counters are keyed on `${routeKey}:${ip}`, so routeKey — not
+// the path the middleware is mounted on — is what decides who shares an
+// allowance. Registrations passing the same key share one counter on purpose;
+// different keys cannot starve each other.
+//
+// The render family shares 'render': it is one expensive resource behind four
+// URLs, and sharing is the behaviour these four have always had.
+app.use('/render', rateLimit({ routeKey: 'render' }));
+app.use('/render/batch', rateLimit({ routeKey: 'render' }));
+app.use('/render/from-url', rateLimit({ routeKey: 'render' }));
+app.use('/validate', rateLimit({ routeKey: 'render' }));
 
 // Rate limiting on the unauthenticated auth endpoints. Keyed per IP (the
 // middleware reads x-forwarded-for / x-real-ip), deliberately loose at 20/hour:
@@ -65,8 +74,15 @@ app.use('/validate', rateLimit());
 // the activation path. /auth/send-link needs it too — its own limit is
 // per-email (3 per 10 min, src/auth/magic-link.ts) and so does not bound an
 // attacker walking a list of addresses.
-app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20 }));
-app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20 }));
+//
+// Each gets its own key, which is what #69 asked for: 20/hour *each*, not 20
+// shared between the two of them and every render.
+app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20, routeKey: 'auth-register' }));
+app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20, routeKey: 'auth-send-link' }));
+
+// POST /signup carries the same 20/hour/IP, but its registration lives in
+// src/api/signup.ts: a path-wide mount here would also count GET page views,
+// and its 429 renders the signup page rather than the JSON error body.
 
 // Auth middleware — conditionally applied based on AUTH_ENABLED env var
 // This allows running without a database in development
