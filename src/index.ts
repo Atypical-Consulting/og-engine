@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { Hono } from 'hono';
 import { serveStatic } from 'hono/bun';
 import { cors } from 'hono/cors';
-import { adminRoute } from './api/admin';
+import { adminRoute, reportAdminCronConfig } from './api/admin';
 import { analyticsRoute } from './api/analytics';
 import { batchRoute } from './api/batch';
 import { billingRoute } from './api/billing';
@@ -204,6 +204,7 @@ const FONTS_DIR = join(import.meta.dir, '..', 'fonts');
 async function start() {
   await registerFonts(FONTS_DIR);
   reportStripePriceConfig();
+  reportAdminCronConfig();
   warnIfBaseUrlUnset();
   console.log(`OG Engine listening on http://localhost:${PORT}`);
   if (authEnabled) {

@@ -40,6 +40,31 @@ function requireAdminBearer(c: Context, acceptedEnvVars: string[]): Response | n
   return null;
 }
 
+/**
+ * Logs a loud startup error when the monthly quota cron cannot authenticate.
+ *
+ * `requireAdminBearer` answers `500` for an unset `ADMIN_CRON_SECRET`, which is
+ * indistinguishable from any other server error to the GitHub Action calling it
+ * — and that is exactly how six consecutive monthly resets failed in 2026
+ * without anyone learning why (ATY-271). The secret's absence is knowable at
+ * boot, so say so at boot, in the same shape as `reportStripePriceConfig`.
+ *
+ * A warning rather than a hard exit, for the same reason: refusing to boot would
+ * turn a cron misconfiguration into a total outage of the render API.
+ *
+ * Returns true when the secret is missing, so callers can assert on it.
+ */
+export function reportAdminCronConfig(): boolean {
+  if (process.env.ADMIN_CRON_SECRET?.trim()) return false;
+  console.error(
+    '[admin] ADMIN_CRON_SECRET is not set — POST /admin/reset-free-quotas will answer 500 to every ' +
+      'caller, so the monthly reset-free-quotas.yml run fails and expired sessions and magic links ' +
+      'are never purged. Set it: fly secrets set ADMIN_CRON_SECRET=... (it must match the ' +
+      'repository Actions secret of the same name).',
+  );
+  return true;
+}
+
 adminRoute.post('/admin/reset-free-quotas', async (c) => {
   // Destructive: resets every free user's quota and logs out every active session.
   // The stats token must not reach this route.
