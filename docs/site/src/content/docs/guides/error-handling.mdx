@@ -41,7 +41,7 @@ All errors return a JSON body with the following shape:
 | 401 | `unauthorized` | The `Authorization` header is missing |
 | 401 | `unauthorized` | The API key is invalid or does not exist |
 | 401 | `unauthorized` | The API key has been revoked |
-| 402 | `plan_required` | The requested feature (WebP output, batch rendering) requires a paid plan |
+| 402 | `plan_required` | The requested feature (batch rendering, custom templates) requires a higher plan |
 | 429 | `rate_limited` | Your plan's monthly render quota has been exceeded |
 | 500 | `server_error` | An unexpected internal error occurred on the server |
 
@@ -128,10 +128,11 @@ Returned when a background image upload is rejected.
 ```json
 {
   "error": "plan_required",
-  "message": "WebP output requires a Starter plan or above.",
+  "message": "This feature requires a higher plan. Your plan: free.",
   "details": {
-    "feature": "webp_output",
-    "requiredPlan": "starter",
+    "feature": "batch",
+    "currentPlan": "free",
+    "requiredPlans": ["pro", "scale"],
     "upgradeUrl": "https://og-engine.com/pricing"
   },
   "docs": "https://og-engine.com/api-reference/errors#plan_required"

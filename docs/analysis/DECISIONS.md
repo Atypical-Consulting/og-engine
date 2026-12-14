@@ -13,19 +13,34 @@
 
 **Decision:** Volume-only (all features available on all plans)
 **Rationale:** Simpler to implement, simpler to explain, simpler to maintain. The only gating is:
-- **WebP output:** Starter+ (pure output format, not a core feature)
 - **Batch endpoint:** Pro+ (operational convenience, not a core feature)
-- **CDN caching:** Pro+ (infrastructure feature)
 - **Custom JSON templates:** Scale only
 
-Two different things are called "format" in the API, and only one of them is gated:
+`FEATURE_GATES` in `src/middleware/auth.ts` also declares **CDN caching** as Pro+, but no
+route calls `planGate('cdn')` — the gate is declared and unwired, so nothing currently
+enforces it. Tracked in ATY-195. Do not describe CDN caching as an enforced gate until
+that issue lands.
+
+Two different things are called "format" in the API, and **neither is gated**:
 
 - **Card format** — the top-level `format` key (`og`, `twitter`, `square`, `linkedin`,
   `story`, `readme`; see `src/engine/formats.ts`). **Never gated.** All plans get all
   card formats.
 - **Output format** — `output.format`, which is `png | webp | pdf` and nothing else
-  (`src/schemas/request.ts`). PNG and **PDF are free on every plan**; WebP is the single
-  gated output format (Starter+), enforced behind `WEBP_PAYWALL_ENABLED`.
+  (`src/schemas/request.ts`). **All three are free on every plan, including Free**, and
+  each costs exactly one render.
+
+**Amended (2026-12-14, ATY-188):** this decision previously listed WebP output as
+Starter+ and claimed it was enforced behind a named build-time paywall flag. Both halves
+were wrong. That flag never existed anywhere in `src/` — this file was the only place in
+the repo it was ever named, so the record documented a switch nobody could throw. And the
+gate itself, while declared in `FEATURE_GATES`, was never wired to a route, so WebP in
+fact always rendered on Free. The ruling on ATY-188 settled the question in that
+direction on the merits as well: WebP has a ten-minute bypass (request PNG, convert
+locally), so it was never a credible €10/mo trigger. Starter's real and
+already-enforced trigger is the quota — 500 → 10,000 renders/month. The `webp` entry is
+now removed from `FEATURE_GATES`, and `tests/api/render-output-formats.test.ts` plus the
+`canAccessFeature` cases in `tests/middleware/auth.test.ts` fail if anyone re-adds it.
 
 All plans also get every built-in template, every bundled font, and unlimited `/validate`.
 The pricing page — not this file — is the authority on what we sell.

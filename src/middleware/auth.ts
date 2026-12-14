@@ -10,8 +10,9 @@ import {
 } from '../db';
 
 // Plan feature access per DECISIONS.md
+// Output formats are never gated: png, webp and pdf all cost one render on every
+// plan, including Free (ATY-188). Do not add `webp` back without a ruling.
 const FEATURE_GATES: Record<string, Plan[]> = {
-  webp: ['starter', 'pro', 'scale'],
   batch: ['pro', 'scale'],
   cdn: ['pro', 'scale'],
   custom_templates: ['scale'],
