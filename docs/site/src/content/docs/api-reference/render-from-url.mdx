@@ -80,8 +80,11 @@ On success, the response body is the raw binary image. HTTP status: `200`. Respo
 | 401 | `unauthorized` | Missing or invalid API key |
 | 422 | `fetch_failed` | OG Engine could not fetch the URL (network error, timeout, or non-2xx HTTP response) |
 | 422 | `no_content` | Page was fetched but no usable title could be extracted |
-| 429 | `rate_limited` | Monthly quota exceeded |
+| 429 | `quota_exceeded` | Your plan's monthly render quota is exhausted |
+| 429 | `rate_limit_exceeded` | More than 100 requests from this IP in one minute |
 | 500 | `server_error` | Internal error |
+
+The two `429`s are different failures — branch on the `error` field, not the status code. `quota_exceeded` does not clear by retrying; `rate_limit_exceeded` clears after `retryAfterMs`. See [429 Too Many Requests](/api-reference/errors/#429-too-many-requests).
 
 ### `fetch_failed` Details
 

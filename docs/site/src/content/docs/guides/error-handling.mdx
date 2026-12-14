@@ -42,7 +42,8 @@ All errors return a JSON body with the following shape:
 | 401 | `unauthorized` | The API key is invalid or does not exist |
 | 401 | `unauthorized` | The API key has been revoked |
 | 402 | `plan_required` | The requested feature (batch rendering, custom templates) requires a higher plan |
-| 429 | `rate_limited` | Your plan's monthly render quota has been exceeded |
+| 429 | `quota_exceeded` | Your plan's monthly render quota has been exceeded |
+| 429 | `rate_limit_exceeded` | More than 100 requests from this IP in one minute |
 | 500 | `server_error` | An unexpected internal error occurred on the server |
 
 ### invalid_request (400)
@@ -139,11 +140,11 @@ Returned when a background image upload is rejected.
 }
 ```
 
-### rate_limited (429)
+### quota_exceeded (429)
 
 ```json
 {
-  "error": "rate_limited",
+  "error": "quota_exceeded",
   "message": "Monthly render quota exceeded. Resets at next billing cycle.",
   "details": {
     "limit": 500,
@@ -151,7 +152,18 @@ Returned when a background image upload is rejected.
     "resetAt": "2026-05-15T00:00:00Z",
     "upgradeUrl": "https://og-engine.com/pricing"
   },
-  "docs": "https://og-engine.com/api-reference/errors#rate_limited"
+  "docs": "https://og-engine.com/api-reference/errors#quota_exceeded"
+}
+```
+
+### rate_limit_exceeded (429)
+
+```json
+{
+  "error": "rate_limit_exceeded",
+  "message": "Too many requests. Limit: 100 per 60s.",
+  "retryAfterMs": 42000,
+  "docs": "https://og-engine.com/api-reference/errors#rate_limit_exceeded"
 }
 ```
 

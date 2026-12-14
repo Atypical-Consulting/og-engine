@@ -198,15 +198,23 @@ The response deliberately contains **no** `apiKey`, `plan`, or `limit`. `/auth/r
 
 ### 429 Too Many Requests
 
-Two distinct errors share this status. `rate_limited` is your monthly render quota; `rate_limit_exceeded` is a short-window per-IP request limit.
+Three distinct errors share this status. Branch on the `error` field, never on the status code alone.
 
-#### `rate_limited`
+| Code | Returned on | Means | Limit is per |
+|---|---|---|---|
+| `quota_exceeded` | `/render`, `/render/batch`, `/render/from-url` | Your plan's monthly render quota is exhausted | account |
+| `rate_limit_exceeded` | `/render`, `/render/batch`, `/render/from-url`, `/validate`, `/auth/register`, `/auth/send-link` | Too many requests inside the current window | IP address |
+| `rate_limited` | `POST /auth/send-link` only | Too many magic-link emails requested for one address | email address |
+
+`rate_limited` is an auth-endpoint code. No render endpoint ever returns it — if you are writing a handler for quota exhaustion, match on `quota_exceeded`.
+
+#### `quota_exceeded`
 
 Your plan's monthly render quota has been exhausted.
 
 ```json
 {
-  "error": "rate_limited",
+  "error": "quota_exceeded",
   "message": "Monthly render quota exceeded. Resets at next billing cycle.",
   "details": {
     "limit": 500,
@@ -214,7 +222,7 @@ Your plan's monthly render quota has been exhausted.
     "resetAt": "2026-05-15T00:00:00Z",
     "upgradeUrl": "https://og-engine.com/pricing"
   },
-  "docs": "https://og-engine.com/api-reference/errors#rate_limited"
+  "docs": "https://og-engine.com/api-reference/errors#quota_exceeded"
 }
 ```
 
@@ -241,6 +249,23 @@ Too many requests from your IP address inside the middleware's time window. This
 | `/render`, `/render/batch`, `/render/from-url`, `/validate` | 100 per minute per IP (default) |
 
 **Fix:** Wait `retryAfterMs` milliseconds and retry. The `X-RateLimit-Reset` header carries the Unix timestamp when the window rolls over.
+
+---
+
+#### `rate_limited`
+
+Too many magic-link emails have been requested for one email address. Only `POST /auth/send-link` returns this code, and only when the request was sent with `Content-Type: application/json` — the browser form path redirects back to the login page with the message instead.
+
+```json
+{
+  "error": "rate_limited",
+  "message": "Too many login requests. Please wait a few minutes."
+}
+```
+
+The limit is **3 magic links per email address per 10 minutes**, counted per address rather than per IP. It is independent of the 20-per-hour per-IP limit on the same endpoint, which returns `rate_limit_exceeded`, and independent of your plan's render quota.
+
+**Fix:** Wait a few minutes, then request another link. If an earlier email already arrived, use it instead — requesting a new link does not invalidate the previous ones, and each stays usable for 15 minutes.
 
 ---
 
