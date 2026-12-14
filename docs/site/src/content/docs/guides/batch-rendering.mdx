@@ -51,7 +51,7 @@ curl -X POST https://og-engine.com/render/batch \
 
 Each item in the `items` array is a full render request. Items can have different formats, templates, styles — there are no constraints on mixing configurations within a single batch.
 
-**Maximum items per request:** 100
+**Maximum items per request:** 50. A batch of 51 or more returns `400 invalid_request`.
 
 ## Response: ZIP Archive
 
@@ -94,13 +94,18 @@ Your code should always check for `errors.json` in the extracted ZIP and handle 
 
 ## Performance
 
-Batch renders run in parallel on the server. Typical throughput:
+Batch items are dispatched with `Promise.all`, but rendering is CPU-bound, so per-image
+cost stays flat as the batch grows. Measured server time — the `X-Render-Time-Ms`
+header, Apple M1 Max ([benchmarked](/benchmarks/)):
 
-- 10 images: ~15–30ms total
-- 50 images: ~70–120ms total
-- 100 images: ~130–200ms total
+| Items | Server time (P50) | Per image (P50) |
+|---|---|---|
+| 1 | 33.27ms | 33.27ms |
+| 10 | 332.69ms | 33.27ms |
+| 50 | 1,667.06ms | 33.34ms |
 
-Compare this to 100 sequential `/render` requests at ~22ms each: even with HTTP overhead, batch is substantially more efficient for bulk generation.
+Batch saves the per-image HTTP round trip, not the render itself. Run `bun run bench:batch`
+to measure on your own hardware.
 
 ## SDK Example
 

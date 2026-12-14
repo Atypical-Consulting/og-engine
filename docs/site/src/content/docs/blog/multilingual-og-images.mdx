@@ -37,7 +37,7 @@ If your product serves users who write in Japanese, Arabic, Chinese or Korean, y
 
 Most OG image solutions use one of two approaches:
 
-1. **HTML/CSS in headless Chrome** — works for all scripts, but costs 850ms and 200MB per render
+1. **HTML/CSS in headless Chrome** — works for all scripts, but costs ~130ms warm and ~660ms cold ([benchmarked](/benchmarks/)), and 200MB per render
 2. **Simple Canvas text drawing** — fast, but breaks on:
    - CJK line wrapping (breaks mid-word or at wrong characters)
    - Arabic bidirectional text (renders backwards or disconnects letter forms)

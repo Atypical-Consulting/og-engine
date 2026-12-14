@@ -49,9 +49,23 @@ Same content rendered via headless Chrome for apples-to-apples comparison:
 | Story | Long text, Story format (1080x1920) |
 | CJK | Japanese text, OG format, Noto Sans JP |
 
+### Batch Throughput
+
+`bun run bench:batch` drives the real `/render/batch` route in-process via
+`app.request()` and records the `X-Render-Time-Ms` the route itself reports, so the
+figure is the same one a caller sees. It is what `/guides/batch-rendering/` cites.
+
+- Sizes: 1, 10, 25, 50 items. `batchSchema` caps `items` at 50
+  (`src/schemas/request.ts:89`) — 51 or more returns `400 invalid_request`, so larger
+  batches are not measurable.
+- 3 warmup batches per size, discarded.
+- Every item is the `Baseline (og, 1 line, Outfit)` scenario, so per-image cost is
+  directly comparable to the single-render phase breakdown.
+
 ## Output
 
 - `results/YYYY-MM-DD-report.md` — human-readable report (committed)
+- `results/YYYY-MM-DD-batch.md` — batch throughput report (committed)
 - `results/YYYY-MM-DD-raw.json` — full raw timings (gitignored, for audit)
 
 ## Running Individual Benchmarks
@@ -62,4 +76,7 @@ bun run benchmarks/run.ts
 
 # Puppeteer only
 bun run benchmarks/puppeteer-baseline.ts
+
+# Batch throughput only
+bun run benchmarks/batch.ts
 ```

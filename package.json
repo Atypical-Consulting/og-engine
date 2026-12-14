@@ -18,6 +18,7 @@
     "fonts:refresh-catalog": "bun run scripts/refresh-google-fonts.ts",
     "banners": "bun run scripts/generate-readme-banners.ts",
     "bench:full": "bun run benchmarks/run-full.ts",
+    "bench:batch": "bun run benchmarks/batch.ts",
     "prepare": "lefthook install"
   },
   "dependencies": {
