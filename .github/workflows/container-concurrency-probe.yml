@@ -2,12 +2,16 @@ name: Container concurrency probe
 
 # Measures how many simultaneous renders one og-engine machine actually serves.
 #
-# `fly.toml` declares `[http_service.concurrency] hard_limit = 250` against a
+# `fly.toml` declares a `[http_service.concurrency] hard_limit` against a
 # `[[vm]]` of 512 MB and one shared CPU. ATY-241 is open on two decisions —
 # what machine size, and what concurrency limit — and neither can be answered
 # from the sequential figures in `container-memory-probe.yml`: one render at a
 # time tells you the floor, not the capacity, because concurrent renders each
 # hold their own RGBA framebuffer at the same moment.
+#
+# Dispatch with a comma-separated `machine_mb` to get capacity per machine size
+# in one run. That is the table a resize has to be priced from: "+$2.50/month
+# buys N more concurrent Story renders" rather than "1 GB feels safer".
 #
 # Nothing in this repo load-tested the running service before this workflow.
 # That was the stated blocker on setting `hard_limit` from anything better than
@@ -33,7 +37,9 @@ on:
         required: false
         default: ''
       machine_mb:
-        description: Machine memory to judge against, in MB
+        description: >
+          Comma-separated machine sizes in MB. More than one turns the run into
+          a capacity-per-machine-size table, which is what prices a resize.
         required: false
         default: '512'
       ladder:
@@ -60,10 +66,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       refs: ${{ steps.refs.outputs.json }}
+      sizes: ${{ steps.refs.outputs.sizes }}
     steps:
       - id: refs
         env:
           INPUT_REFS: ${{ inputs.refs }}
+          INPUT_SIZES: ${{ inputs.machine_mb }}
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
           THIS_REF: ${{ github.ref_name }}
@@ -77,9 +85,16 @@ jobs:
             json="$(jq -cn --arg r "$THIS_REF" '[$r]')"
           fi
           echo "json=$json" | tee -a "$GITHUB_OUTPUT"
+          # A list here is the whole point of the dispatch: one run then answers
+          # "what does the next machine size buy" with rungs instead of
+          # arithmetic. Empty input means the size we actually rent.
+          sizes="$(jq -cRn --arg s "${INPUT_SIZES:-512}" \
+            '$s | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")) | map(tonumber)
+             | if length == 0 then [512] else . end')"
+          echo "sizes=$sizes" | tee -a "$GITHUB_OUTPUT"
 
   measure:
-    name: Ladder ${{ matrix.ref }}
+    name: Ladder ${{ matrix.ref }} at ${{ matrix.machine_mb }} MB
     needs: plan
     runs-on: ubuntu-latest
     # 250 renders in flight at 1080x1920 on one shared CPU is slow on purpose —
@@ -89,6 +104,7 @@ jobs:
       fail-fast: false
       matrix:
         ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+        machine_mb: ${{ fromJSON(needs.plan.outputs.sizes) }}
     permissions:
       contents: read
     steps:
@@ -117,15 +133,24 @@ jobs:
       # script body, so a branch name cannot become shell.
       - name: Walk the concurrency ladder
         env:
-          MACHINE_MB: ${{ inputs.machine_mb || '512' }}
+          MACHINE_MB: ${{ matrix.machine_mb }}
           LADDER: ${{ inputs.ladder || '1 5 10 25 50 100 150 200 250' }}
           FORMATS: ${{ inputs.formats || 'og story' }}
           REF: ${{ matrix.ref }}
         run: |
           set -euo pipefail
           mkdir -p out
-          slug="$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '-')"
+          slug="$(printf '%s' "$REF-$MACHINE_MB" | tr -c 'A-Za-z0-9._-' '-')"
           echo "slug=$slug" >> "$GITHUB_ENV"
+          # The cache size comes from the ref under measurement, not from this
+          # workflow: unique titles make every render an LRU insert, and those
+          # whole PNG Buffers stay resident for the rest of the ladder. Running
+          # the code default while production ships another number would measure
+          # a machine nobody rents.
+          cache="$(sed -n 's/^[[:space:]]*IMAGE_CACHE_MAX[[:space:]]*=[[:space:]]*"\([0-9]*\)".*/\1/p' \
+            image-src/fly.toml | head -1)"
+          export PROBE_IMAGE_CACHE_MAX="${cache:-200}"
+          echo "IMAGE_CACHE_MAX from $REF: $PROBE_IMAGE_CACHE_MAX"
           probe_rc=0
           bash harness/scripts/probe-concurrency.sh \
             og-engine:conc "out/conc-$slug.json" "$REF" || probe_rc=$?
@@ -163,12 +188,15 @@ jobs:
 
       - name: Build the report
         id: build
-        env:
-          MACHINE_MB: ${{ inputs.machine_mb || '512' }}
-          HARD_LIMIT: '250'
         run: |
           set -euo pipefail
           ls -l out/ || true
+          # The limit to judge against is whatever `fly.toml` currently declares,
+          # not a number pasted into this workflow. ATY-241 moved it from 250 to
+          # 100; a hard-coded copy would have gone on reporting against 250.
+          HARD_LIMIT="$(sed -n 's/^[[:space:]]*hard_limit[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' fly.toml | head -1)"
+          HARD_LIMIT="${HARD_LIMIT:-250}"
+          echo "judging against hard_limit = $HARD_LIMIT"
           if ! ls out/conc-*.json >/dev/null 2>&1; then
             echo "## Container concurrency probe — no measurement produced" > report.md
             echo >> report.md
@@ -178,15 +206,32 @@ jobs:
             echo "short=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          jq -s 'sort_by(.label)' out/conc-*.json > all.json
+          jq -s 'sort_by([.machine_mb, .label])' out/conc-*.json > all.json
 
-          jq -r --argjson limit "$MACHINE_MB" --argjson hard "$HARD_LIMIT" '
-            def pct($v): (($v / $limit) * 1000 | round / 10 | tostring) + "%";
+          jq -r --argjson hard "$HARD_LIMIT" '
+            def pct($v; $lim): (($v / $lim) * 1000 | round / 10 | tostring) + "%";
             "## Container concurrency probe — how many renders one machine serves at once",
             "",
-            "The production image on `ubuntu-latest`, under a real **\($limit) MB** cgroup cap",
-            "with swap disabled and `--cpus \(.[0].cpus)`, matching `fly.toml` `[[vm]]`. Each rung",
-            "fires N renders genuinely at the same time and waits for all of them.",
+            "The production image on `ubuntu-latest`, under a real cgroup cap with swap",
+            "disabled and `--cpus \(.[0].cpus)`, matching `fly.toml` `[[vm]]`. Each rung fires N",
+            "renders genuinely at the same time and waits for all of them.",
+            "",
+            "### Capacity per machine size",
+            "",
+            "| Ref | Machine | Format | Serves at once | Peak there | First failing rung | vs `hard_limit = \($hard)` |",
+            "|---|---|---|---|---|---|---|",
+            (.[] as $r | $r.formats | to_entries[] as $f |
+              ($r.rungs | map(select(.format == $f.key))) as $rows |
+              ($rows | map(select(.concurrency == $f.value.highest_fully_served)) | first) as $best |
+              ($rows | map(select(.failed > 0 or .died)) | first) as $bad |
+              "| `\($r.label)` | **\($r.machine_mb) MB** | `\($f.key)` " +
+              "| **\($f.value.highest_fully_served)** " +
+              "| \(if $best then "\($best.peak_mb) MB (\(pct($best.peak_mb; $r.machine_mb)))" else "—" end) " +
+              "| \(if $bad then "\($bad.concurrency)\(if $bad.oom_killed then " — OOM killed" elif $bad.died then " — died" else " — shed" end)" else "not reached" end) " +
+              "| \(if $f.value.highest_fully_served >= $hard then "covered" else "**under the limit**" end) |"),
+            "",
+            "A machine has to hold the largest format it serves, so the binding row for a",
+            "size is its *worst* format, not its best.",
             "",
             "`peak` is `VmHWM` from `/proc/<pid>/status` — the kernel'"'"'s own high-water mark,",
             "which cannot miss a spike between two samples. It is monotonic over the",
@@ -197,15 +242,15 @@ jobs:
             "The ladder stops at the first rung that does not fully succeed — past that",
             "the service is already shedding or dead.",
             "",
-            (.[] |
-              "### `\(.label)` <br> `\(.sha[0:7])`",
+            (.[] as $r | $r |
+              "### `\(.label)` <br> `\(.sha[0:7])` · \(.machine_mb) MB machine · `IMAGE_CACHE_MAX=\(.image_cache_max // "unset")`",
               "",
               "| Format | In flight | Served | Peak RSS | Bytes/render | Wall clock | Container |",
               "|---|---|---|---|---|---|---|",
               (.rungs[] |
                 "| `\(.format)` | \(.concurrency) " +
                 "| \(if .failed == 0 then "\(.ok)/\(.concurrency)" else "**\(.ok)/\(.concurrency)**" end) " +
-                "| \(.peak_mb) MB (\(pct(.peak_mb))) " +
+                "| \(.peak_mb) MB (\(pct(.peak_mb; $r.machine_mb))) " +
                 "| \(.mean_bytes) " +
                 "| \(.elapsed_ms) ms " +
                 "| \(if .oom_killed then "**OOM killed**" elif .died then "**died**" else "alive" end) |"),
@@ -226,11 +271,16 @@ jobs:
             "  not later; these rungs are optimistic about Fly, not pessimistic.",
             "- `bytes/render` is there so a rung cannot claim renders it never performed.",
             "  Story is 2.6x the pixels of OG, so its bytes must differ from OG'"'"'s.",
+            "- Unique titles mean every render is an LRU *insert*, so a rung'"'"'s peak carries",
+            "  the PNG bytes every rung before it cached. That is realistic — a production",
+            "  machine under load has a warm cache too — but a machine whose cache is already",
+            "  full starts higher than rung 1 does here, so the top rungs are the optimistic end.",
             "",
             "<sub>Each request carries a unique title so the image cache cannot serve it",
-            "without rendering. `AUTH_ENABLED=false` and `RATE_LIMIT_MAX` raised, so neither",
-            "auth nor the 100-per-minute per-IP limiter turns a render into a non-200;",
-            "neither changes what the renderer allocates.</sub>",
+            "without rendering. `IMAGE_CACHE_MAX` comes from the measured ref'"'"'s `fly.toml`.",
+            "`AUTH_ENABLED=false` and `RATE_LIMIT_MAX` raised, so neither auth nor the",
+            "100-per-minute per-IP limiter turns a render into a non-200; neither changes",
+            "what the renderer allocates.</sub>",
             "",
             "<sub>Kernel: \(.[0].kernel) · Bun \(.[0].bun) · produced by",
             "`.github/workflows/container-concurrency-probe.yml`</sub>"
@@ -242,6 +292,7 @@ jobs:
           short="$(jq -r --argjson hard "$HARD_LIMIT" \
             '[.[] | .formats | to_entries[] | select(.value.highest_fully_served < $hard)] | length' all.json)"
           echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "hard_limit=$HARD_LIMIT" >> "$GITHUB_OUTPUT"
 
       - name: Upload the report
         uses: actions/upload-artifact@v7
@@ -264,5 +315,5 @@ jobs:
       - name: Fail when a ref cannot serve the declared hard_limit
         if: inputs.fail_on_threshold && steps.build.outputs.short != '0'
         run: |
-          echo "::error::${{ steps.build.outputs.short }} format/ref pair(s) could not serve hard_limit at ${{ inputs.machine_mb || '512' }} MB"
+          echo "::error::${{ steps.build.outputs.short }} ref/size/format combination(s) could not serve hard_limit = ${{ steps.build.outputs.hard_limit }}"
           exit 1

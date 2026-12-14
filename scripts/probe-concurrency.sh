@@ -34,11 +34,19 @@
 # point the service is already shedding or dead, so higher rungs measure
 # nothing except how badly.
 #
-# Every request carries a unique title: IMAGE_CACHE_MAX=1000 would otherwise
-# serve a repeated payload without rendering, and a cache hit allocates no
-# framebuffer. The per-IP rate limiter is raised out of the way for the same
-# reason it is in the sequential probe — all requests share the `unknown`
-# bucket, and a 429 is not a render.
+# Every request carries a unique title: the image cache would otherwise serve a
+# repeated payload without rendering, and a cache hit allocates no framebuffer.
+# The per-IP rate limiter is raised out of the way for the same reason it is in
+# the sequential probe — all requests share the `unknown` bucket, and a 429 is
+# not a render.
+#
+# IMAGE_CACHE_MAX is passed explicitly because unique titles make every render a
+# cache *insert*. `src/engine/image-cache.ts:10` keeps whole PNG Buffers in the
+# LRU and bounds it by entry count only, so the entries a ladder accumulates are
+# resident for the rest of the run and are part of every later rung's peak.
+# Leaving it unset would measure the code default (500) rather than the value
+# `fly.toml` `[env]` actually ships, which is the machine this probe exists to
+# describe.
 #
 # Usage: scripts/probe-concurrency.sh <image-tag> <output.json> [label]
 set -euo pipefail
@@ -63,6 +71,10 @@ RUNG_SETTLE_S="${RUNG_SETTLE_S:-3}"
 # failure that is really an impatient client.
 REQ_TIMEOUT_S="${REQ_TIMEOUT_S:-120}"
 PROBE_RATE_LIMIT_MAX="${PROBE_RATE_LIMIT_MAX:-1000000}"
+# fly.toml `[env] IMAGE_CACHE_MAX`. The workflow greps it out of the ref under
+# measurement and passes it in, so the probe tracks the config rather than a
+# copy of it; this default is only the fallback for a direct invocation.
+PROBE_IMAGE_CACHE_MAX="${PROBE_IMAGE_CACHE_MAX:-200}"
 
 WORK="$(mktemp -d)"
 CONTAINER=""
@@ -106,6 +118,7 @@ start_container() { # <format>
     --cpus "$CPUS" \
     -e AUTH_ENABLED=false \
     -e "RATE_LIMIT_MAX=$PROBE_RATE_LIMIT_MAX" \
+    -e "IMAGE_CACHE_MAX=$PROBE_IMAGE_CACHE_MAX" \
     "$IMAGE" >/dev/null
 
   local ok=
@@ -251,10 +264,12 @@ jq -s \
   --argjson machine_mb "$MACHINE_MB" \
   --argjson memory_limit_mb "$MEMORY_LIMIT_MB" \
   --argjson cpus "$CPUS" \
+  --argjson image_cache_max "$PROBE_IMAGE_CACHE_MAX" \
   --arg ladder "$LADDER" \
   '{
      label: $label, image: $image, kernel: $kernel, bun: $bun,
      machine_mb: $machine_mb, memory_limit_mb: $memory_limit_mb, cpus: $cpus,
+     image_cache_max: $image_cache_max,
      ladder: ($ladder | split(" ") | map(tonumber)),
      formats: (map(select(.summary == true)) | map({key: .format, value: {highest_fully_served: .highest_fully_served, floor_mb: .floor_mb}}) | from_entries),
      rungs: map(select(.summary != true))
