@@ -157,3 +157,55 @@ describe('OpenAPI spec agrees with the schema about required fields', () => {
     expect(schemas.ValidateRequest.properties.format.default).toBe(validateSchema.shape.format.parse(undefined));
   });
 });
+
+/**
+ * The guard above checked `format` and nothing else, so a third drift in the
+ * same `ValidateRequest` survived it: `maxTitleLines: { default: 3 }` and
+ * `maxDescLines: { default: 4 }`. The schema applies neither — both are
+ * `.optional()` with no default, and the route falls back to the *requested
+ * format's* own limit, which is 3/4 only for og, twitter and linkedin. Square
+ * is 4/5, story 5/6, readme 2/3, so `{"format":"readme","title":"Hello world"}`
+ * was documented to return `maxLines: 3` and actually returns `2`.
+ *
+ * So check every advertised default, nested ones included, rather than one
+ * field at a time. The schema's real default for a field is whatever a minimal
+ * body parses it into, so parse one and compare.
+ */
+interface SpecSchema {
+  default?: unknown;
+  properties?: Record<string, SpecSchema>;
+}
+
+describe('OpenAPI spec advertises only defaults the schema applies', () => {
+  const app = new Hono();
+  app.route('/', openapiRoutes);
+
+  /** Every (dot-path, value) default the spec advertises, at any depth. */
+  const advertisedDefaults = (schema: SpecSchema, prefix = ''): [string, unknown][] =>
+    Object.entries(schema.properties ?? {}).flatMap(([field, property]) => {
+      const path = prefix ? `${prefix}.${field}` : field;
+      return [
+        ...(property.default === undefined ? [] : ([[path, property.default]] as [string, unknown][])),
+        ...advertisedDefaults(property, path),
+      ];
+    });
+
+  const at = (value: unknown, path: string) =>
+    path.split('.').reduce<unknown>((v, key) => (v as Record<string, unknown> | undefined)?.[key], value);
+
+  it.each([
+    ['RenderRequest', renderSchema, { format: 'og', title: 'T' }],
+    ['ValidateRequest', validateSchema, { title: 'T' }],
+  ])('%s advertises only defaults the schema applies', async (name, schema, minimalBody) => {
+    const res = await app.request('/openapi.json');
+    const applied = schema.parse(minimalBody);
+    const advertised = advertisedDefaults((await res.json()).components.schemas[name]);
+
+    // Guard the guard: a spec that stopped advertising defaults would pass vacuously.
+    expect(advertised.length).toBeGreaterThan(0);
+
+    for (const [path, value] of advertised) {
+      expect(at(applied, path), `spec advertises ${name}.${path} default ${JSON.stringify(value)}`).toEqual(value);
+    }
+  });
+});

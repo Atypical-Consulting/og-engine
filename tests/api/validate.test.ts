@@ -4,7 +4,7 @@ import { Hono } from 'hono';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { validateRoute } from '../../src/api/validate';
 import { registerFonts } from '../../src/engine/fonts';
-import { FORMATS } from '../../src/engine/formats';
+import { FORMAT_KEYS, FORMATS } from '../../src/engine/formats';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = new Hono();
@@ -100,6 +100,16 @@ describe('POST /validate', () => {
     const body = await res.json();
     expect(body.description).toBeDefined();
     expect(body.description.lines).toBeGreaterThan(0);
+  });
+
+  // No single number is the default: the route falls back to the requested
+  // format's own limit. The spec advertised `maxTitleLines: 3`, which is right
+  // for og/twitter/linkedin and wrong for square (4), story (5) and readme (2).
+  it.each(FORMAT_KEYS)("falls back to %s's own line limits, not a fixed 3/4", async (format) => {
+    const res = await post({ format, title: 'Hello world', description: 'A short description.' });
+    const body = await res.json();
+    expect(body.title.maxLines).toBe(FORMATS[format].maxTitleLines);
+    expect(body.description.maxLines).toBe(FORMATS[format].maxDescLines);
   });
 
   it('returns autoFit sizes when autoFit is true', async () => {

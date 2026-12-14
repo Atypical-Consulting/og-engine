@@ -1,3 +1,14 @@
+import { FORMAT_KEYS, FORMATS } from '../engine/formats';
+
+/**
+ * Renders a format -> line-limit list such as "og 3, twitter 3, square 4, ..."
+ * straight from FORMATS, so the documented per-format fallback cannot drift
+ * away from the limits the route actually applies.
+ */
+function formatLineLimits(limit: 'maxTitleLines' | 'maxDescLines'): string {
+  return FORMAT_KEYS.map((key) => `${key} ${FORMATS[key][limit]}`).join(', ');
+}
+
 /**
  * Static OpenAPI 3.1 specification for OG Engine API.
  *
@@ -405,8 +416,18 @@ export function createOpenApiSpec() {
             font: { type: 'string', default: 'Outfit' },
             titleSize: { type: 'integer', default: 48 },
             descSize: { type: 'integer', default: 22 },
-            maxTitleLines: { type: 'integer', default: 3 },
-            maxDescLines: { type: 'integer', default: 4 },
+            // No `default` here on purpose: the schema leaves both fields
+            // `undefined` and the route falls back to the *requested format's*
+            // own limit, which is not one number. A literal `default: 3` was
+            // right for og/twitter/linkedin and wrong for square/story/readme.
+            maxTitleLines: {
+              type: 'integer',
+              description: `Maximum title lines before overflow. Omit to use the requested format's own limit (${formatLineLimits('maxTitleLines')}).`,
+            },
+            maxDescLines: {
+              type: 'integer',
+              description: `Maximum description lines before overflow. Omit to use the requested format's own limit (${formatLineLimits('maxDescLines')}).`,
+            },
           },
         },
         ValidateResponse: {
