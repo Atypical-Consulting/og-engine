@@ -1,5 +1,16 @@
 # OG Engine — Headless Chrome Killer
 
+> **Status: this is the original pre-build handoff brief, kept for history. It describes what we set out to
+> build in April 2026, not what shipped. Do not follow its install or layout instructions.**
+>
+> The one difference that matters: **`@chenglou/pretext` was never adopted.** It is not in `package.json` and
+> is imported nowhere. Text measurement is `src/engine/text-measure.ts` — `@napi-rs/canvas`'s `measureText()`
+> with a hand-rolled wrap — not the `src/engine/layout.ts` Pretext wrapper this brief plans. Every "Pretext"
+> below is aspirational; §10's `bun add @chenglou/pretext` would add a dependency we do not use.
+> The attribution was removed from the public site under the ATY-98 ruling and is not coming back.
+>
+> For current architecture read `src/` and the repo's docs site, not this file.
+
 ## Handoff Brief for Claude Code
 
 > **TL;DR:** Build a server-side image generation API powered by Pretext's text measurement engine. It replaces Puppeteer/headless Chrome for generating OG images, social cards, email banners, and dynamic visual content. ~22ms renders (text layout <1ms, [benchmarked](/benchmarks/)), zero browser dependencies.
@@ -393,7 +404,7 @@ type Template = (input: TemplateInput) => RenderResult
 
 - **Pretext repo:** https://github.com/chenglou/pretext
 - **Pretext npm:** `@chenglou/pretext`
-- **@napi-rs/canvas:** https://github.com/nicknisi/canvas
+- **@napi-rs/canvas:** https://github.com/Brooooooklyn/canvas
 - **Hono:** https://hono.dev
 - **POC code:** See the og-engine.jsx artifact from this conversation for the rendering logic — it's directly portable to server-side Canvas
 
