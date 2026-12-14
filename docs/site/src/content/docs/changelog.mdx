@@ -13,8 +13,8 @@ All notable changes to OG Engine are documented here. OG Engine follows [Semanti
 
 ### API Endpoints
 
-- **`POST /render`** — Generate a single image from a JSON payload. Returns binary PNG (all plans) or WebP (Starter+). Typical render time: ~22ms ([benchmarked](/benchmarks/)).
-- **`POST /validate`** — Check whether title and description text fits a layout without generating an image. **Free, unlimited, no authentication required.** Use it in CI, forms, or content pipelines.
+- **`POST /render`** — Generate a single image from a JSON payload. Returns binary PNG, WebP or PDF — every output format is available on every plan, including Free. Typical render time: ~22ms ([benchmarked](/benchmarks/)).
+- **`POST /validate`** — Check whether title and description text fits a layout without generating an image. **Free, never metered against your render quota, no authentication required.** Rate limited to 100 requests per minute per IP, like the render endpoints. Use it in CI, forms, or content pipelines.
 - **`POST /render/batch`** — Render up to 100 images in a single API call. Returns a ZIP archive. *Available on Pro and Scale plans — ideal for SaaS platforms generating images during deployment.*
 - **`GET /health`** — Returns service status, API version, and lists of available fonts, formats, and templates.
 - **`POST /auth/register`** — Get an API key with just your email. No credit card. Instant access.
@@ -70,7 +70,6 @@ Integration examples included for **Next.js**, **Astro**, **Express**, and **Clo
 
 - **Docker image** available for self-hosting — zero per-render cost
 - Fly.io one-command deployment
-- Sub-50ms cold starts
 - LRU caching for text preparation
 
 ### Documentation

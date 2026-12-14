@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 
 function useCountUp(target: number, active: boolean, duration = 1400) {
-  const [count, setCount] = useState(0);
+  // Seeded at the target, not at 0: the server-rendered markup reads
+  // "<count>x faster than cold-start headless Chrome", so a crawler or a no-JS
+  // reader must never read 0x. The count-up still runs from 0 once `active`
+  // flips on hydration, behind the .bench-hero-number opacity transition.
+  const [count, setCount] = useState(target);
   useEffect(() => {
     if (!active) return;
     const start = performance.now();
@@ -58,11 +62,11 @@ export default function BenchmarkCounters() {
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Render, warm</span>
-            <span className="bench-row-value bench-row-slow">~129ms</span>
+            <span className="bench-row-value bench-row-slow">~130ms</span>
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Render, cold</span>
-            <span className="bench-row-value bench-row-slow">~658ms</span>
+            <span className="bench-row-value bench-row-slow">~660ms</span>
           </div>
           <div className="bench-row">
             <span className="bench-row-label">Memory</span>

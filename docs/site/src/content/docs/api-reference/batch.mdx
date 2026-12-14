@@ -42,11 +42,11 @@ POST https://og-engine.com/render/batch
 
 | Field | Type | Required | Constraints | Description |
 |---|---|---|---|---|
-| `items` | array | Yes | 1–100 items | Array of render request objects |
+| `items` | array | Yes | 1–50 items | Array of render request objects |
 
 Each item in `items` is a full render request body. See [POST /render](/api-reference/render/) for the complete field reference. Items can have different formats, templates, and styles. Each item may also include `variables` and `images` fields to supply template interpolation data or named server-fetched images for that specific render.
 
-**Maximum items per request:** 100
+**Maximum items per request:** 50. A batch of 51 or more returns `400 invalid_request`.
 
 ## Example Request
 
@@ -72,20 +72,22 @@ On success, the response body is a ZIP archive. HTTP status: `200`.
 
 ```
 images.zip
-├── 0.png          ← first item (index 0)
-├── 1.png          ← second item (index 1)
-├── 2.png          ← third item (index 2)
+├── image-001.png  ← first rendered image
+├── image-002.png  ← second rendered image
+├── image-003.png  ← third rendered image
 └── errors.json    ← present only if any items failed
 ```
 
-Images are named `{index}.png` (or `{index}.webp` if the item specified WebP output). The index matches the item's position in the `items` array, starting at 0.
+Images are named `image-{nnn}.{ext}`, numbered from `001` and zero-padded to three digits. `ext` follows the item's `output.format` (`png`, `webp`, or `pdf`).
+
+The numbering covers **successfully rendered images only**, in input order — a failed item does not leave a gap. Read `errors.json` to find which input indexes are missing.
 
 ### Response Headers
 
 | Header | Example | Description |
 |---|---|---|
 | `Content-Type` | `application/zip` | Always ZIP for batch responses |
-| `X-Total-Render-Time-Ms` | `18.34` | Total server-side render time for all items |
+| `X-Render-Time-Ms` | `18.34` | Total server-side render time for all items |
 | `X-Batch-Count` | `3` | Number of successfully rendered images |
 | `X-Batch-Errors` | `0` | Number of items that failed to render |
 
@@ -96,21 +98,50 @@ If some items fail (for example, an invalid font on item 2), the other items sti
 ```json
 [
   {
-    "index": 2,
-    "error": "invalid_font",
-    "message": "Font 'Roboto' is not available.",
-    "details": { "field": "style.font", "provided": "Roboto" }
+    "index": 1,
+    "error": "invalid_request",
+    "message": "Font must be one of: Inter, Roboto, Open Sans, …",
+    "details": {
+      "fields": [
+        { "field": "style.font", "message": "Font must be one of: Inter, Roboto, Open Sans, …" }
+      ]
+    }
   }
 ]
 ```
 
+| Field | Type | Description |
+|---|---|---|
+| `index` | integer | Zero-based position of the failed item in the `items` array |
+| `error` | string | `invalid_request` (item failed validation) or `render_failed` (item was valid, rendering threw) |
+| `message` | string | Human-readable cause |
+| `details` | object | Present on `invalid_request`; `details.fields` lists the offending fields |
+
 `errors.json` is only present when at least one item failed. Always check for its presence before assuming all images were generated.
 
-If **all** items fail, the API returns a `400` JSON error response instead of a ZIP.
+If **all** items fail, the API returns a `400` JSON error response instead of a ZIP. The per-item failures are repeated under `details.items`:
 
-## Rate Limiting
+```json
+{
+  "error": "invalid_request",
+  "message": "All 2 batch items failed to render.",
+  "details": {
+    "items": [
+      { "index": 0, "error": "invalid_request", "message": "Invalid option: expected one of \"og\"|\"twitter\"|\"square\"|\"linkedin\"|\"story\"|\"readme\"", "details": { "fields": [{ "field": "format", "message": "Invalid option: expected one of \"og\"|\"twitter\"|\"square\"|\"linkedin\"|\"story\"|\"readme\"" }] } },
+      { "index": 1, "error": "render_failed", "message": "Unknown format: og" }
+    ]
+  },
+  "docs": "https://og-engine.com/api-reference/errors#invalid_request"
+}
+```
 
-Each successfully rendered item in the batch consumes one render from your monthly quota. A batch of 50 items uses 50 renders. Failed items do not consume quota.
+## Quota
+
+Each successfully rendered item in the batch consumes one render from your monthly quota. A batch of 50 items uses 50 renders. Failed items do not consume quota, and a batch in which every item fails consumes none.
+
+The number billed is the same number the response reports in `X-Batch-Count`.
+
+The quota check runs before the batch, and it only asks whether you have *any* renders left — not whether you have room for every item. A batch sent with 10 renders remaining is therefore accepted in full and can take your usage past the limit by up to 49 renders; the next request is then rejected with `quota_exceeded`. Read `GET /usage` before a large batch if you need to stay strictly inside the limit.
 
 The `X-RateLimit-*` headers on the response do **not** report quota — they track the request rate limit, which counts the batch as a single request no matter how many items it contains. That is what makes batching the right way to stay under 100 requests per 60 seconds. To read quota after a batch, call [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`.
 
@@ -119,10 +150,12 @@ The `X-RateLimit-*` headers on the response do **not** report quota — they tra
 | Status | Code | Cause |
 |---|---|---|
 | 400 | `invalid_request` | `items` is missing, empty, or not an array |
-| 400 | `invalid_request` | `items` contains more than 100 entries |
+| 400 | `invalid_request` | `items` contains more than 50 entries |
+| 400 | `invalid_request` | Every item failed, so there are no images to return |
 | 401 | `unauthorized` | Missing or invalid API key |
 | 402 | `plan_required` | Batch endpoint not available on Free or Starter plan |
-| 429 | `rate_limited` | Not enough quota remaining to complete the batch |
+| 429 | `quota_exceeded` | Monthly render quota already exhausted when the batch arrived |
+| 429 | `rate_limited` | Per-minute request window exhausted |
 | 500 | `server_error` | Internal error |
 
 ## SDK Example

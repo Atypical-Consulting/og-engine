@@ -8,7 +8,7 @@ interface FaqItem {
 const FAQS: FaqItem[] = [
   {
     question: 'How is this so fast?',
-    answer: 'OG Engine uses Pretext for text measurement — the same Unicode segmentation engine, running server-side with Canvas. No browser startup, no DOM layout, no paint cycle. Text layout takes about 0.1ms. A full render is 21.57ms median on an Apple M2, and PNG encoding is ~21ms of that — so the win over Puppeteer is the browser you never launch, not the encoder. Cold-start headless Chrome takes 657ms for the same image.',
+    answer: 'OG Engine measures text with Canvas metrics and draws straight to a bitmap, server-side — there is no browser in the path. No browser startup, no DOM layout, no paint cycle. Text layout takes about 0.1ms. A full render is 21.57ms median on an Apple M2, and PNG encoding is ~21ms of that — so the win over Puppeteer is the browser you never launch, not the encoder. Cold-start headless Chrome takes 657ms for the same image.',
   },
   {
     question: 'Does it handle non-Latin scripts?',

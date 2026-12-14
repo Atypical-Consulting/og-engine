@@ -79,7 +79,7 @@ export default defineConfig({
               applicationCategory: 'DeveloperApplication',
               operatingSystem: 'Any',
               url: 'https://og-engine.com',
-              description: 'Server-side image generation API powered by Pretext text measurement. Generate OG images, social cards, and email banners in ~22ms — 6-30x faster than Puppeteer, zero browser dependencies.',
+              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms with @napi-rs/canvas — 6-30x faster than Puppeteer, zero browser dependencies.',
               offers: [
                 {
                   '@type': 'Offer',
@@ -93,14 +93,14 @@ export default defineConfig({
                   name: 'Starter',
                   price: '10',
                   priceCurrency: 'EUR',
-                  description: '10,000 renders/month with WebP output',
+                  description: '10,000 renders/month — 20x the Free quota, plus email support',
                 },
                 {
                   '@type': 'Offer',
                   name: 'Pro',
                   price: '39',
                   priceCurrency: 'EUR',
-                  description: '50,000 renders/month with batch rendering and CDN caching',
+                  description: '50,000 renders/month with batch rendering',
                 },
                 {
                   '@type': 'Offer',

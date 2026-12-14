@@ -85,6 +85,11 @@ export const validateSchema = z.object({
   autoFit: z.boolean().default(false),
 });
 
+/**
+ * Shape of a fully valid batch request. The route in src/api/batch.ts does not
+ * parse with this schema: it validates the envelope, then each item separately,
+ * so a single bad item lands in errors.json instead of rejecting the batch.
+ */
 export const batchSchema = z.object({
   items: z.array(renderSchema).min(1).max(50),
 });

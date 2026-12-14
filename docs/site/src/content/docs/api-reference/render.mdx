@@ -33,7 +33,7 @@ POST https://og-engine.com/render
 | `style.gradient` | string | No | `"void"` | `void`, `deep-sea`, `ember`, `forest`, `plum`, `slate` |
 | `style.overlayOpacity` | number | No | `0.65` | 0.2–0.9 (used with background image) |
 | `style.autoFit` | boolean | No | `false` | Auto-adjust font sizes to prevent overflow |
-| `output.format` | string | No | `"png"` | `png`, `webp` (Starter+), `pdf` |
+| `output.format` | string | No | `"png"` | `png`, `webp`, `pdf` — all plans, all cost one render |
 | `output.quality` | number | No | `90` | 1–100 (WebP only) |
 
 ## Example Request
@@ -47,7 +47,7 @@ curl -X POST https://og-engine.com/render \
     "template": "default",
     "title": "Server-Side Text Layout Without a Browser",
     "description": "Pure JS text measurement replaces Puppeteer. ~22ms renders ([benchmarked](/benchmarks/)), zero browser dependencies.",
-    "author": "Pretext Engine",
+    "author": "OG Engine",
     "tag": "Open Source",
     "style": {
       "accent": "#38ef7d",
@@ -166,7 +166,6 @@ To prevent truncation, use `/validate` before rendering to check fit, and adjust
 | 400 | `invalid_font` | `style.font` is not a supported font |
 | 400 | `invalid_file` | Background image is too large or corrupt |
 | 401 | `unauthorized` | Missing or invalid API key |
-| 402 | `plan_required` | WebP output requested on Free plan |
 | 429 | `rate_limited` | Monthly quota exceeded |
 | 500 | `server_error` | Internal error |
 

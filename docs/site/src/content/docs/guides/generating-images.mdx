@@ -5,14 +5,14 @@ description: Learn how to call the /render endpoint, understand the rendering pi
 
 import PlaygroundContextual from '../../../components/PlaygroundContextual';
 
-The `/render` endpoint is the heart of OG Engine. Send a JSON payload describing what you want, receive a binary image — PNG by default, WebP on paid plans. This guide walks through what happens under the hood, the minimal and full request shapes, and how to interpret the response headers.
+The `/render` endpoint is the heart of OG Engine. Send a JSON payload describing what you want, receive a binary image — PNG by default, WebP or PDF if you ask for them, on every plan. This guide walks through what happens under the hood, the minimal and full request shapes, and how to interpret the response headers.
 
 ## How Rendering Works
 
 When your request hits the API, OG Engine follows a four-step pipeline:
 
-1. **Text measurement** — Pretext's `prepareWithSegments()` analyzes your title and description text, handling Unicode grapheme clusters, CJK characters, Arabic, emoji, and bidirectional text with full accuracy.
-2. **Layout** — `layoutWithLines()` breaks each text block into lines given the available width, font metrics, and line height. Overflow is detected and an ellipsis is appended if the text exceeds `maxLines`.
+1. **Text measurement** — `measureLines()` in `src/engine/text-measure.ts` measures your title and description against the selected font using Canvas text metrics, and caches the result so a repeated title is measured once.
+2. **Layout** — each text block is broken into lines on whitespace, against the available width, font metrics and line height. Overflow is detected and an ellipsis is appended if the text exceeds `maxLines`. Scripts written without spaces are not broken automatically; put your own line breaks in the title.
 3. **Canvas draw** — The selected template composites the background gradient (or image), decorative elements, and each line of text onto an `@napi-rs/canvas` surface.
 4. **PNG encode** — The canvas is serialized to a binary buffer and streamed back as the HTTP response body.
 
@@ -42,7 +42,7 @@ A fully specified request gives you control over every visual parameter:
   "template": "default",
   "title": "Server-Side Text Layout Without a Browser",
   "description": "Pure JS text measurement replaces Puppeteer. ~22ms renders, zero browser dependencies.",
-  "author": "Pretext Engine",
+  "author": "OG Engine",
   "tag": "Open Source",
   "style": {
     "accent": "#38ef7d",
@@ -152,7 +152,7 @@ PNG is the default. It is lossless, supports transparency, and is universally ac
 { "output": { "format": "png" } }
 ```
 
-### WebP (Starter and above)
+### WebP (all plans)
 
 WebP delivers 25–35% smaller files than PNG at equivalent visual quality. Ideal for high-volume scenarios or performance-sensitive applications.
 
@@ -160,7 +160,7 @@ WebP delivers 25–35% smaller files than PNG at equivalent visual quality. Idea
 { "output": { "format": "webp", "quality": 85 } }
 ```
 
-The `quality` field (1–100, default 90) controls the WebP lossy compression level. Values between 80–90 are recommended for social cards. Attempting to request WebP on the Free plan returns a `plan_required` error.
+The `quality` field (1–100, default 90) controls the WebP lossy compression level. Values between 80–90 are recommended for social cards. WebP costs exactly one render, the same as PNG, on every plan including Free.
 
 ## SDK Example
 

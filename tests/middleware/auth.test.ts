@@ -133,12 +133,10 @@ describe('planGate', () => {
 });
 
 describe('canAccessFeature', () => {
-  it('free plan cannot access webp', () => {
-    expect(canAccessFeature('free', 'webp')).toBe(false);
-  });
-
-  it('starter plan can access webp', () => {
-    expect(canAccessFeature('starter', 'webp')).toBe(true);
+  // ATY-188: output formats are not gated. `webp` carries no FEATURE_GATES
+  // entry, so it falls through to the ungated default on every plan.
+  it('free plan can access webp', () => {
+    expect(canAccessFeature('free', 'webp')).toBe(true);
   });
 
   it('free plan cannot access batch', () => {
