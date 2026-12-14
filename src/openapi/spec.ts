@@ -161,11 +161,20 @@ export function createOpenApiSpec() {
           },
           responses: {
             '200': {
-              description: 'ZIP archive of rendered images',
+              description:
+                'ZIP archive of rendered images. When at least one item failed, the archive also contains errors.json.',
               headers: {
                 'X-Batch-Count': {
                   schema: { type: 'integer' },
                   description: 'Number of images rendered',
+                },
+                'X-Batch-Errors': {
+                  schema: { type: 'integer' },
+                  description: 'Number of items that failed; those items are listed in errors.json',
+                },
+                'X-Render-Time-Ms': {
+                  schema: { type: 'number' },
+                  description: 'Total server-side render time for the batch, in milliseconds',
                 },
               },
               content: {
