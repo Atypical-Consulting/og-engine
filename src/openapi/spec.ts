@@ -79,7 +79,7 @@ export function createOpenApiSpec() {
             },
             '400': { $ref: '#/components/responses/ValidationError' },
             '401': { $ref: '#/components/responses/Unauthorized' },
-            '429': { $ref: '#/components/responses/RateLimited' },
+            '429': { $ref: '#/components/responses/QuotaOrRateLimited' },
           },
         },
       },
@@ -139,7 +139,7 @@ export function createOpenApiSpec() {
             },
             '400': { $ref: '#/components/responses/ValidationError' },
             '401': { $ref: '#/components/responses/Unauthorized' },
-            '429': { $ref: '#/components/responses/RateLimited' },
+            '429': { $ref: '#/components/responses/QuotaOrRateLimited' },
           },
         },
       },
@@ -183,15 +183,11 @@ export function createOpenApiSpec() {
             },
             '400': { $ref: '#/components/responses/ValidationError' },
             '401': { $ref: '#/components/responses/Unauthorized' },
-            '403': {
-              description: 'Plan does not support batch rendering',
-              content: {
-                'application/json': {
-                  schema: { $ref: '#/components/schemas/ErrorResponse' },
-                },
-              },
-            },
-            '429': { $ref: '#/components/responses/RateLimited' },
+            // planGate('batch') returns 402, not 403 — DECISIONS.md Decision 8
+            // specifies Payment Required for a plan gate. There is no 403 on
+            // this route (ATY-261).
+            '402': { $ref: '#/components/responses/PlanRequired' },
+            '429': { $ref: '#/components/responses/QuotaOrRateLimited' },
           },
         },
       },
@@ -495,7 +491,82 @@ export function createOpenApiSpec() {
           properties: {
             error: { type: 'string', description: 'Machine-readable error code' },
             message: { type: 'string', description: 'Human-readable error description' },
+            details: {
+              type: 'object',
+              additionalProperties: true,
+              description: 'Error-specific context. Shape depends on the error code.',
+            },
             docs: { type: 'string', format: 'uri', description: 'Link to error documentation' },
+          },
+        },
+        PlanRequiredError: {
+          type: 'object',
+          required: ['error', 'message', 'details'],
+          description: 'Returned by planGate() when the account plan does not include the requested feature.',
+          properties: {
+            error: { type: 'string', enum: ['plan_required'] },
+            message: { type: 'string' },
+            details: {
+              type: 'object',
+              required: ['feature', 'currentPlan', 'requiredPlans'],
+              properties: {
+                feature: { type: 'string', description: 'Gated feature name, e.g. batch' },
+                currentPlan: { type: 'string', enum: ['free', 'starter', 'pro', 'scale'] },
+                requiredPlans: {
+                  type: 'array',
+                  items: { type: 'string', enum: ['free', 'starter', 'pro', 'scale'] },
+                  description: 'Plans that include the feature',
+                },
+                upgradeUrl: { type: 'string', format: 'uri' },
+              },
+            },
+            docs: { type: 'string', format: 'uri' },
+          },
+        },
+        RateLimitExceededError: {
+          type: 'object',
+          required: ['error', 'message'],
+          description: 'The per-minute request window is full. Retry after retryAfterMs.',
+          properties: {
+            error: { type: 'string', enum: ['rate_limit_exceeded'] },
+            message: { type: 'string' },
+            retryAfterMs: {
+              type: 'integer',
+              description: 'Milliseconds until the current rate-limit window resets',
+            },
+            docs: { type: 'string', format: 'uri' },
+          },
+        },
+        QuotaExceededError: {
+          type: 'object',
+          required: ['error', 'message', 'details'],
+          description:
+            'The monthly render quota is exhausted, or the request asks for more renders than the quota that is left. Retrying does not help; only an upgrade or the period reset restores capacity.',
+          properties: {
+            error: { type: 'string', enum: ['quota_exceeded'] },
+            message: { type: 'string' },
+            details: {
+              type: 'object',
+              required: ['limit', 'used', 'plan'],
+              properties: {
+                limit: { type: 'integer', description: 'Renders included in the plan per period' },
+                used: { type: 'integer', description: 'Renders consumed in the current period' },
+                plan: { type: 'string', enum: ['free', 'starter', 'pro', 'scale'] },
+                periodStart: { type: 'string', format: 'date-time' },
+                upgradeUrl: { type: 'string', format: 'uri' },
+                requested: {
+                  type: 'integer',
+                  description:
+                    'Renders this request asked for. Present only on POST /render/batch, when the batch is larger than the quota that is left.',
+                },
+                remaining: {
+                  type: 'integer',
+                  description:
+                    'Renders left in the current period. Present only on POST /render/batch, alongside requested — resize the batch to at most this many items.',
+                },
+              },
+            },
+            docs: { type: 'string', format: 'uri' },
           },
         },
       },
@@ -516,16 +587,75 @@ export function createOpenApiSpec() {
             },
           },
         },
+        PlanRequired: {
+          description: 'The account plan does not include the requested feature. Upgrade to one of `requiredPlans`.',
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/PlanRequiredError' },
+            },
+          },
+        },
         RateLimited: {
-          description: 'Rate limit exceeded',
+          description: 'Per-minute request window exhausted. Retry after `retryAfterMs`.',
           headers: {
-            'X-RateLimit-Limit': { schema: { type: 'integer' } },
-            'X-RateLimit-Remaining': { schema: { type: 'integer' } },
-            'X-RateLimit-Reset': { schema: { type: 'integer' } },
+            'X-RateLimit-Limit': {
+              schema: { type: 'integer' },
+              description: 'Requests allowed per window',
+            },
+            'X-RateLimit-Remaining': {
+              schema: { type: 'integer' },
+              description: 'Requests left in the current window',
+            },
+            'X-RateLimit-Reset': {
+              schema: { type: 'integer' },
+              description: 'Unix timestamp (seconds) at which the window resets',
+            },
           },
           content: {
             'application/json': {
-              schema: { $ref: '#/components/schemas/ErrorResponse' },
+              schema: { $ref: '#/components/schemas/RateLimitExceededError' },
+            },
+          },
+        },
+        // The metered render routes return 429 for two unrelated reasons, and a
+        // client has to tell them apart: `rate_limit_exceeded` is transient and
+        // retryable, `quota_exceeded` is not. Switch on `error`, not the status
+        // code (ATY-261).
+        QuotaOrRateLimited: {
+          description:
+            'Rate limit or quota exceeded — switch on `error` to tell them apart.\n\n' +
+            '- `rate_limit_exceeded`: the per-minute request window is full. Transient; retry after `retryAfterMs`.\n' +
+            '- `quota_exceeded`: the monthly render quota is exhausted. Not retryable — upgrade or wait for the period reset.\n' +
+            '- `quota_exceeded` on `POST /render/batch` is also returned when the batch is larger than the quota that is left. The body then carries `details.requested` and `details.remaining`; resize the batch to at most `remaining` items. A rejected batch consumes no quota.',
+          headers: {
+            'X-RateLimit-Limit': {
+              schema: { type: 'integer' },
+              description: 'Requests allowed per window',
+            },
+            'X-RateLimit-Remaining': {
+              schema: { type: 'integer' },
+              description: 'Requests left in the current window',
+            },
+            'X-RateLimit-Reset': {
+              schema: { type: 'integer' },
+              description: 'Unix timestamp (seconds) at which the window resets',
+            },
+          },
+          content: {
+            'application/json': {
+              schema: {
+                oneOf: [
+                  { $ref: '#/components/schemas/RateLimitExceededError' },
+                  { $ref: '#/components/schemas/QuotaExceededError' },
+                ],
+                discriminator: {
+                  propertyName: 'error',
+                  mapping: {
+                    rate_limit_exceeded: '#/components/schemas/RateLimitExceededError',
+                    quota_exceeded: '#/components/schemas/QuotaExceededError',
+                  },
+                },
+              },
             },
           },
         },

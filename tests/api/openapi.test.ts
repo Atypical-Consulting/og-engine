@@ -1,6 +1,10 @@
 import { Hono } from 'hono';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { batchRoute } from '../../src/api/batch';
+import { closeDb, createApiKey, createUser, getDb, updatePlan } from '../../src/db';
 import { FORMAT_KEYS } from '../../src/engine/formats';
+import { authMiddleware, planGate, usageTracking } from '../../src/middleware/auth';
+import { rateLimit } from '../../src/middleware/rate-limit';
 import { createOpenApiSpec } from '../../src/openapi/spec';
 import { openapiRoutes } from '../../src/openapi/swagger';
 import { renderSchema } from '../../src/schemas/request';
@@ -101,5 +105,152 @@ describe('OpenAPI spec matches the request schema it documents', () => {
 
   it('advertises pdf output, which pricing promises on every plan', () => {
     expect(renderRequest.output.properties.format.enum).toContain('pdf');
+  });
+});
+
+/**
+ * The same hand-written spec also drifted on *status codes*. It declared a 403
+ * for the batch plan gate, which the route never returns — `planGate()` answers
+ * 402 `plan_required` per DECISIONS.md Decision 8 — and it collapsed 429 onto a
+ * rate-limit body, hiding the unrelated `quota_exceeded` case whose
+ * `details.remaining` is the one field that tells a client how to resize the
+ * batch (ATY-261).
+ *
+ * So these drive the real middleware stack and compare what came back against
+ * what the spec documents. A status or an error slug that moves in the code
+ * fails here instead of silently shipping a wrong client.
+ */
+/** The spec is walked as plain JSON — a `$ref` resolves to nothing statically typed. */
+type SpecNode = Record<string, any>;
+
+describe('OpenAPI spec matches the status codes /render/batch returns', () => {
+  // Through JSON, exactly as GET /openapi.json serves it.
+  const spec: SpecNode = JSON.parse(JSON.stringify(createOpenApiSpec()));
+  const batchResponses: SpecNode = spec.paths['/render/batch'].post.responses;
+
+  /** Follow a local `$ref` chain inside this document. */
+  function deref(node: SpecNode): SpecNode {
+    let current = node;
+    while (typeof current.$ref === 'string') {
+      current = current.$ref
+        .replace(/^#\//, '')
+        .split('/')
+        .reduce((acc: SpecNode, key: string) => acc[key], spec);
+    }
+    return current;
+  }
+
+  /** Every `error` slug the spec says this status can carry on this route. */
+  function documentedErrorSlugs(status: string): string[] {
+    if (!batchResponses[status]) {
+      throw new Error(`POST /render/batch returned ${status}, but the spec documents no ${status} for it`);
+    }
+    const response = deref(batchResponses[status]);
+    const schema = deref(response.content['application/json'].schema);
+    const variants: SpecNode[] = schema.oneOf ? schema.oneOf.map(deref) : [schema];
+    return variants.flatMap((variant) => variant.properties?.error?.enum ?? []);
+  }
+
+  /** Mirrors the /render/batch stack in src/index.ts (rateLimit, then auth). */
+  function batchApp() {
+    const app = new Hono();
+    app.use('/render/batch', rateLimit());
+    app.use('/render/batch', authMiddleware(), planGate('batch'), usageTracking('/render/batch'));
+    app.route('/', batchRoute);
+    return app;
+  }
+
+  /** `ip` keys the rate-limit store — give every case its own so they don't collide. */
+  function postBatch(app: Hono, key: string, itemCount: number, ip: string) {
+    return app.request('/render/batch', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${key}`,
+        'Content-Type': 'application/json',
+        'x-forwarded-for': ip,
+      },
+      body: JSON.stringify({ items: Array.from({ length: itemCount }, (_, i) => ({ title: `Item ${i}` })) }),
+    });
+  }
+
+  function keyFor(email: string, plan?: 'pro', callsUsed?: number) {
+    const user = createUser(email);
+    if (plan) updatePlan(user.id, plan);
+    if (callsUsed === undefined) {
+      getDb().prepare('UPDATE users SET calls_used = calls_limit WHERE id = ?').run(user.id);
+    } else {
+      getDb().prepare('UPDATE users SET calls_used = ? WHERE id = ?').run(callsUsed, user.id);
+    }
+    return createApiKey(user.id).key;
+  }
+
+  beforeEach(() => {
+    closeDb();
+    process.env.DATABASE_URL = 'file::memory:';
+  });
+
+  afterAll(() => {
+    closeDb();
+    delete process.env.DATABASE_URL;
+    delete process.env.RATE_LIMIT_MAX;
+  });
+
+  it('documents 402 plan_required for a plan that does not include batch, and no 403', async () => {
+    const key = keyFor('spec-free@example.com', undefined, 0); // free plan
+    const res = await postBatch(batchApp(), key, 1, '10.0.0.1');
+    const body = await res.json();
+
+    expect(res.status).toBe(402);
+    expect(body.error).toBe('plan_required');
+
+    expect(documentedErrorSlugs('402')).toContain('plan_required');
+    expect(batchResponses['403']).toBeUndefined();
+  });
+
+  it('documents 429 quota_exceeded for a quota that is already exhausted', async () => {
+    const key = keyFor('spec-exhausted@example.com', 'pro');
+    const res = await postBatch(batchApp(), key, 1, '10.0.0.2');
+    const body = await res.json();
+
+    expect(res.status).toBe(429);
+    expect(body.error).toBe('quota_exceeded');
+
+    expect(documentedErrorSlugs('429')).toContain('quota_exceeded');
+  });
+
+  it('documents the requested/remaining fields a too-large batch returns', async () => {
+    const key = keyFor('spec-partial@example.com', 'pro', 49_999); // 1 render left
+    const res = await postBatch(batchApp(), key, 2, '10.0.0.3');
+    const body = await res.json();
+
+    expect(res.status).toBe(429);
+    expect(body.error).toBe('quota_exceeded');
+    expect(body.details.requested).toBe(2);
+    expect(body.details.remaining).toBe(1);
+
+    const quota = deref({ $ref: '#/components/schemas/QuotaExceededError' });
+    expect(Object.keys(quota.properties.details.properties)).toEqual(
+      expect.arrayContaining(['requested', 'remaining']),
+    );
+  });
+
+  it('documents 429 rate_limit_exceeded for an exhausted per-minute window', async () => {
+    process.env.RATE_LIMIT_MAX = '1';
+    const key = keyFor('spec-ratelimit@example.com', undefined, 0);
+    const app = batchApp(); // built after the env var, exactly as src/index.ts calls rateLimit()
+
+    const first = await postBatch(app, key, 1, '10.0.0.4');
+    expect(first.status).toBe(402); // window not full yet — the plan gate answers
+
+    const res = await postBatch(app, key, 1, '10.0.0.4');
+    const body = await res.json();
+
+    expect(res.status).toBe(429);
+    expect(body.error).toBe('rate_limit_exceeded');
+
+    expect(documentedErrorSlugs('429')).toContain('rate_limit_exceeded');
+    for (const header of Object.keys(deref(batchResponses['429']).headers)) {
+      expect(res.headers.get(header), `spec documents the ${header} header on 429`).not.toBeNull();
+    }
   });
 });
