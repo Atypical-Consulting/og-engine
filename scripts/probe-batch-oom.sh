@@ -160,18 +160,30 @@ for spec in $CASES; do
     '{items: [range($items) | {format: $format, template: "default", title: "aty-260 batch \(.)"}]}' \
     > "$WORK/body.json"
 
+  # A fresh output path per case. Reusing one file meant a case whose server
+  # died mid-request reported the *previous* case's ZIP — 22.1 MB and "50/50
+  # images" on a row where the machine was OOM-killed and returned nothing.
+  # The pass/fail verdict was still right, but the evidence columns were a
+  # stale buffer, which is the exact failure the sequential probe's comments
+  # warn about. Per-case files make that impossible.
+  out="$WORK/out-$format-$items.zip"
+
   t0="$(date -u +%s.%N)"
+  # `|| printf '000'` would *append* to whatever `-w '%{http_code}'` already
+  # wrote, and curl writes `000` itself when it never got a response — hence the
+  # `000000` this used to report. Capture the status separately instead.
   code="$(curl -sS --max-time "$REQ_TIMEOUT_S" \
-    -o "$WORK/out.zip" -w '%{http_code}' \
+    -o "$out" -w '%{http_code}' \
     -X POST "http://localhost:$PORT/render/batch" \
     -H 'Content-Type: application/json' \
-    --data-binary "@$WORK/body.json" 2>>"$WORK/curl.err" || printf '000')"
+    --data-binary "@$WORK/body.json" 2>>"$WORK/curl.err")" || true
+  [ -n "$code" ] || code='000'
   t1="$(date -u +%s.%N)"
   elapsed="$(awk -v a="$t1" -v b="$t0" 'BEGIN { printf "%.0f", (a - b) * 1000 }')"
 
   zip_bytes=0
-  [ -s "$WORK/out.zip" ] && zip_bytes="$(wc -c < "$WORK/out.zip" | tr -d ' ')"
-  entries="$(zip_entries "$WORK/out.zip")"
+  [ -s "$out" ] && zip_bytes="$(wc -c < "$out" | tr -d ' ')"
+  entries="$(zip_entries "$out")"
 
   oom=false
   mem_readable=true
