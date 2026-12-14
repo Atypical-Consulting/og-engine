@@ -122,12 +122,23 @@ export interface HealthResult {
   templates: string[];
 }
 
+/** Keep in sync with the GET /usage response in src/api/usage.ts. */
 export interface UsageResult {
   plan: 'free' | 'starter' | 'pro' | 'scale';
-  limit: number;
-  used: number;
-  remaining: number;
-  resetAt: string;
+  /** Monthly render quota for the current period. */
+  quota: {
+    limit: number;
+    used: number;
+    remaining: number;
+    /** When the current period *began* — the response carries no reset time. */
+    periodStart: string;
+  };
+  /** Render counts over the full history, which can outlive the current period. */
+  usage: {
+    total: number;
+    byEndpoint: Record<string, number>;
+    byFormat: Record<string, number>;
+  };
 }
 
 // ---------------------------------------------------------------------------

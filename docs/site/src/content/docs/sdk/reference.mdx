@@ -210,7 +210,9 @@ const imageBuffer2 = await og.renderFromUrl({
 
 ## og.usage()
 
-Returns current quota usage for your API key.
+Returns current quota usage for your API key. This is the only way to read your
+monthly render quota — see [GET /usage](/api-reference/usage/) for the full
+response reference.
 
 ```typescript
 og.usage(): Promise<UsageResult>
@@ -221,21 +223,38 @@ og.usage(): Promise<UsageResult>
 ```typescript
 interface UsageResult {
   plan: 'free' | 'starter' | 'pro' | 'scale'
-  limit: number
-  used: number
-  remaining: number
-  resetAt: string  // ISO 8601 timestamp
+  quota: {
+    limit: number
+    used: number
+    remaining: number
+    periodStart: string  // ISO 8601 timestamp of when the period began
+  }
+  usage: {
+    total: number
+    byEndpoint: Record<string, number>
+    byFormat: Record<string, number>
+  }
 }
 ```
+
+`quota.periodStart` is the start of the current period, not a reset time — the
+response carries no reset timestamp.
+
+`usage.byEndpoint` and `usage.byFormat` are computed from your full render
+history, so `usage.total` can exceed `quota.used` once a period has rolled over.
+Use `quota.*` for anything that needs to know how much capacity is left.
 
 ### Example
 
 ```typescript
-const { plan, used, remaining, resetAt } = await og.usage()
+const { plan, quota } = await og.usage()
 
 console.log(`Plan: ${plan}`)
-console.log(`Used: ${used} / ${used + remaining} renders`)
-console.log(`Resets: ${new Date(resetAt).toLocaleDateString()}`)
+console.log(`Used: ${quota.used} / ${quota.limit} renders`)
+
+if (quota.remaining < quota.limit * 0.1) {
+  console.warn(`Only ${quota.remaining} renders left this period`)
+}
 ```
 
 ---

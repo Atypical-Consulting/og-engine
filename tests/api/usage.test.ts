@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import type { UsageResult } from '../../sdk';
 import { usageRoute } from '../../src/api/usage';
 import { closeDb, createApiKey, createUser, incrementUsage, logRender } from '../../src/db';
 import { authMiddleware } from '../../src/middleware/auth';
@@ -52,6 +53,34 @@ describe('GET /usage', () => {
     expect(body.quota.used).toBe(1);
     expect(body.quota.remaining).toBe(499);
     expect(body.usage.total).toBe(1);
+  });
+
+  // Guards the SDK's UsageResult against drift in either direction: the key lists
+  // below stop type-checking if the interface changes, and the assertions fail if
+  // the route stops returning exactly those fields.
+  it('returns exactly the fields the SDK UsageResult declares', async () => {
+    const topLevel: Record<keyof UsageResult, true> = { plan: true, quota: true, usage: true };
+    const quota: Record<keyof UsageResult['quota'], true> = {
+      limit: true,
+      used: true,
+      remaining: true,
+      periodStart: true,
+    };
+    const usage: Record<keyof UsageResult['usage'], true> = { total: true, byEndpoint: true, byFormat: true };
+
+    const user = createUser('usage-shape@example.com');
+    const record = createApiKey(user.id);
+
+    const app = createApp();
+    const res = await app.request('/usage', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+    const body = (await res.json()) as UsageResult;
+
+    expect(Object.keys(body).sort()).toEqual(Object.keys(topLevel).sort());
+    expect(Object.keys(body.quota).sort()).toEqual(Object.keys(quota).sort());
+    expect(Object.keys(body.usage).sort()).toEqual(Object.keys(usage).sort());
+    expect(typeof body.quota.periodStart).toBe('string');
   });
 
   it('returns 401 for invalid key', async () => {
