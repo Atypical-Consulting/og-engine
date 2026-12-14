@@ -58,6 +58,13 @@ export function authMiddleware() {
 
     const user = record.user_id ? findUserById(record.user_id) : null;
 
+    // Known limitation (ATY-247): this is an "any room left?" check, not a
+    // "room for N renders?" check. It cannot be, because the request body is not
+    // parsed here and a batch's billable count is only known once the renders
+    // settle. A user at 49,999/50,000 sending a 50-item batch is therefore
+    // admitted and metered to 50,049 — the period can overshoot its limit by at
+    // most batch_max - 1 = 49 renders, once, and the next request is rejected.
+    // A pre-flight reservation would close that; see ATY-250.
     if (user && user.calls_used >= user.calls_limit) {
       return c.json(
         {
@@ -140,8 +147,34 @@ export function planGate(feature: string) {
 }
 
 /**
+ * How many renders this response owes the meter.
+ *
+ * We sell renders, not requests (PLAN_LIMITS in src/db/index.ts, pricing.mdx),
+ * so a /render/batch response that delivered 10 images costs 10 (ATY-247). The
+ * count comes from X-Batch-Count, which src/api/batch.ts sets to the number of
+ * *fulfilled* items — billing and the response header therefore come from one
+ * source, and a failed item is never billed. Single-render endpoints set no
+ * such header and cost 1.
+ *
+ * A present-but-unparseable header falls back to 1: under-metering is the bug
+ * this function exists to fix, so the fallback must not be 0.
+ */
+function billableRenders(c: Context): number {
+  const header = c.res.headers.get('X-Batch-Count');
+  if (header === null) return 1;
+  const count = Number.parseInt(header, 10);
+  return Number.isInteger(count) && count >= 0 ? count : 1;
+}
+
+/**
  * Usage tracking middleware — increments counter and logs usage after response.
  * Applied AFTER auth, only on metered endpoints (/render, /render/batch).
+ *
+ * The quota counter and render_history deliberately count different things:
+ * calls_used counts renders delivered, render_history gets one row per API
+ * request (it stores that request's payload). For a batch user the two diverge
+ * by design — /usage reports `quota.used` from the former and `usage.total`
+ * from the latter.
  */
 export function usageTracking(endpoint: string) {
   return async (c: Context, next: Next) => {
@@ -152,7 +185,7 @@ export function usageTracking(endpoint: string) {
 
     // Only track on successful responses
     if (record && user && c.res.status >= 200 && c.res.status < 300) {
-      incrementUsage(user.id);
+      incrementUsage(user.id, billableRenders(c));
       const renderTimeMs = c.res.headers.get('X-Render-Time-Ms');
       let requestPayload: object = {};
       try {

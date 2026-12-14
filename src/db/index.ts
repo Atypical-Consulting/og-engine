@@ -552,9 +552,22 @@ export function findUserByStripeSubscription(subscriptionId: string): UserRecord
   );
 }
 
-export function incrementUsage(userId: string): void {
+/**
+ * Charges `renders` against the user's monthly quota.
+ *
+ * The meter is per *render*, not per request — that is what pricing.mdx sells
+ * and what PLAN_LIMITS above counts. A single /render/batch request can deliver
+ * up to 50 renders, so callers must pass the number of images actually produced
+ * (ATY-247). A count of 0 is a no-op rather than an error: a batch in which
+ * every item failed returns 400 and owes nothing.
+ */
+export function incrementUsage(userId: string, renders = 1): void {
+  if (!Number.isInteger(renders) || renders < 0) {
+    throw new Error(`incrementUsage: renders must be a non-negative integer, got ${renders}`);
+  }
+  if (renders === 0) return;
   const d = getDb();
-  d.prepare('UPDATE users SET calls_used = calls_used + 1 WHERE id = ?').run(userId);
+  d.prepare('UPDATE users SET calls_used = calls_used + ? WHERE id = ?').run(renders, userId);
 }
 
 export function updatePlan(userId: string, plan: Plan): void {
