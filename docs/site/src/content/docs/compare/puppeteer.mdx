@@ -28,14 +28,38 @@ baseline on [the benchmarks page](/benchmarks/).
 | **Memory per render** | 200–500 MB | **~10 MB** | 20–50x less |
 | **Concurrency per instance** | One Chrome process per parallel render | **500+** concurrent renders in one Node.js process | Architectural — see below |
 
-Three further differences are real and matter to your bill, but we do not have a
-benchmark behind any of them, so **we are not publishing a multiplier for them.**
+### Cold start, and why it is not a row in that table
 
-- **Cold start.** Puppeteer has to launch Chrome before it can draw a pixel. OG Engine has
-  no browser process to warm — there is nothing to start but the Node.js process your
-  server already runs. What that launch costs Puppeteer is already inside the ~660ms cold
-  render above; we do not measure process start-up separately, so we quote no separate
-  cold-start figure for either side.
+From process spawn to an image in hand, in a process that did not exist when the clock
+started: **OG Engine 349.28ms, Puppeteer 696.99ms** — 2.0x at P50 and 3.4x at P95, over 20
+freshly spawned processes per engine, both under the same Bun binary
+([measured](/benchmarks/#process-cold-start); Apple M1 Max, Bun 1.4.2, Puppeteer 25.19.0).
+
+We measured it and then kept it out of the table above. Three reasons, all checkable against
+that same report:
+
+- **Most of our 349ms is our own first render, not architecture.** 171.65ms of it is the first
+  render in the process paying for JIT compilation and faulting in glyphs. Chrome's 456ms
+  browser launch is a cost we genuinely never pay — and we hand most of it straight back on
+  that first render. "There is nothing to start up" would be a nicer sentence than this one,
+  and it would not be true.
+- **2.0x is our weakest number, not our strongest.** Warm render is 6x and memory is 20–50x. A
+  2.0x row sitting between them invites you to average three independent dimensions, which is
+  the wrong way to read this page in either direction.
+- **It is a lower bound on a real server, not a measurement of one.** The probe imports the
+  render engine; production runs the whole API — every route plus Hono, Stripe, Resend and
+  SQLite (`Dockerfile:58`). A cold container also pays image pull and kernel boot, which this
+  does not measure at all. **No figure here supports a claim about serverless or scale-to-zero
+  latency**, ours or Puppeteer's.
+
+So: if you deploy somewhere that spawns a fresh process per request, 349ms against 697ms is
+your number and it is real. If you run a long-lived server, ignore this section — you pay
+start-up once at boot and never again, and the 6x warm figure is the one that shows up on
+your p50.
+
+Two further differences are real and matter to your bill, but we do not have a
+benchmark behind either of them, so **we are not publishing a multiplier for them.**
+
 - **CPU per render.** Puppeteer runs a full layout and paint pass through Blink. OG Engine
   does a text measure and a draw — no layout, no paint, no compositor. We have not measured
   CPU per render for either side, so there is no ratio to quote.

@@ -46,7 +46,7 @@ need a CSS engine, and the only production-grade CSS engines are browsers.
 
 OG Engine does not accept arbitrary HTML, so it does not need a browser. Text is measured with a
 Unicode segmentation engine and composited straight onto a server-side Canvas — no browser process,
-no DOM, no paint cycle, no cold start.
+no DOM, no paint cycle, no browser to launch.
 
 On our own reproducible benchmark the full pipeline is **21.57ms P50** for a baseline 1200×630 card
 (Apple M2, 24 GB, macOS), of which PNG encoding is about 21ms — the layout and compositing that
@@ -55,7 +55,12 @@ own hardware; the numbers and the harness are both on [the benchmarks page](/ben
 
 **We have not benchmarked HCTI and we are not going to publish a number for it.** We do not have an
 account on their service, so any latency figure we quoted would be invented. The architectural point
-stands without one: a browser has to start, lay out and paint; we do not.
+stands without one: a browser has to start, lay out and paint, and we do none of those three.
+
+We do still start a process. On a cold process we take **349.28ms** to a first image, against
+Puppeteer's 696.99ms ([measured](/benchmarks/#process-cold-start)) — and most of our share of that is
+our own first render warming up, not a browser. So the claim is "no browser launch", not "no cold
+start"; we have no HCTI figure to set either against.
 
 ## Price, as each vendor publishes it
 
