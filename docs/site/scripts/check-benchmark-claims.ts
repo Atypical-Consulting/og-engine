@@ -21,8 +21,12 @@ const DIST_DIR = process.argv[2] ?? join(import.meta.dir, '..', 'dist');
  * The only speed multipliers the site may claim, derived from
  * `docs/site/src/content/docs/benchmarks.mdx`:
  *   - `6`  — "| Baseline | **21.57ms** | 128.75ms | **6x** |"   (benchmarks.mdx:37)
- *   - `30` — "Against cold-start Puppeteer ... the speedup is **30x**." (benchmarks.mdx:40)
- *   - `6-30` — the range form, spanning warm (6x) to cold-start (30x).
+ *   - `30` — "Against the Puppeteer **cold** column — a fresh Chrome launched for
+ *            every render — the ratio is **30x** (657.55ms / 21.57ms)." (benchmarks.mdx:40)
+ *            This one is OUR WARM render against THEIR COLD one. It is not a
+ *            serverless figure; the cold-against-cold ratio is 2.0x, and any copy
+ *            that attaches `30x` to the word "serverless" is a defect (ATY-294).
+ *   - `6-30` — the range form, spanning warm (6x) to fresh-browser-per-render (30x).
  *
  * Change a benchmark, change this list in the same commit. Anything else
  * rendered as "<n>x faster" is a claim nobody can reproduce.

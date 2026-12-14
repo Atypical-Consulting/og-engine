@@ -24,7 +24,7 @@ baseline on [the benchmarks page](/benchmarks/).
 
 | Metric | Puppeteer | OG Engine | Improvement |
 |---|---|---|---|
-| **Render time** | ~130ms (warm) / ~660ms (cold) | **~22ms** | 6x faster (warm) / 30x faster (cold) |
+| **Render time** | ~130ms (browser reused) / ~660ms (fresh browser per render) | **~22ms** (no browser either way) | 6x faster than a reused browser / 30x faster than a relaunched one |
 | **Memory per render** | 200–500 MB | **+~4.3 MB** per concurrent `og` render, **+~11.3 MB** per `story`, on a ~90 MB idle floor | ~46–116x less (`og`) / ~18–44x less (`story`) |
 | **Concurrency per instance** | One Chrome process per parallel render | One Node.js process serves all of them — **250** concurrent `og` renders on a 2 GB machine, **100** on 512 MB; `story` is heavier, at **150** and **35**. [Measured per machine size](/self-hosting/docker/) | Architectural — see below |
 

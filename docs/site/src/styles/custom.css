@@ -1596,8 +1596,9 @@ a.sl-link-button.minimal:hover {
   font-family: 'Syne', sans-serif;
   font-weight: 700;
   font-size: 0.85rem;
-  /* The cold-start cell is a phrase, not a figure — let it wrap instead of
-     squeezing the label. */
+  /* Every cell now carries a figure (ATY-294 removed the one that did not), but
+     the fresh-browser cell qualifies its figure — "~22ms — no browser" — so let
+     it wrap instead of squeezing the label. */
   text-align: right;
   text-wrap: balance;
 }
