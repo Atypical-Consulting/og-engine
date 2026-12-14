@@ -1,6 +1,6 @@
 ---
 title: OG Engine vs Puppeteer — Performance Comparison
-description: OG Engine renders images 6-30x faster than Puppeteer with 50x less memory. Compare architecture, cost, and performance with migration guide included.
+description: OG Engine renders images 6-30x faster than Puppeteer with 20-50x less memory. Compare architecture, cost, and performance with migration guide included.
 ---
 
 If you're using Puppeteer, Playwright, or any headless browser to generate OG images, social cards, or email banners — this page is for you.
@@ -18,13 +18,31 @@ If you're using Puppeteer, Playwright, or any headless browser to generate OG im
 
 ## Performance
 
+The render-time figures come from a reproducible harness — run `bun run bench:full` and
+measure them on your own hardware. Every figure in the table is published with its
+baseline on [the benchmarks page](/benchmarks/).
+
 | Metric | Puppeteer | OG Engine | Improvement |
 |---|---|---|---|
 | **Render time** | ~130ms (warm) / ~660ms (cold) | **~22ms** | 6x faster (warm) / 30x faster (cold) |
 | **Memory per render** | 200–500 MB | **~10 MB** | 20–50x less |
-| **Concurrency per instance** | 5–10 | **500+** | 50–100x more |
-| **Cold start** | 2–5 seconds | **~50ms** | 40–100x faster |
-| **CPU per render** | High (full layout + paint) | **Minimal** (text measure + draw) | ~10x less |
+| **Concurrency per instance** | One Chrome process per parallel render | **500+** concurrent renders in one Node.js process | Architectural — see below |
+
+Three further differences are real and matter to your bill, but we do not have a
+benchmark behind any of them, so **we are not publishing a multiplier for them.**
+
+- **Cold start.** Puppeteer has to launch Chrome before it can draw a pixel. OG Engine has
+  no browser process to warm — there is nothing to start but the Node.js process your
+  server already runs. What that launch costs Puppeteer is already inside the ~660ms cold
+  render above; we do not measure process start-up separately, so we quote no separate
+  cold-start figure for either side.
+- **CPU per render.** Puppeteer runs a full layout and paint pass through Blink. OG Engine
+  does a text measure and a draw — no layout, no paint, no compositor. We have not measured
+  CPU per render for either side, so there is no ratio to quote.
+- **Concurrency ceiling.** The `500+` above is our own figure for a single Node.js process.
+  We have not measured where Puppeteer's ceiling actually sits on comparable hardware, so
+  the row states the mechanism — one Chrome process per parallel render against one process
+  for all of them — and not a multiple.
 
 ## Infrastructure Cost
 
