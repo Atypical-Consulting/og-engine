@@ -78,6 +78,22 @@ batchRoute.post('/render/batch', async (c) => {
     }
 
     const data = item.data;
+
+    // `renderSchema` is shared with /render, where `custom:<name>` is valid and
+    // resolved. Batch never called findCustomTemplate, so the string reached
+    // the renderer unresolved and getTemplate() fell back to `default` — a
+    // silently wrong, still-billed image (ATY-252). Report it as a per-item
+    // error instead, per the partial-failure contract.
+    if (data.template.startsWith('custom:')) {
+      errors.push({
+        index,
+        error: 'invalid_request',
+        message: 'Custom templates ("custom:<name>") are only supported on POST /render, not in a batch item.',
+        details: { fields: [{ field: 'template', message: 'Custom templates are not supported in batch items.' }] },
+      });
+      return;
+    }
+
     dispatched.push({
       index,
       render: renderCard({
