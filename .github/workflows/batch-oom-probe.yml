@@ -1,0 +1,290 @@
+name: Batch OOM probe
+
+# Runs the ATY-260 reproduction: does ONE POST /render/batch kill the machine?
+#
+# This is a different question from `container-concurrency-probe.yml`. That one
+# fires N separate `/render` requests and answers "how many renders at once does
+# this machine serve". This one sends a single well-formed request, inside every
+# published limit, that fans out to 50 renders by itself — `src/api/batch.ts`
+# dispatches all items and `src/schemas/request.ts` caps a batch at 50, while
+# `fly.toml` `[http_service.concurrency]` is `type = "requests"` and counts the
+# whole thing as one.
+#
+# Measured at `dev` 620e6c3, before the render gate: that single request
+# OOM-killed the 512 MB machine, taking the API and og-engine.com with it (the
+# docs site is served by the same process). A ladder cannot find that defect,
+# because it lives inside a request rather than across requests.
+#
+# Unlike the concurrency probe, this one **gates**. Being over a concurrency
+# limit is a sizing decision. A request that kills the only machine
+# (`min_machines_running = 1`, one `og_engine_data` volume, nothing to fail over
+# to) is a defect, and a regression on it should go red rather than be reported
+# politely. The base ref is measured too and is allowed to fail — on a PR that
+# fixes the defect, the base failing is the before half of the evidence.
+
+on:
+  pull_request:
+    paths:
+      - 'fly.toml'
+      - 'src/engine/**'
+      - 'src/api/batch.ts'
+      - 'src/schemas/request.ts'
+      - 'Dockerfile'
+      - 'scripts/probe-batch-oom.sh'
+      - '.github/workflows/batch-oom-probe.yml'
+  workflow_dispatch:
+    inputs:
+      refs:
+        description: Comma-separated branches/tags/SHAs to measure
+        required: false
+        default: ''
+      machine_mb:
+        description: Machine size in MB, matching `[[vm]] memory`
+        required: false
+        default: '512'
+      cases:
+        description: Space-separated `<format>:<items>` cases
+        required: false
+        default: 'og:50 story:50'
+
+concurrency:
+  group: batch-oom-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Decide which refs to measure
+    runs-on: ubuntu-latest
+    outputs:
+      refs: ${{ steps.refs.outputs.json }}
+    steps:
+      - id: refs
+        env:
+          INPUT_REFS: ${{ inputs.refs }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          THIS_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_REFS" ]; then
+            json="$(jq -cRn --arg s "$INPUT_REFS" '$s | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))')"
+          elif [ -n "$BASE_REF" ]; then
+            json="$(jq -cn --arg b "$BASE_REF" --arg h "$HEAD_REF" '[$b, $h]')"
+          else
+            json="$(jq -cn --arg r "$THIS_REF" '[$r]')"
+          fi
+          echo "json=$json" | tee -a "$GITHUB_OUTPUT"
+
+  measure:
+    name: Batch reproduction on ${{ matrix.ref }}
+    needs: plan
+    runs-on: ubuntu-latest
+    # A 50-item Story batch is ~18 s of CPU on one shared core when it works,
+    # and the full request timeout when it does not. Two cases, two containers.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+    permissions:
+      contents: read
+    steps:
+      # Two checkouts, same reason as the concurrency probe: the harness comes
+      # from this workflow's own ref so every row is measured by identical code,
+      # while the image is built from the ref under measurement. Without that,
+      # the base row would be measured by the base's probe — which on this PR
+      # does not exist.
+      - name: Check out the probe harness
+        uses: actions/checkout@v7
+        with:
+          path: harness
+
+      - name: Check out the ref under measurement
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          path: image-src
+
+      - name: Build the production image
+        working-directory: image-src
+        run: |
+          set -euo pipefail
+          echo "sha: $(git rev-parse HEAD)"
+          docker build -t og-engine:batch .
+
+      # `ref` goes through the environment and is never interpolated into the
+      # script body, so a branch name cannot become shell.
+      - name: Send one 50-item batch
+        env:
+          MACHINE_MB: ${{ inputs.machine_mb || '512' }}
+          CASES: ${{ inputs.cases || 'og:50 story:50' }}
+          REF: ${{ matrix.ref }}
+          # Empty on a dispatch run, where every ref asked for is one somebody
+          # wants the verdict on — so they all count as head and the gate below
+          # still has something to judge.
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          slug="$(printf '%s' "$REF-$MACHINE_MB" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "slug=$slug" >> "$GITHUB_ENV"
+          # The cache size comes from the ref under measurement, not from this
+          # workflow: unique titles make every render an LRU insert and those
+          # whole PNG Buffers stay resident, so running the code default while
+          # production ships another number would measure a machine nobody
+          # rents. It is also an input to the render gate's own budget.
+          cache="$(sed -n 's/^[[:space:]]*IMAGE_CACHE_MAX[[:space:]]*=[[:space:]]*"\([0-9]*\)".*/\1/p' \
+            image-src/fly.toml | head -1)"
+          export PROBE_IMAGE_CACHE_MAX="${cache:-200}"
+          echo "IMAGE_CACHE_MAX from $REF: $PROBE_IMAGE_CACHE_MAX"
+          bash harness/scripts/probe-batch-oom.sh \
+            og-engine:batch "out/batch-$slug.json" "$REF"
+          if [ -z "$HEAD_REF" ] || [ "$REF" = "$HEAD_REF" ]; then role=head; else role=base; fi
+          if [ -s "out/batch-$slug.json" ]; then
+            jq --arg sha "$(git -C image-src rev-parse HEAD)" --arg role "$role" \
+               '. + {sha: $sha, role: $role}' "out/batch-$slug.json" > "out/batch-$slug.tmp"
+            mv "out/batch-$slug.tmp" "out/batch-$slug.json"
+          fi
+
+      - name: Upload the measurement
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: batch-oom-${{ env.slug }}
+          path: out/
+          retention-days: 30
+
+  report:
+    name: Report the reproduction
+    needs: measure
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: batch-oom-*
+          merge-multiple: true
+          path: out
+
+      - name: Build the report
+        id: build
+        run: |
+          set -euo pipefail
+          ls -l out/ || true
+          if ! ls out/batch-*.json >/dev/null 2>&1; then
+            {
+              echo "## Batch OOM probe — no measurement produced"
+              echo
+              echo "Every \`measure\` job failed before writing a result. Check the job logs."
+            } > report.md
+            cat report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "head_failures=unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -s 'sort_by(.role // "", .label)' out/batch-*.json > all.json
+
+          jq -r '
+            def pct($v; $lim): (($v / $lim) * 1000 | round / 10 | tostring) + "%";
+            def mem($c; $lim): if $c.peak_mb == null then "—" else "\($c.peak_mb) MB (\(pct($c.peak_mb; $lim)))" end;
+            # Three different things get called "failing" and they are not the
+            # same incident: the kernel killed the machine, the machine stayed
+            # up and returned nothing, or it returned a ZIP missing items.
+            def mode($c):
+              if $c.oom_killed then "**OOM killed**"
+              elif $c.died then "**died**"
+              elif $c.http != "200" then "HTTP \($c.http)"
+              elif $c.zip_bytes == 0 then "empty body"
+              elif $c.zip_entries < $c.items then "only \($c.zip_entries)/\($c.items) images"
+              else "ok" end;
+            "## Batch OOM probe — can one request take the machine down?",
+            "",
+            "One `POST /render/batch` per row, against the production image on `ubuntu-latest`",
+            "under a real `--memory N --memory-swap N` cgroup cap with swap disabled and",
+            "`--cpus \(.[0].cpus)`, matching `fly.toml` `[[vm]]`. Unique title per item, so the",
+            "image cache cannot serve one without rendering it.",
+            "",
+            "| Ref | Format | Items | HTTP | ZIP | Images | Floor | Peak | Wall | Outcome |",
+            "|---|---|---|---|---|---|---|---|---|---|",
+            (.[] as $r | $r.cases[] as $c |
+              "| `\($r.label)` | `\($c.format)` | \($c.items) | \($c.http) " +
+              "| \($c.zip_mb) MB | \($c.zip_entries)/\($c.items) | \($c.floor_mb) MB " +
+              "| \(mem($c; $r.machine_mb)) | \(($c.elapsed_ms / 100 | round) / 10) s " +
+              "| \(if $c.pass then "survives" else mode($c) end) |"),
+            "",
+            "`Peak` is `VmHWM` from `/proc/<pid>/status` — the kernel'"'"'s own high-water mark,",
+            "so no spike can slip between two samples and no sampler charges its own cost",
+            "against the limit it is measuring. `Floor` is the warm RSS before the request.",
+            "",
+            "A row passes only on HTTP 200 **and** a non-empty ZIP **and** every requested",
+            "image present **and** `OOMKilled=false`. A 200 with an empty body is a failure:",
+            "that is exactly how an earlier probe reported a dead render as a live one.",
+            "",
+            "Base rows are allowed to fail — on a PR that fixes the defect, a failing base",
+            "row is the before half of the evidence. A failing **head** row fails this check."
+          ' all.json > report.md
+
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          head_failures="$(jq '[.[] | select(.role == "head") | .failures] | add // 0' all.json)"
+          head_rows="$(jq '[.[] | select(.role == "head")] | length' all.json)"
+          echo "head_failures=$head_failures" | tee -a "$GITHUB_OUTPUT"
+          echo "head_rows=$head_rows" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Comment on the PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('report.md', 'utf8');
+            const marker = '## Batch OOM probe';
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+            const mine = comments.find(
+              (c) => c.user.type === 'Bot' && c.body.startsWith(marker),
+            );
+            if (mine) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: mine.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Fail when the head ref still kills the machine
+        env:
+          HEAD_FAILURES: ${{ steps.build.outputs.head_failures }}
+          HEAD_ROWS: ${{ steps.build.outputs.head_rows }}
+        run: |
+          set -euo pipefail
+          if [ "$HEAD_FAILURES" = "unknown" ]; then
+            echo "::error::no measurement was produced — treating as a failure"
+            exit 1
+          fi
+          # No head rows at all means the matrix never ran the ref that matters.
+          # Passing on an absent measurement is how a probe stops being one.
+          if [ "${HEAD_ROWS:-0}" -eq 0 ]; then
+            echo "::error::no head measurement in the results"
+            exit 1
+          fi
+          if [ "$HEAD_FAILURES" -gt 0 ]; then
+            echo "::error::$HEAD_FAILURES batch case(s) failed on the head ref"
+            exit 1
+          fi
+          echo "head ref survives every batch case"

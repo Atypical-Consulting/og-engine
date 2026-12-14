@@ -17,12 +17,30 @@
 
 import type { ErrorHandler } from 'hono';
 import { logError } from '../db';
+import { RenderGateTimeoutError, renderGate } from '../engine/render-gate';
 
 export function newRequestId(): string {
   return crypto.randomUUID().slice(0, 8);
 }
 
 export const errorHandler: ErrorHandler = (err, c) => {
+  // A saturated render queue is capacity, not a defect: the request was
+  // well-formed and the service is alive. It gets a 503 with a retry hint and
+  // stays out of error_log, which exists for unhandled exceptions — filling it
+  // with load-shedding events would bury the bugs it is there to surface.
+  if (err instanceof RenderGateTimeoutError) {
+    c.header('Retry-After', '30');
+    return c.json(
+      {
+        error: 'service_overloaded',
+        message: 'The service is at its render-concurrency limit. Retry in a moment.',
+        details: { waited_ms: err.waitedMs, queue_depth: renderGate.queueDepth },
+        docs: 'https://og-engine.com/api-reference/errors#service_overloaded',
+      },
+      503,
+    );
+  }
+
   const requestId = newRequestId();
   const message = err instanceof Error ? err.message : String(err);
 
