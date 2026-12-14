@@ -79,7 +79,12 @@ jobs:
       # (docs/site/src/content/docs/templates/gallery.mdx) — the copy-paste a
       # prospect runs first. AUTH_ENABLED=false only so the probe needs no API
       # key; nothing about font resolution depends on it.
+      # `always()` on purpose. When the probe step above fails, the renders are
+      # the most useful thing this job can produce — they show what a customer
+      # actually gets. The job still reports failure; it just reports it with
+      # evidence attached instead of stopping at the first red step.
       - name: Render the documented gallery examples through the running service
+        if: always()
         run: |
           set -euo pipefail
           docker run -d --name og-probe -p 3000:3000 -e AUTH_ENABLED=false og-engine:probe
@@ -152,6 +157,7 @@ jobs:
       # one channel a reviewer without Actions-artifact access can read. The
       # glyph probe tile gets the same treatment.
       - name: Compose a compact evidence strip
+        if: always()
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD/out:/out" og-engine:probe bun -e '

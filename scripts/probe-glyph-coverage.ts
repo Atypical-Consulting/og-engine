@@ -36,14 +36,38 @@ interface Probe {
   /** Required = the probe fails if this codepoint has no glyph or draws tofu. */
   required: boolean;
   where: string;
+  /**
+   * A family that does cover this codepoint, named explicitly. Separates
+   * "the renderer cannot rasterize this font" from "the renderer will not fall
+   * back to it" — two diagnoses with opposite fixes.
+   */
+  coveringFamily?: string;
 }
 
 const PROBES: Probe[] = [
-  { cp: 0x1f4c5, label: '📅 U+1F4C5', required: true, where: 'event template date row' },
-  { cp: 0x1f4cd, label: '📍 U+1F4CD', required: true, where: 'event template location row' },
-  { cp: 0x2605, label: '★ U+2605', required: true, where: 'event.ts speaker, github-repo.ts stars' },
-  { cp: 0x2713, label: '✓ U+2713', required: true, where: 'pricing template feature list' },
-  { cp: 0x0041, label: 'A U+0041', required: true, where: 'control — must always work' },
+  {
+    cp: 0x1f4c5,
+    label: '📅 U+1F4C5',
+    required: true,
+    where: 'event template date row',
+    coveringFamily: '"Noto Color Emoji"',
+  },
+  {
+    cp: 0x1f4cd,
+    label: '📍 U+1F4CD',
+    required: true,
+    where: 'event template location row',
+    coveringFamily: '"Noto Color Emoji"',
+  },
+  {
+    cp: 0x2605,
+    label: '★ U+2605',
+    required: true,
+    where: 'event.ts speaker, github-repo.ts stars',
+    coveringFamily: 'Inter',
+  },
+  { cp: 0x2713, label: '✓ U+2713', required: true, where: 'pricing template feature list', coveringFamily: 'Outfit' },
+  { cp: 0x0041, label: 'A U+0041', required: true, where: 'control — must always work', coveringFamily: 'Outfit' },
   { cp: TOFU_CONTROL, label: '▯ U+F0000', required: false, where: 'control — must never work' },
 ];
 
@@ -80,51 +104,102 @@ async function main() {
   const control = renderGlyph(TOFU_CONTROL, family);
   console.log(`tofu control U+F0000 → ink=${control.ink} hash=${control.hash}\n`);
 
+  const verdictOf = (r: { ink: number; hash: string }) =>
+    r.hash === control.hash ? 'TOFU' : r.ink > 0 ? 'GLYPH' : 'BLANK';
+
   const rows: string[] = [];
   let failures = 0;
+  let fallbackWorks = 0;
+  let directWorks = 0;
+
+  console.log(
+    `${'codepoint'.padEnd(12)} | coverage | ${'default'.padEnd(5)} | ${'list'.padEnd(5)} | ${'direct'.padEnd(6)} | where`,
+  );
 
   for (const probe of PROBES) {
     const covering = await filesCoveringCodepoint(FONTS_DIR, probe.cp);
-    const { ink, hash } = renderGlyph(probe.cp, family);
-    const isTofu = hash === control.hash;
-    const drawn = ink > 0 && !isTofu;
 
-    const verdict = drawn ? 'GLYPH' : isTofu ? 'TOFU' : 'BLANK';
+    // Three ways of asking for the same glyph:
+    //   default — the family a caller gets today (fallback must do the work)
+    //   list    — CSS-style family list naming the covering family second
+    //   direct  — the covering family named on its own
+    const asDefault = verdictOf(renderGlyph(probe.cp, family));
+    const asList = probe.coveringFamily
+      ? verdictOf(renderGlyph(probe.cp, `${family}, ${probe.coveringFamily}`))
+      : '-';
+    const asDirect = probe.coveringFamily ? verdictOf(renderGlyph(probe.cp, probe.coveringFamily)) : '-';
+
     rows.push(
-      `${probe.label.padEnd(12)} | ${String(covering.length).padStart(3)}/${totalFiles} files | ink=${String(ink).padStart(5)} | ${verdict.padEnd(5)} | ${probe.where}`,
+      `${probe.label.padEnd(12)} | ${String(covering.length).padStart(3)}/${String(totalFiles).padEnd(4)} | ${asDefault.padEnd(5)} | ${asList.padEnd(5)} | ${asDirect.padEnd(6)} | ${probe.where}`,
     );
 
     if (covering.length > 0 && covering.length <= 6) {
       rows.push(`${''.padEnd(12)} |   covered by: ${covering.map((p) => p.split('/').pop()).join(', ')}`);
     }
 
-    if (probe.required && !drawn) failures++;
-    if (!probe.required && drawn) {
+    if (probe.required) {
+      if (asDefault !== 'GLYPH') failures++;
+      if (asList === 'GLYPH') fallbackWorks++;
+      if (asDirect === 'GLYPH') directWorks++;
+    }
+    if (!probe.required && asDefault === 'GLYPH') {
       rows.push(`${''.padEnd(12)} |   WARNING: control codepoint drew a glyph — tofu detection is unreliable here`);
     }
   }
 
   console.log(rows.join('\n'));
 
-  // Visual artifact: the same glyphs drawn large, so a human can confirm by eye.
-  const canvas = createCanvas(1200, 300);
+  // The diagnosis, not just the symptom. "Cannot rasterize this font" and
+  // "will not fall back to it" look identical in the `default` column and have
+  // opposite fixes, so say which one the numbers actually support.
+  console.log('\n--- diagnosis ---');
+  console.log(`required codepoints that fail under the default family : ${failures}`);
+  console.log(`...of which a CSS-style family list fixes              : ${fallbackWorks}`);
+  console.log(`...of which naming the covering family directly fixes  : ${directWorks}`);
+
+  // Visual artifact: the same string drawn three ways, so the difference
+  // between "no glyph anywhere" and "glyph exists, renderer won't reach it" is
+  // visible rather than inferred.
+  const SAMPLE = '📅 📍 ★ ✓ A \u{F0000}';
+  const modes: [string, string][] = [
+    [`default — "${family}"`, family],
+    [`family list — "${family}, Noto Color Emoji, Inter"`, `${family}, "Noto Color Emoji", Inter`],
+    ['direct — "Noto Color Emoji"', '"Noto Color Emoji"'],
+  ];
+
+  const canvas = createCanvas(1200, 150 + modes.length * 150);
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = '#0b0f19';
-  ctx.fillRect(0, 0, 1200, 300);
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = '#ffffff';
   ctx.font = `28px ${family}`;
-  ctx.fillText('Glyph probe — rendered inside this image', 40, 60);
-  ctx.font = `90px ${family}`;
-  ctx.fillText('📅 📍 ★ ✓ A \u{F0000}', 40, 180);
-  ctx.font = `20px ${family}`;
+  ctx.fillText('Glyph probe — rendered inside this image', 40, 56);
+  ctx.font = `18px ${family}`;
   ctx.fillStyle = 'rgba(255,255,255,0.6)';
-  ctx.fillText('expected: calendar, pin, star, check, A, then one tofu/blank', 40, 240);
+  ctx.fillText('expected per row: calendar, pin, star, check, A, then one tofu/blank', 40, 86);
+
+  let y = 150;
+  for (const [caption, fontSpec] of modes) {
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.font = `18px ${family}`;
+    ctx.fillText(caption, 40, y);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `80px ${fontSpec}`;
+    ctx.fillText(SAMPLE, 40, y + 80);
+    y += 150;
+  }
 
   await writeFile(OUT_PATH, canvas.toBuffer('image/png'));
   console.log(`\nwrote ${OUT_PATH}`);
 
   if (failures > 0) {
-    console.error(`\nFAIL: ${failures} required codepoint(s) have no usable glyph.`);
+    console.error(`\nFAIL: ${failures} required codepoint(s) have no usable glyph under the default family.`);
+    if (directWorks > 0) {
+      console.error(
+        'The glyphs EXIST in the registered collection and rasterize when their family is named ' +
+          'directly, so this is a font-fallback failure, not a rasterization failure.',
+      );
+    }
     process.exit(1);
   }
   console.log('\nPASS: every required codepoint rasterized to a real glyph.');
