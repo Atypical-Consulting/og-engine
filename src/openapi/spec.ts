@@ -338,12 +338,11 @@ export function createOpenApiSpec() {
       schemas: {
         RenderRequest: {
           type: 'object',
-          required: ['title'],
+          required: ['format', 'title'],
           properties: {
             format: {
               type: 'string',
               enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'],
-              default: 'og',
               description: 'Output image format/dimensions',
             },
             template: {
@@ -398,9 +397,9 @@ export function createOpenApiSpec() {
         },
         ValidateRequest: {
           type: 'object',
-          required: ['title'],
+          required: ['format', 'title'],
           properties: {
-            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'], default: 'og' },
+            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'] },
             title: { type: 'string' },
             description: { type: 'string' },
             font: { type: 'string', default: 'Outfit' },
