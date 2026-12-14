@@ -1,6 +1,6 @@
 ---
 title: "Multilingual OG Images: CJK, Arabic, and Mixed Scripts"
-description: Most OG image generators break on CJK and Arabic text. OG Engine handles bidirectional text, grapheme clusters, and mixed scripts natively. Emoji glyphs are not rendered.
+description: Most OG image generators break on CJK and Arabic. OG Engine segments CJK with ICU and leaves Arabic shaping to Skia. Emoji are measured correctly but not drawn.
 head:
   - tag: script
     attrs:
@@ -10,7 +10,7 @@ head:
         "@context": "https://schema.org",
         "@type": "Article",
         "headline": "Multilingual OG Images: CJK, Arabic, and Mixed Scripts",
-        "description": "Most OG image generators break on CJK and Arabic text. OG Engine handles bidirectional text, grapheme clusters, and mixed scripts natively. Emoji glyphs are not rendered.",
+        "description": "Most OG image generators break on CJK and Arabic. OG Engine segments CJK with ICU and leaves Arabic shaping to Skia. Emoji are measured correctly but not drawn.",
         "author": {
           "@type": "Organization",
           "name": "OG Engine",
@@ -55,7 +55,7 @@ CJK text doesn't use spaces between words. Line breaking follows specific rules:
 - **Cannot break** after opening punctuation like `(`, `「`
 - **Mixed text** (CJK + Latin) requires break opportunities at script boundaries
 
-OG Engine ships with **Noto Sans JP** pre-loaded, covering all CJK Unified Ideographs, Hiragana, and Katakana.
+Three CJK faces are pre-loaded: **Noto Sans JP** (Japanese), **Noto Sans SC** (Simplified Chinese) and **Noto Sans KR** (Korean). Pick the one that matches your content — Han glyphs differ in shape between the Japanese, Chinese and Korean regional forms, and each face draws its own.
 
 ### Example
 
@@ -91,7 +91,7 @@ OG Engine ships with **Noto Sans Arabic** pre-loaded.
 {
   "format": "og",
   "title": "إنشاء صور OG بدون متصفح",
-  "description": "محرك تخطيط النص بدون Chrome — 2 مللي ثانية لكل صورة",
+  "description": "محرك تخطيط النص بدون Chrome",
   "style": { "font": "Noto Sans Arabic" }
 }
 ```
@@ -119,18 +119,18 @@ Real-world titles mix scripts: "新機能: OG Engine v0.2 リリース" contains
 
 ## Pre-Loaded Fonts
 
-OG Engine ships with 8 font families covering major script systems:
+OG Engine registers **53 font families** at boot — [`registerFonts()`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/fonts.ts) walks the curated catalogue, and `curl -s https://og-engine.com/health | jq '.fonts | length'` returns `53` against the deployed build.
+
+Four of those 53 cover a script other than Latin. For CJK or Arabic text, pass one of these four in `style.font`:
 
 | Font | Scripts | Use Case |
 |---|---|---|
-| Outfit | Latin | Default, modern geometric |
-| Inter | Latin | Technical, neutral |
 | Noto Sans JP | Latin + CJK | Japanese content |
+| Noto Sans SC | Latin + CJK | Simplified Chinese content |
+| Noto Sans KR | Latin + CJK | Korean content |
 | Noto Sans Arabic | Latin + Arabic | Arabic content |
-| Playfair Display | Latin | Editorial, elegant |
-| Sora | Latin | Friendly, rounded |
-| Space Grotesk | Latin | Developer-focused |
-| JetBrains Mono | Latin | Code, monospace |
+
+The default is **Outfit**, which is Latin-only — an omitted `style.font` is not a safe default for multilingual input. None of the 53 is an emoji face, which is the limitation described above. The full catalogue, with weights and live previews, is on [Available Fonts](/fonts/available-fonts/).
 
 ## Try It
 
