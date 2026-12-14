@@ -1,0 +1,227 @@
+---
+title: "OG Engine vs HTML/CSS to Image: what you pay per thousand images"
+description: HTML/CSS to Image renders arbitrary HTML in headless Chrome and hosts the result on a CDN. OG Engine renders fixed templates with no browser and hands you the bytes. The trade is design freedom against unit cost.
+---
+
+**Short answer: if your images need arbitrary HTML and CSS, HTML/CSS to Image is the right tool and
+OG Engine cannot replace it. If your images are social cards built from a title, a description and a
+tag, you are paying a headless-Chrome price for a job that does not need a browser — and the gap at
+the entry tier is roughly €1 per thousand images against $14 per thousand.**
+
+This page is written by the team behind OG Engine. Every claim about HTML/CSS to Image is linked to
+the HCTI page it was read from, with the date.
+
+## What HTML/CSS to Image is better at, and some of it we simply cannot do
+
+**Arbitrary HTML and CSS.** HCTI's create-image endpoint takes an `html` parameter — *"an HTML
+snippet or an entire webpage"* — plus `css`.
+([docs.htmlcsstoimage.com](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), read
+2026-10-01.) That is unlimited design freedom. OG Engine takes a named template and a bounded style
+object: accent colour, layout (`left`/`center`/`bottom`), font, title size, description size,
+gradient, overlay opacity. If your card needs a bespoke layout that is not one of our templates, we
+are the wrong answer and no pricing table changes that.
+
+**The image is hosted for you.** HCTI returns a permanent URL — *"This URL is permanent for as long
+as your account is active. It's automatically cached and optimized by Cloudflare's global content
+delivery network."* ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), read
+2026-10-01.) You put that URL in a meta tag and you are done. OG Engine hands you PNG bytes; where
+they live afterwards is your problem.
+
+**More than one job.** URL screenshots, HTML-to-PDF, URL-to-PDF, a visual template editor, batch
+creation of up to 25 images per request, scoped API keys with per-operation permissions
+(`images:create`), and an MCP server. ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/)
+and [htmlcsstoimage.com/pricing](https://htmlcsstoimage.com/pricing), read 2026-10-01.) OG Engine
+does social and share images, and that is the entire product.
+
+Three capabilities there we do not have at all: **URL screenshots, a visual template editor, and
+scoped API keys.** Stated plainly so you do not discover them after switching.
+
+## The architecture difference, and why it shows up on the invoice
+
+HCTI's own pricing page describes its HTML/CSS Images feature as rendering *"HTML and CSS as images
+using a modern headless Chrome browser."*
+([htmlcsstoimage.com/pricing](https://htmlcsstoimage.com/pricing), read 2026-10-01.) That is the
+honest and correct way to build a product that accepts arbitrary HTML: to lay out arbitrary CSS you
+need a CSS engine, and the only production-grade CSS engines are browsers.
+
+OG Engine does not accept arbitrary HTML, so it does not need a browser. Text is measured with a
+Unicode segmentation engine and composited straight onto a server-side Canvas — no browser process,
+no DOM, no paint cycle, no cold start.
+
+On our own reproducible benchmark the full pipeline is **21.57ms P50** for a baseline 1200×630 card
+(Apple M2, 24 GB, macOS), of which PNG encoding is about 21ms — the layout and compositing that
+replaces the browser engine takes **under 0.5ms**. Run `bun run bench:full` and measure it on your
+own hardware; the numbers and the harness are both on [the benchmarks page](/benchmarks/).
+
+**We have not benchmarked HCTI and we are not going to publish a number for it.** We do not have an
+account on their service, so any latency figure we quoted would be invented. The architectural point
+stands without one: a browser has to start, lay out and paint; we do not.
+
+## Price, as each vendor publishes it
+
+Two currencies. **We are not applying an exchange rate** — any rate we chose would be a number you
+could not verify, and the shape of the two ladders is the point rather than a converted total.
+
+**HTML/CSS to Image** ([pricing](https://htmlcsstoimage.com/pricing), read 2026-10-01). Each paid
+plan lists several monthly volumes; the figure shown is the plan's price at the lowest volume listed
+on that page.
+
+| Plan | Price | Volume at that price |
+|---|---|---|
+| Free | $0 | 50 images/month, no credit card |
+| Basic | **$14/month** | 1,000 images/month (3,000 and 10,000 also offered) |
+| Pro | **$149/month** | 30,000 images/month (65,000 and 100,000 also offered) |
+| Scale | **$749/month** | 200,000 images/month (up to 1,000,000 also offered) |
+
+**OG Engine** ([pricing](/pricing/)).
+
+| Plan | Price | Renders/month |
+|---|---|---|
+| Free | €0 | 500 |
+| Starter | **€10/month** | 10,000 |
+| Pro | **€39/month** | 50,000 |
+| Scale | €99/month | 200,000 — arranged with us rather than bought self-serve |
+
+Unit cost at each vendor's entry paid tier, in that vendor's own currency — this is division, not a
+measurement:
+
+| | Entry paid tier | Per 1,000 images |
+|---|---|---|
+| OG Engine Starter | €10 / 10,000 | **€1.00** |
+| HCTI Basic | $14 / 1,000 | **$14.00** |
+| OG Engine Pro | €39 / 50,000 | **€0.78** |
+| HCTI Pro | $149 / 30,000 | **≈ $4.97** |
+
+The free tiers differ by an order of magnitude too: 500 renders a month against 50. Both are enough
+to evaluate; only one is enough to run a small site on indefinitely.
+
+A browser costs real money to run — CPU, memory, and a process lifecycle per render. That cost is in
+the price, and it should be. The question this page is asking is whether your images need it.
+
+## Capability table
+
+| | HTML/CSS to Image | OG Engine |
+|---|---|---|
+| Input | Arbitrary `html` + `css` ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | Named template + bounded style object |
+| Rendering engine | *"a modern headless Chrome browser"* ([pricing](https://htmlcsstoimage.com/pricing), 2026-10-01) | Server-side Canvas, no browser |
+| Response | JSON with a permanent hosted URL, CDN-cached ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | **The image bytes, in the response body** |
+| Auth | HTTP Basic — `api_id` as username, `api_key` as password ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | `Authorization: Bearer <key>` |
+| Scoped keys | **Yes** — per-operation permissions such as `images:create` ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | **No.** One key, one plan. |
+| Output formats | jpg, png, webp, pdf ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | png, webp, pdf |
+| Batch | Up to 25 per request ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | Batch endpoint available |
+| URL screenshots | **Yes** ([pricing](https://htmlcsstoimage.com/pricing), 2026-10-01) | **No.** |
+| Visual template editor | **Yes** ([pricing](https://htmlcsstoimage.com/pricing), 2026-10-01) | **No.** Templates are named presets plus `custom:<name>`. |
+| Fonts | Whatever your CSS loads | **53 font families bundled**, including Noto Sans JP / SC / KR and Noto Sans Arabic — verified from the server's own startup log |
+| Preset sizes | `width`/`height` query params, max 5000 ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | Named formats: `og` 1200×630, `twitter` 1200×675, `square` 1080×1080, `linkedin` 1200×627, `story` 1080×1920, `readme` 1280×640 |
+| Self-hosting | Not offered | **Yes** — see the self-hosting docs |
+
+## The two calls, side by side
+
+HCTI's documented shape — `POST https://hcti.io/v1/image`, HTTP Basic, `html` and `css`
+([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), read 2026-10-01) — returns
+JSON containing the hosted URL, so you make one request to create and the browser makes a second to
+fetch:
+
+```sh
+# HTML/CSS to Image — shape per its public docs; we have no account and did not run this.
+curl -s -u "$HCTI_API_ID:$HCTI_API_KEY" \
+  -X POST https://hcti.io/v1/image \
+  -d 'html=<div class="card"><h1>Ship faster</h1></div>' \
+  -d 'css=.card{width:1200px;height:630px;display:flex;align-items:center}'
+# -> {"url": "https://hcti.io/v1/image/<id>"}
+```
+
+OG Engine returns the finished PNG in the response body. One request, no hosted intermediate:
+
+```sh
+curl -s -X POST https://og-engine.com/render \
+  -H "Authorization: Bearer $OG_ENGINE_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "format": "og",
+        "template": "default",
+        "title": "Ship faster with tested samples",
+        "description": "Rendered server-side, no browser involved.",
+        "tag": "GUIDE"
+      }' \
+  -o card.png -D -
+```
+
+Executed on 2026-10-01. Response: `HTTP 200`, `Content-Type: image/png`, an **83,459-byte PNG**,
+`1200 x 630, 8-bit/color RGBA, non-interlaced` per `file(1)`. The response also carries
+`X-Render-Time-Ms` and `X-Cache`, so you can see what each call cost without instrumenting anything:
+
+```
+Content-Type: image/png
+X-Render-Time-Ms: 560.31
+X-Cache: miss
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 99
+```
+
+Repeat the identical request and the cache answers it:
+
+```
+X-Cache: hit
+```
+
+That repeat returned in **10.6ms wall-clock** on our machine. Identical requests are free in time
+and in quota behaviour — which matters more than any single render number, because most sites
+re-request the same card far more often than they create a new one.
+
+One disclosure on the numbers above: they come from a **development-mode local run**, not from a
+tuned deployment, and `X-Render-Time-Ms: 560` is much slower than the 21.57ms the benchmark harness
+measures on the same class of hardware — a dev server with hot-reload and a cold font cache is not a
+benchmark and we are not presenting it as one. [The benchmarks page](/benchmarks/) is the number to
+plan capacity against; the headers above are there to show you the mechanism.
+
+## Styling you can actually reach
+
+Since the trade is design freedom, here is the real surface rather than a vague "customisable":
+
+```json
+{
+  "format": "og",
+  "template": "default",
+  "title": "Required. One line minimum.",
+  "description": "Optional.",
+  "author": "Optional.",
+  "tag": "Optional.",
+  "style": {
+    "accent": "#38ef7d",
+    "layout": "left",
+    "font": "Outfit",
+    "titleSize": 48,
+    "descSize": 22,
+    "gradient": "void",
+    "overlayOpacity": 0.65,
+    "autoFit": false
+  },
+  "output": { "format": "png", "quality": 90 }
+}
+```
+
+`layout` is one of `left`, `center`, `bottom`. `titleSize` accepts 28–72, `descSize` 14–32,
+`overlayOpacity` 0.2–0.9. `font` must be one of the 53 bundled families. Requests outside those
+bounds are rejected with a validation error naming the field — the API will not silently clamp your
+value and hand you a card you did not design.
+
+That is the whole budget. If it fits your cards, the per-thousand difference above is free money. If
+it does not, HCTI's `html` parameter is why it exists.
+
+## So which one
+
+Stay on **HTML/CSS to Image** if your images need arbitrary HTML/CSS, if you want the image hosted
+and CDN-cached for you, if you need URL screenshots or the visual editor, or if you need scoped API
+keys.
+
+Try **OG Engine** if your images are social and share cards from structured fields, if you want the
+bytes rather than a URL on someone else's CDN, if you need the per-thousand cost to be nearer €1
+than $14, or if you need to self-host.
+
+Related: if you are weighing running a browser yourself rather than renting one, that is a different
+comparison — [OG Engine vs Puppeteer](/compare/puppeteer/).
+
+**Next step:** [get a free API key](/quick-start/). 500 renders a month, free forever, no credit
+card — enough to render your real cards and compare them side by side before you decide anything. If
+you then want more volume, [the pricing page](/pricing/) has the tiers.
