@@ -206,14 +206,27 @@ for format in $FORMATS; do
     read -r ok failed bytes elapsed <<<"$(rung "$format" "$n")"
 
     oom=false
+    mem_readable=true
     if alive; then
       sleep "$RUNG_SETTLE_S"
-      read -r rss hwm _ <<<"$(read_mem)"
+      if mem="$(read_mem)"; then
+        read -r rss hwm _ <<<"$mem"
+      else
+        # Alive, but /proc could not be read: under enough memory pressure the
+        # container cannot fork the `sh` this needs. That is a real and distinct
+        # outcome — the server is up and serving nothing — and reporting it as
+        # "0 MB" would publish a measurement that was never taken.
+        rss=0
+        hwm=0
+        mem_readable=false
+        say "::warning::$LABEL/$format: alive at $n in flight but /proc was unreadable"
+      fi
     else
       # The container is gone, so there is nothing left to read. Report the
       # kill as the rung's result instead of failing on a dead `docker exec`
       # several lines later.
       oom="$(docker inspect -f '{{.State.OOMKilled}}' "$CONTAINER" 2>/dev/null || printf 'unknown')"
+      mem_readable=false
       rss=0
       hwm=0
       say "::warning::$LABEL/$format: the server died at $n in flight (OOMKilled=$oom)"
@@ -231,14 +244,16 @@ for format in $FORMATS; do
       --argjson n "$n" --argjson ok "$ok" --argjson failed "$failed" \
       --argjson bytes "$bytes" --argjson elapsed_ms "$elapsed" \
       --argjson rss_kb "$rss" --argjson hwm_kb "$hwm" \
+      --argjson mem_readable "$mem_readable" \
       '{
          format: $format, concurrency: $n, ok: $ok, failed: $failed,
          died: ($oom != "false"), oom_killed: ($oom == "true"),
+         mem_readable: $mem_readable,
          bytes: $bytes,
          mean_bytes: (if $ok > 0 then ($bytes / $ok | round) else 0 end),
          elapsed_ms: $elapsed_ms,
-         rss_mb: ($rss_kb / 1024 * 10 | round / 10),
-         peak_mb: ($hwm_kb / 1024 * 10 | round / 10)
+         rss_mb: (if $mem_readable then ($rss_kb / 1024 * 10 | round / 10) else null end),
+         peak_mb: (if $mem_readable then ($hwm_kb / 1024 * 10 | round / 10) else null end)
        }' >> "$WORK/rungs.ndjson"
 
     if [ "$failed" -ne 0 ] || [ "$oom" != "false" ]; then
