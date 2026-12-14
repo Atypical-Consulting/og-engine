@@ -5,7 +5,7 @@ description: Use the free /validate endpoint to check if text fits a layout befo
 
 import PlaygroundContextual from '../../../components/PlaygroundContextual';
 
-The `/validate` endpoint runs Pretext's text measurement and line-breaking logic without drawing anything to a canvas. It tells you exactly how many lines your text will occupy, and whether it overflows the available space. Validation is **free**, **unlimited**, and **not metered** against your plan's render quota.
+The `/validate` endpoint runs the same text measurement and line-breaking pass as a render, without drawing anything to a canvas. It tells you exactly how many lines your text will occupy, and whether it overflows the available space. Validation is **free** and **not metered** against your plan's render quota. Like the render endpoints it is rate limited to 100 requests per minute per IP.
 
 ## Why Validate First
 
