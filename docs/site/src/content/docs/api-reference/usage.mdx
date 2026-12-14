@@ -56,7 +56,9 @@ curl https://og-engine.com/usage \
 | `quota.periodStart` | string | ISO 8601 timestamp of when the current quota period **began** |
 | `usage.total` | number | Total recorded renders in your history |
 | `usage.byEndpoint` | object | Render counts keyed by endpoint path |
-| `usage.byFormat` | object | Render counts keyed by output format |
+| `usage.byFormat` | object | Render counts keyed by **card** format (`og`, `twitter`, `square`, ...), not by output file type |
+
+`usage.byFormat` counts one entry per request, so a `/render/batch` request contributes a single entry — keyed by the card format its items shared, or `mixed` when they differ.
 
 `quota.periodStart` is the start of the current period, not a reset time — it is stamped when the counter resets. The response does not carry a reset timestamp. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:00 UTC.
 
