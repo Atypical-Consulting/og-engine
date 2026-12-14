@@ -14,6 +14,7 @@
     "format:check": "biome format src/ tests/",
     "type-check": "tsc --noEmit",
     "bench": "bun run benchmarks/run.ts",
+    "bench:memory": "bun run benchmarks/memory.ts",
     "fonts:download": "bun run scripts/download-fonts.ts",
     "fonts:refresh-catalog": "bun run scripts/refresh-google-fonts.ts",
     "banners": "bun run scripts/generate-readme-banners.ts",

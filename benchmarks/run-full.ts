@@ -1,5 +1,6 @@
 import { runOgBenchmarks } from './run';
 import { runPuppeteerBaseline } from './puppeteer-baseline';
+import { runMemoryBenchmarks } from './memory';
 import { writeJsonReport, writeMarkdownReport } from './report';
 import { getMachineInfo } from './machine-info';
 
@@ -23,10 +24,16 @@ console.log('── Puppeteer Baseline ──');
 const puppeteerResults = await runPuppeteerBaseline();
 console.log('');
 
-// Phase 3: Reports
+// Phase 3: Memory. Runs last because it spawns its own child processes and
+// launches its own browser, and should not contend with the latency phases.
+console.log('── Memory ──');
+const memoryResults = await runMemoryBenchmarks();
+console.log('');
+
+// Phase 4: Reports
 console.log('── Generating Reports ──');
-const jsonPath = await writeJsonReport(machine, ogResults, puppeteerResults);
-const mdPath = await writeMarkdownReport(machine, ogResults, puppeteerResults);
+const jsonPath = await writeJsonReport(machine, ogResults, puppeteerResults, memoryResults);
+const mdPath = await writeMarkdownReport(machine, ogResults, puppeteerResults, memoryResults);
 console.log(`  JSON: ${jsonPath}`);
 console.log(`  Markdown: ${mdPath}`);
 console.log('');

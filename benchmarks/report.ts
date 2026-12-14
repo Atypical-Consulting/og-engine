@@ -3,7 +3,9 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import type { ScenarioResult } from './run';
 import type { PuppeteerResult } from './puppeteer-baseline';
+import type { MemoryResult } from './memory';
 import type { MachineInfo } from './machine-info';
+import { MB, formatMb } from './rss';
 import { formatMs } from './stats';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -17,6 +19,7 @@ export async function writeJsonReport(
   machine: MachineInfo,
   ogResults: ScenarioResult[],
   puppeteerResults: PuppeteerResult[],
+  memoryResults: MemoryResult[] = [],
 ): Promise<string> {
   await mkdir(RESULTS_DIR, { recursive: true });
 
@@ -26,6 +29,7 @@ export async function writeJsonReport(
       ogEngine: { iterations: 1000, warmup: 50 },
       puppeteer: { warmIterations: 50, coldIterations: 10, warmup: 5 },
     },
+    memory: memoryResults,
     scenarios: Object.fromEntries(
       ogResults.map((r) => [
         r.scenario.slug,
@@ -53,6 +57,7 @@ export async function writeMarkdownReport(
   machine: MachineInfo,
   ogResults: ScenarioResult[],
   puppeteerResults: PuppeteerResult[],
+  memoryResults: MemoryResult[] = [],
 ): Promise<string> {
   await mkdir(RESULTS_DIR, { recursive: true });
 
@@ -78,6 +83,17 @@ export async function writeMarkdownReport(
   lines.push('- Puppeteer warm: 50 iterations, browser reused, 5 warmup');
   lines.push('- Puppeteer cold: 10 iterations, fresh browser per render');
   lines.push('- All times in milliseconds');
+  if (memoryResults.length > 0) {
+    lines.push(
+      '- Memory: resident set sampled with `ps` every 5ms from outside the measured process, so a blocked event loop cannot hide the peak',
+    );
+    lines.push(
+      '- Memory floor: median RSS over an 800ms idle window after warmup and a forced collection',
+    );
+    lines.push(
+      '- Memory per render: median over 20 single-render probes, each taking its own floor immediately beforehand',
+    );
+  }
   lines.push('');
 
   lines.push('## OG Engine Results');
@@ -122,6 +138,53 @@ export async function writeMarkdownReport(
       }
     }
 
+    lines.push('');
+  }
+
+  if (memoryResults.length > 0) {
+    lines.push('## Memory');
+    lines.push('');
+    lines.push(
+      '| Engine | Scenario | Floor (warm, idle) | Floor, largest single process | Per render (median) | Per render (max) | Sustained peak | Settled after batch | Processes at peak |',
+    );
+    lines.push('|---|---|---|---|---|---|---|---|---|');
+
+    for (const r of memoryResults) {
+      lines.push(
+        `| ${r.engine} | ${r.scenarioName} | **${formatMb(r.floorBytes)}** | ${formatMb(r.floorLargestProcessBytes)} | **${formatMb(r.perRenderBytes)}** | ${formatMb(r.perRenderMaxBytes)} | ${formatMb(r.sustainedPeakBytes)} | ${formatMb(r.settledBytes)} | ${r.peakProcessCount} |`,
+      );
+    }
+
+    lines.push('');
+    lines.push('Reading these figures:');
+    lines.push('');
+    lines.push(
+      '- **Floor** is the resident set with the engine loaded, warm, collected and idle — the fixed cost of being ready to serve. For both engines it dominates the per-render cost by two orders of magnitude. **Size a deployment from this column.**',
+    );
+    lines.push(
+      '- **Per render** is growth over the floor caused by exactly one render, measured one render at a time with a forced collection before each. Measuring it over a batch instead produces a collector backlog divided by a render count, which is not a per-render cost — an earlier version of this harness reported 451 MB per render for a 2.88 MB framebuffer that way.',
+    );
+    lines.push(
+      '- **Sustained peak** is where RSS actually goes when renders arrive flat out and the collector falls behind. It is not divisible by the render count, and it is the number that decides whether a container OOMs.',
+    );
+    lines.push(
+      "- **Processes at peak** above 1 means shared pages are counted once per process, so the floor is an upper bound on that engine's unique footprint. Chrome forks renderer, GPU and utility processes; og-engine does not. The **largest single process** column is the matching lower bound: the truth is between the two, and for a single-process engine they are the same number. Reported both ways rather than guessing at a correction, because the double counting runs in og-engine's favour and we would rather it be visible.",
+    );
+    lines.push(
+      '- **Settled after batch** against floor is the accumulation check. RSS is not expected to fall back exactly: an allocator that frees pages without returning them to the OS keeps RSS flat, and `@napi-rs/canvas` holds pixel buffers outside the JS heap where the collector cannot reach them.',
+    );
+
+    for (const r of memoryResults) {
+      lines.push('');
+      lines.push(
+        `*${r.engine} · ${r.scenarioName}: per-render figure is the median of ${r.probeCount} single-render probes against a ${(r.framebufferBytes / MB).toFixed(2)} MB RGBA framebuffer for the output dimensions; sustained peak is over ${r.sustainedRenders} renders. ${r.bytesOut.toLocaleString()} bytes of image output actually produced.*`,
+      );
+    }
+
+    lines.push('');
+    lines.push(
+      '**Not measured here:** concurrent HTTP request handling. This harness exercises the render path in-process, not the Hono server, its queueing, or its event-loop behaviour under real traffic. No concurrency figure on the site is sourced to this benchmark.',
+    );
     lines.push('');
   }
 
