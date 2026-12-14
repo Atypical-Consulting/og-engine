@@ -210,6 +210,17 @@ jobs:
 
           jq -r --argjson hard "$HARD_LIMIT" '
             def pct($v; $lim): (($v / $lim) * 1000 | round / 10 | tostring) + "%";
+            def mem($r; $lim): if $r.peak_mb == null then "unreadable"
+                               else "\($r.peak_mb) MB (\(pct($r.peak_mb; $lim)))" end;
+            # Three different things get called "failing" and they are not the
+            # same incident: the kernel killed it, it served some and dropped the
+            # rest, or it stayed up and served nothing at all until every client
+            # timed out. The last one is the worst for a machine that advertises
+            # no cold starts, because nothing restarts it.
+            def mode($r): if $r.oom_killed then "OOM killed"
+                          elif $r.died then "died"
+                          elif $r.ok == 0 then "wedged, 0 served in \($r.elapsed_ms) ms"
+                          else "shed \($r.failed)" end;
             "## Container concurrency probe — how many renders one machine serves at once",
             "",
             "The production image on `ubuntu-latest`, under a real cgroup cap with swap",
@@ -226,8 +237,8 @@ jobs:
               ($rows | map(select(.failed > 0 or .died)) | first) as $bad |
               "| `\($r.label)` | **\($r.machine_mb) MB** | `\($f.key)` " +
               "| **\($f.value.highest_fully_served)** " +
-              "| \(if $best then "\($best.peak_mb) MB (\(pct($best.peak_mb; $r.machine_mb)))" else "—" end) " +
-              "| \(if $bad then "\($bad.concurrency)\(if $bad.oom_killed then " — OOM killed" elif $bad.died then " — died" else " — shed" end)" else "not reached" end) " +
+              "| \(if $best then mem($best; $r.machine_mb) else "—" end) " +
+              "| \(if $bad then "\($bad.concurrency) — \(mode($bad))" else "not reached" end) " +
               "| \(if $f.value.highest_fully_served >= $hard then "covered" else "**under the limit**" end) |"),
             "",
             "A machine has to hold the largest format it serves, so the binding row for a",
@@ -250,10 +261,10 @@ jobs:
               (.rungs[] |
                 "| `\(.format)` | \(.concurrency) " +
                 "| \(if .failed == 0 then "\(.ok)/\(.concurrency)" else "**\(.ok)/\(.concurrency)**" end) " +
-                "| \(.peak_mb) MB (\(pct(.peak_mb; $r.machine_mb))) " +
+                "| \(mem(.; $r.machine_mb)) " +
                 "| \(.mean_bytes) " +
                 "| \(.elapsed_ms) ms " +
-                "| \(if .oom_killed then "**OOM killed**" elif .died then "**died**" else "alive" end) |"),
+                "| \(if .failed == 0 then "alive" else "**\(mode(.))**" end) |"),
               "",
               (.formats | to_entries[] |
                 "- **`\(.key)`** — warm floor \(.value.floor_mb) MB; fully served up to " +
