@@ -1,0 +1,28 @@
+name: Dependency submission
+
+# GitHub's dependency graph does not read bun.lock, so Dependabot alerts were matched against a
+# stale snapshot (deleted package-lock.json, April 2026 versions). This submits what the bun.lock
+# files actually resolve (syft, dev dependencies included) on every push to dev.
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: anchore/sbom-action@v0
+        env:
+          SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES: "true"
+        with:
+          path: .
+          dependency-snapshot: true
+          upload-artifact: false

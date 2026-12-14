@@ -167,10 +167,10 @@
 > En tant que développeur, je veux choisir entre PNG et WebP comme format de sortie, afin d'optimiser la taille des fichiers selon mes besoins.
 
 **Critères d'acceptation:**
-- Le champ `output.format` accepte "png" (défaut) et "webp"
+- Le champ `output.format` accepte "png" (défaut), "webp" et "pdf"
 - Le champ `output.quality` (1-100) s'applique au WebP
-- Le WebP est disponible à partir du plan Starter
-- Si un utilisateur free demande du WebP, retourner une erreur 402 `plan_required` avec un message d'upgrade
+- Les trois formats de sortie sont disponibles sur tous les plans, y compris Free, et coûtent un render chacun
+- Aucun format de sortie ne renvoie `plan_required` (amendé 2026-12-14, ATY-188)
 
 ---
 

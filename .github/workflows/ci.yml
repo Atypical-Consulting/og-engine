@@ -6,6 +6,30 @@ on:
   pull_request:
     branches: [main, dev]
 
+# One run per ref at a time. A push to `dev` is a production deploy, and
+# fly.toml pins og-engine to a single machine (`min_machines_running = 1`)
+# mounting a single volume (`og_engine_data`) — a Fly volume attaches to one
+# machine at a time. Two merges in quick succession therefore used to run two
+# `flyctl volumes snapshots create` calls and two `flyctl deploy` calls against
+# that one machine and that one volume, with nothing serializing them (ATY-307).
+#
+# cancel-in-progress is FALSE for `push` on purpose — do not "optimize" it to
+# true. The deploy job snapshots the data volume and only then deploys, because
+# the release converges the schema on a volume the image does not own. Cancelling
+# a run that is already in that sequence lands it between the snapshot and the
+# deploy, or part-way through the image release: a restore point taken for a
+# deploy that never happened, or a half-released machine. Queueing is strictly
+# cheaper than either. The ref is in the group key, so `main` and `dev` queue
+# independently.
+#
+# Only pull_request runs are cancellable. Those refs (`refs/pull/N/merge`) never
+# satisfy the `github.ref == 'refs/heads/dev' && github.event_name == 'push'`
+# gate on deploy or publish-sdk, so a cancelled PR run can only ever abort
+# lint/type-check/test, docs and the Trivy scan — none of which touch Fly.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     name: Lint, Type-check & Test
@@ -34,6 +58,29 @@ jobs:
         run: bun run test
         env:
           AUTH_ENABLED: "false"
+
+  docs:
+    name: Build docs site
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs/site
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # `build` is `astro build && bun run check:claims`. The guard walks
+      # dist/**/*.html and fails on any benchmark claim that is not traceable to
+      # src/content/docs/benchmarks.mdx — see scripts/check-benchmark-claims.ts.
+      - name: Build + benchmark-claim guard
+        run: bun run build
 
   publish-sdk:
     name: Publish SDK to GitHub Packages
@@ -145,7 +192,300 @@ jobs:
 
       - uses: superfly/flyctl-actions/setup-flyctl@master
 
-      - name: Deploy to Fly.io
-        run: flyctl deploy --remote-only
+      # The DB lives on a mounted volume, so a release that converges the schema
+      # rewrites data the image does not own. Snapshot before the new machine can
+      # boot against it. This blocks the deploy on purpose: shipping a migration
+      # with no restore point is the one failure we cannot walk back.
+      - name: Snapshot data volume before deploy
+        run: |
+          set -euo pipefail
+          ids=$(flyctl volumes list -a og-engine --json \
+            | jq -r '.[] | select(.name == "og_engine_data") | .id')
+          if [ -z "$ids" ]; then
+            echo "::error::no og_engine_data volume found for app og-engine — refusing to deploy without a restore point"
+            exit 1
+          fi
+          for id in $ids; do
+            echo "Snapshotting volume $id"
+            flyctl volumes snapshots create "$id"
+          done
+          for id in $ids; do
+            echo "Snapshots now held for $id:"
+            flyctl volumes snapshots list "$id"
+          done
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+
+      # ERROR_LOG_TOKEN authenticates GET /admin/errors, the only way this team
+      # can read a production stack trace without Fly log access (ATY-123).
+      # Staged, not released on its own: the deploy below picks it up, so this
+      # costs no extra machine restart. The value is never echoed.
+      - name: Sync ERROR_LOG_TOKEN to Fly
+        run: |
+          set -euo pipefail
+          # The `secrets` context is not usable in a step `if:`, so guard here.
+          if [ -z "${ERROR_LOG_TOKEN:-}" ]; then
+            echo "::warning::ERROR_LOG_TOKEN repo secret is unset — GET /admin/errors will 500 until it is set"
+            exit 0
+          fi
+          printf '%s' "$ERROR_LOG_TOKEN" \
+            | flyctl secrets set ERROR_LOG_TOKEN=- --stage -a og-engine
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          ERROR_LOG_TOKEN: ${{ secrets.ERROR_LOG_TOKEN }}
+
+      # ADMIN_STATS_TOKEN is the read-only half of admin auth: it opens
+      # GET /admin/stats and nothing else (ATY-160). Without it the only bearer
+      # that reads funnel numbers also gates POST /admin/reset-free-quotas.
+      # Staged, not released on its own: the deploy below picks it up, so this
+      # costs no extra machine restart. The value is never echoed.
+      - name: Sync ADMIN_STATS_TOKEN to Fly
+        run: |
+          set -euo pipefail
+          # The `secrets` context is not usable in a step `if:`, so guard here.
+          if [ -z "${ADMIN_STATS_TOKEN:-}" ]; then
+            echo "::warning::ADMIN_STATS_TOKEN repo secret is unset — GET /admin/stats stays closed to the read-only token and still requires the destructive cron bearer"
+            exit 0
+          fi
+          printf '%s' "$ADMIN_STATS_TOKEN" \
+            | flyctl secrets set ADMIN_STATS_TOKEN=- --stage -a og-engine
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          ADMIN_STATS_TOKEN: ${{ secrets.ADMIN_STATS_TOKEN }}
+
+      # GIT_SHA is the only field in GET /health that maps the running app back
+      # to a commit — the Fly image ref answers "which deployment", not "which
+      # code". Without this build arg the Dockerfile's `ARG GIT_SHA=""` default
+      # wins and build.commit serves null, which is how PR #76 sat unverified
+      # for ten weeks (ATY-152). Passed through the env so the value is never
+      # interpolated into the shell command.
+      - name: Deploy to Fly.io
+        run: flyctl deploy --remote-only --build-arg GIT_SHA="$GIT_SHA"
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          GIT_SHA: ${{ github.sha }}
+
+      # Proves the sha actually landed in the image. A deploy that reports
+      # success while build.commit stays null is the exact failure this issue
+      # exists to close, so fail the job rather than discover it by curl later.
+      - name: Verify /health reports the deployed commit
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            commit=$(curl -fsS --max-time 10 https://og-engine.com/health | jq -r '.build.commit // empty') || commit=""
+            if [ "$commit" = "$GIT_SHA" ]; then
+              echo "GET /health build.commit == $GIT_SHA"
+              exit 0
+            fi
+            echo "attempt $attempt: build.commit=${commit:-null}, expected $GIT_SHA — retrying in 10s"
+            sleep 10
+          done
+          echo "::error::GET /health never reported build.commit=$GIT_SHA (last value: ${commit:-null})"
+          exit 1
+        env:
+          GIT_SHA: ${{ github.sha }}
+
+      # The sync step stages the value; the deploy above is what applies it. If
+      # that hand-off ever fails quietly, GET /admin/stats answers 401 to a
+      # *correct* token — indistinguishable from a wrong one, and the two causes
+      # have opposite fixes (fix the carrier vs. rotate the value).
+      #
+      # This step used to assert the name was in `flyctl secrets list`. That
+      # could not tell the two causes apart: the list reflects the secret
+      # *store*, staged values included, so it passed whenever the sync step
+      # exited 0 — and the sync step already fails the job under `set -e` when
+      # flyctl errors. A tautology with an error message that named a diagnosis
+      # it could not support (COO, ATY-136). The only instrument that proves the
+      # value reached the machines is the edge itself, and CI already holds the
+      # value, so it can run the probe with no human touching the credential.
+      #
+      # Both probes or neither. /admin/stats accepts ADMIN_CRON_SECRET too, so a
+      # 200 there proves *an* accepted token worked, not which one; only the 401
+      # on a cron-only route rules out "both secrets hold the same string".
+      # The negative probe is GET /admin/stripe-price-check, not
+      # POST /admin/reset-free-quotas: both gate on ['ADMIN_CRON_SECRET'] through
+      # the same helper with no per-route branching, so a 401 proves the same
+      # property — but if the split has collapsed, only one of them resets every
+      # free user's quota and purges every active session on the way to telling
+      # us so (src/api/admin.ts, ATY-136 amended step 5).
+      - name: Verify the admin token split on the running machines
+        run: |
+          set -euo pipefail
+          if [ -z "${ADMIN_STATS_TOKEN:-}" ]; then
+            echo "::notice::ADMIN_STATS_TOKEN repo secret is unset — nothing was staged, so there is nothing to verify"
+            exit 0
+          fi
+
+          # The token is passed through the env and never interpolated into a
+          # logged command line; only the status code is captured.
+          probe() {
+            curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+              -H "Authorization: Bearer $ADMIN_STATS_TOKEN" "https://og-engine.com$1"
+          }
+
+          # /health already confirmed this commit is serving, but a rolling
+          # machine can still answer from the previous env for a few seconds —
+          # and on that env the stats token is simply absent, so 401 is as
+          # transient here as a timeout. Every non-200 is therefore retried.
+          stats=""
+          for attempt in 1 2 3; do
+            stats=$(probe /admin/stats) || stats="000"
+            if [ "$stats" = "200" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "attempt $attempt/3: GET /admin/stats -> $stats — retrying in 10s"
+              sleep 10
+            else
+              echo "attempt $attempt/3: GET /admin/stats -> $stats — no attempts left"
+            fi
+          done
+          if [ "$stats" != "200" ]; then
+            # Three codes, three different fixes. Naming the wrong one costs a
+            # rotation that cannot help, or a carrier hunt for a network blip.
+            case "$stats" in
+              000)
+                echo "::error::GET /admin/stats never answered — curl failed to reach the edge on all 3 attempts. The split is unproven, not broken: re-run this job before touching either secret."
+                ;;
+              500)
+                echo "::error::GET /admin/stats answered 500. requireAdminBearer returns 500, not 401, when none of a route's accepted env vars is set (src/api/admin.ts), so neither ADMIN_STATS_TOKEN nor ADMIN_CRON_SECRET is present on the machines. That is an app-env fault, not a wrong value — do not rotate."
+                ;;
+              *)
+                echo "::error::GET /admin/stats answered $stats to the repo-secret token. The value staged cleanly and the deploy reported success, so the stage/deploy hand-off did not reach the machines — fix the carrier, do not rotate the value."
+                ;;
+            esac
+            exit 1
+          fi
+          echo "GET /admin/stats -> 200 with ADMIN_STATS_TOKEN."
+
+          # The 200 above proves the new env is live, so a 401 here is a real
+          # answer rather than a rolling artefact and needs no retry. The one
+          # thing still worth retrying is no answer at all: a transport blip
+          # must never be reported as "the split collapsed, rotate the token",
+          # which is the most expensive wrong diagnosis this step can emit.
+          split="000"
+          for attempt in 1 2 3; do
+            split=$(probe /admin/stripe-price-check) || split="000"
+            if [ "$split" != "000" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "attempt $attempt/3: GET /admin/stripe-price-check never answered — retrying in 10s"
+              sleep 10
+            fi
+          done
+          case "$split" in
+            401)
+              echo "GET /admin/stripe-price-check -> 401 with ADMIN_STATS_TOKEN: the split holds."
+              ;;
+            200)
+              echo "::error::GET /admin/stripe-price-check answered 200 to the stats token, expected 401. ADMIN_STATS_TOKEN and ADMIN_CRON_SECRET hold the same string: the read-only split has collapsed and the stats token carries the destructive cron authority. Rotate ADMIN_STATS_TOKEN to a fresh value — do not call /admin/reset-free-quotas to confirm."
+              exit 1
+              ;;
+            000)
+              echo "::error::GET /admin/stripe-price-check never answered on any of 3 attempts, so the split is unproven. This is not evidence of a collapse: do NOT rotate, re-run this job."
+              exit 1
+              ;;
+            *)
+              echo "::error::GET /admin/stripe-price-check answered $split to the stats token, expected 401. A 500 means ADMIN_CRON_SECRET itself is unset on the machines; any other code is unexpected. Either way the split is unproven rather than collapsed — investigate before rotating."
+              exit 1
+              ;;
+          esac
+        env:
+          ADMIN_STATS_TOKEN: ${{ secrets.ADMIN_STATS_TOKEN }}
+
+      # ERROR_LOG_TOKEN gets the same post-deploy assertion, for the same reason
+      # and with a different status-code map (ATY-178). The sync step above only
+      # stages the value; the deploy is what applies it. Nobody can read either
+      # value back — Actions secrets are write-only and `flyctl secrets list`
+      # prints digests — so "does the value CI stages equal the value the
+      # machines hold" is unanswerable by anyone except from inside CI, which
+      # already holds it. An unauthenticated 401 proves a value is *present*,
+      # never that it matches. This step is the only instrument that can tell.
+      #
+      # One probe, not two. /admin/stats needs a negative probe because
+      # requireAdminBearer accepts ADMIN_CRON_SECRET there too, so a 200 proves
+      # *an* accepted token worked and not which one. /admin/errors never calls
+      # that helper: it compares against ERROR_LOG_TOKEN inline and accepts
+      # exactly one credential (src/api/admin.ts), so a 200 is already
+      # unambiguous about which token opened it. The wrong-bearer behaviour is
+      # asserted four times in tests/api/errors.test.ts; a post-deploy probe
+      # that can only fail because of a code bug belongs there, not in a
+      # config-hand-off check.
+      #
+      # ?limit=1 because the handler clamps limit into [1, ERROR_LOG_MAX_ROWS]
+      # and defaults to 20. The body is discarded either way, but there is no
+      # reason to make production materialise twenty stack traces to serve a
+      # status code.
+      #
+      # NEVER echo the response body. This repo is public and Actions logs and
+      # artifacts are world-readable; a 200 returns the stored rows with
+      # `message` and `stack`, and redactSensitive strips only five known
+      # credential/email patterns — a customer name or a serialised request body
+      # inside an exception message is stored verbatim (COO policy, ATY-123).
+      # Status code to /dev/null, nothing else: no `cat`, no `set -x`, no
+      # artifact upload, not even while developing this step.
+      - name: Verify ERROR_LOG_TOKEN on the running machines
+        run: |
+          set -euo pipefail
+          if [ -z "${ERROR_LOG_TOKEN:-}" ]; then
+            echo "::notice::ERROR_LOG_TOKEN repo secret is unset — nothing was staged, so there is nothing to verify"
+            exit 0
+          fi
+
+          # The token is passed through the env and never interpolated into a
+          # logged command line. The body goes to /dev/null, so it never lands
+          # in a variable that something downstream could echo.
+          probe() {
+            curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+              -H "Authorization: Bearer $ERROR_LOG_TOKEN" "https://og-engine.com$1"
+          }
+
+          # /health already confirmed this commit is serving, but a rolling
+          # machine can still answer from the previous env for a few seconds,
+          # and on this route that artefact splits by cause: a previous env
+          # holding a *different* value answers 401, while one holding *no*
+          # value answers 500 — the route returns before any comparison when
+          # the var is empty. Neither is a finding, so the loop breaks only on
+          # 200 and no verdict is emitted until the attempts are exhausted.
+          # 401-then-200 is not hypothetical: it is the shape of the first
+          # deploy after a rotation (ATY-134).
+          status=""
+          for attempt in 1 2 3; do
+            status=$(probe "/admin/errors?limit=1") || status="000"
+            if [ "$status" = "200" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "attempt $attempt/3: GET /admin/errors -> $status — retrying in 10s"
+              sleep 10
+            else
+              echo "attempt $attempt/3: GET /admin/errors -> $status — no attempts left"
+            fi
+          done
+          if [ "$status" != "200" ]; then
+            # Four codes, four different fixes, and exactly one of them is a
+            # rotation. Naming the wrong one either rotates a working secret or
+            # sends someone carrier-hunting a network blip.
+            case "$status" in
+              000)
+                echo "::error::GET /admin/errors never answered — curl failed to reach the edge on all 3 attempts. The staged value is unproven, not broken: re-run this job. Do NOT rotate ERROR_LOG_TOKEN."
+                ;;
+              500)
+                echo "::error::GET /admin/errors answered 500 on all 3 attempts. The route returns 500 before comparing anything when ERROR_LOG_TOKEN is empty in the process env (src/api/admin.ts), so no value is present on the machines at all. Staging is additive and never unsets, so an ordinary deploy cannot cause this: look for an explicit 'flyctl secrets unset', or a machine or app provisioned before the secret existed (app recreate, disaster recovery, restored volume). App-env / carrier fault — do NOT rotate."
+                ;;
+              401)
+                echo "::error::GET /admin/errors answered 401 to the repo-secret token on all 3 attempts. A value IS present on the machines — an absent one returns 500 before any comparison — and it is not the one CI stages: the staged Actions secret and the machine value have DIVERGED. Rotate: set the ERROR_LOG_TOKEN Actions secret and the vault entry to one fresh string, then re-run dev (ATY-134)."
+                ;;
+              404)
+                echo "::error::GET /admin/errors answered 404 on all 3 attempts — the route is not deployed, so the running commit predates 8c448fa. Deploy the reader; do not touch either secret."
+                ;;
+              *)
+                echo "::error::GET /admin/errors answered $status on all 3 attempts, which this step has no diagnosis for. The staged value is unproven rather than wrong — investigate before rotating."
+                ;;
+            esac
+            exit 1
+          fi
+          echo "GET /admin/errors?limit=1 -> 200 with ERROR_LOG_TOKEN: the staged Actions secret matches the value on the machines."
+        env:
+          ERROR_LOG_TOKEN: ${{ secrets.ERROR_LOG_TOKEN }}

@@ -8,10 +8,13 @@ import {
   type Plan,
   type UserRecord,
 } from '../db';
+import { ensureCurrentFreePeriod } from '../db/quota';
+import { getRenderAudit, UNATTRIBUTED_FORMAT } from './render-audit';
 
 // Plan feature access per DECISIONS.md
+// Output formats are never gated: png, webp and pdf all cost one render on every
+// plan, including Free (ATY-188). Do not add `webp` back without a ruling.
 const FEATURE_GATES: Record<string, Plan[]> = {
-  webp: ['starter', 'pro', 'scale'],
   batch: ['pro', 'scale'],
   cdn: ['pro', 'scale'],
   custom_templates: ['scale'],
@@ -55,8 +58,20 @@ export function authMiddleware() {
       );
     }
 
-    const user = record.user_id ? findUserById(record.user_id) : null;
+    const stored = record.user_id ? findUserById(record.user_id) : null;
+    // Roll a free user into the current calendar month before judging their
+    // quota. The monthly reset cron failed six times and skipped a month
+    // (ATY-271); without this, that leaves capped free users capped forever.
+    // No-op for paid plans and inside the current period. See src/db/quota.ts.
+    const user = stored ? ensureCurrentFreePeriod(stored) : null;
 
+    // Known limitation (ATY-247): this is an "any room left?" check, not a
+    // "room for N renders?" check. It cannot be, because the request body is not
+    // parsed here and a batch's billable count is only known once the renders
+    // settle. A user at 49,999/50,000 sending a 50-item batch is therefore
+    // admitted and metered to 50,049 — the period can overshoot its limit by at
+    // most batch_max - 1 = 49 renders, once, and the next request is rejected.
+    // A pre-flight reservation would close that; see ATY-250.
     if (user && user.calls_used >= user.calls_limit) {
       return c.json(
         {
@@ -139,8 +154,39 @@ export function planGate(feature: string) {
 }
 
 /**
+ * How many renders this response owes the meter.
+ *
+ * We sell renders, not requests (PLAN_LIMITS in src/db/index.ts, pricing.mdx),
+ * so a /render/batch response that delivered 10 images costs 10 (ATY-247). The
+ * count comes from X-Batch-Count, which src/api/batch.ts sets to the number of
+ * *fulfilled* items — billing and the response header therefore come from one
+ * source, and a failed item is never billed. Single-render endpoints set no
+ * such header and cost 1.
+ *
+ * A present-but-unparseable header falls back to 1: under-metering is the bug
+ * this function exists to fix, so the fallback must not be 0.
+ */
+function billableRenders(c: Context): number {
+  const header = c.res.headers.get('X-Batch-Count');
+  if (header === null) return 1;
+  const count = Number.parseInt(header, 10);
+  return Number.isInteger(count) && count >= 0 ? count : 1;
+}
+
+/**
  * Usage tracking middleware — increments counter and logs usage after response.
  * Applied AFTER auth, only on metered endpoints (/render, /render/batch).
+ *
+ * The quota counter and render_history deliberately count different things:
+ * calls_used counts renders delivered, render_history gets one row per API
+ * request (it stores that request's payload). For a batch user the two diverge
+ * by design — /usage reports `quota.used` from the former and `usage.total`
+ * from the latter.
+ *
+ * The payload, card format and template come from the {@link RenderAudit} the
+ * handler publishes, not from the request this middleware holds: by the time
+ * billing runs the handler has consumed the body, so `c.req.raw.clone()` throws
+ * `bodyUsed` and every row used to land as `'{}'`/`'og'` (ATY-305).
  */
 export function usageTracking(endpoint: string) {
   return async (c: Context, next: Next) => {
@@ -151,25 +197,31 @@ export function usageTracking(endpoint: string) {
 
     // Only track on successful responses
     if (record && user && c.res.status >= 200 && c.res.status < 300) {
-      incrementUsage(user.id);
+      incrementUsage(user.id, billableRenders(c));
       const renderTimeMs = c.res.headers.get('X-Render-Time-Ms');
-      let requestPayload: object = {};
-      try {
-        const cloned = c.req.raw.clone();
-        const text = await cloned.text();
-        if (text) requestPayload = JSON.parse(text) as object;
-      } catch {
-        // ignore parse errors — payload stays {}
+      const audit = getRenderAudit(c);
+
+      if (!audit) {
+        // A metered 2xx whose handler published no audit. Loud, because the
+        // alternative is a row that reads like a plausible OG/png render and
+        // quietly biases /usage and the admin output-format split.
+        console.error(
+          `[usage] ${endpoint} returned ${c.res.status} without a render audit; ` +
+            `logging it as format="${UNATTRIBUTED_FORMAT}" with an empty payload. ` +
+            'The handler must call setRenderAudit() on every 2xx path.',
+        );
       }
-      const format = (requestPayload as Record<string, unknown>).format as string | undefined;
-      const template = (requestPayload as Record<string, unknown>).template as string | undefined;
+
       logRender({
         userId: user.id,
         apiKeyId: record.id,
         endpoint,
-        requestPayload,
-        format: format ?? 'og',
-        template,
+        // `{}` is the canonical "nothing captured" marker — it is what
+        // getFunnelStats() counts as empty_payload_renders and excludes from
+        // output-format attribution. Do not replace it with a sentinel object.
+        requestPayload: audit?.requestPayload ?? {},
+        format: audit?.format ?? UNATTRIBUTED_FORMAT,
+        template: audit?.template,
         renderTimeMs: renderTimeMs ? parseFloat(renderTimeMs) : undefined,
       });
     }

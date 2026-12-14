@@ -1,9 +1,9 @@
 ---
-title: Kill Puppeteer. Generate Images in 2ms.
-description: Generate OG images, social cards, and email banners in ~2ms — up to 500x faster than Puppeteer. No Chrome, no Xvfb, no cold starts. Free tier available.
+title: Kill Puppeteer. OG Images in ~22ms, No Browser.
+description: Generate OG images, social cards and email banners in ~22ms — 6x faster than warm Puppeteer, 30x faster than cold-start Chrome. Free tier, no card.
 template: splash
 hero:
-  tagline: "Server-side image generation API. Send JSON, get a PNG. No headless browser, no cold starts, no infrastructure headaches."
+  tagline: "Server-side image generation API. Send JSON, get a PNG. No headless browser, no Chrome in your Dockerfile, no infrastructure headaches."
   actions:
     - text: Get Your API Key — Free, No Card
       link: /quick-start/
@@ -22,10 +22,10 @@ head:
         "mainEntity": [
           {
             "@type": "Question",
-            "name": "How is OG Engine so fast?",
+            "name": "How is this so fast?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "OG Engine uses Pretext for text measurement — the same Unicode segmentation engine, running server-side with Canvas. No browser startup, no DOM layout, no paint cycle. Just math and pixels. Text layout in ~0.1ms, full render in ~2ms (benchmarked)."
+              "text": "OG Engine measures text with Canvas metrics and draws straight to a bitmap, server-side — there is no browser in the path. No browser startup, no DOM layout, no paint cycle. Text layout takes about 0.1ms. A full render is 21.57ms median on an Apple M2, and PNG encoding is ~21ms of that — so the win over Puppeteer is the browser you never launch, not the encoder. Cold-start headless Chrome takes 657ms for the same image."
             }
           },
           {
@@ -33,7 +33,7 @@ head:
             "name": "Does OG Engine handle non-Latin scripts like CJK and Arabic?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Pretext handles CJK (Chinese, Japanese, Korean), Arabic (with bidirectional text), emoji, grapheme clusters, and mixed-script content. Pre-loaded fonts include Noto Sans JP and Noto Sans AR."
+              "text": "CJK and Arabic glyphs render correctly from the bundled Noto Sans JP, SC, KR and Arabic fonts, including right-to-left Arabic shaping. Japanese, Chinese, Thai, Lao, Khmer and Burmese titles wrap on real word boundaries: OG Engine segments them with the ICU word segmenter built into the runtime and applies kinsoku shori, so a line never opens with closing punctuation. Korean wraps as well, by a different route: ICU ships no Hangul word dictionary, so a space-free Korean title is broken between syllables instead. One limit applies today: no emoji font is bundled, so emoji render as a missing-glyph box."
             }
           },
           {
@@ -41,7 +41,7 @@ head:
             "name": "Can I validate text without generating an image?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. POST /validate checks if your text fits a layout — free, unlimited, no authentication required. Use it to catch overflow before rendering."
+              "text": "Yes. POST /validate checks if your text fits a layout — free, no authentication required, and it never consumes render quota. Like the render endpoints it is rate limited to 100 requests per minute per IP. Use it to catch overflow before rendering."
             }
           },
           {
@@ -65,7 +65,7 @@ head:
             "name": "What about custom templates?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Scale plan (€99/mo) supports custom JSON templates. All plans get 12 built-in templates. A visual template builder is on the roadmap."
+              "text": "Scale plan (€99/mo) supports custom JSON templates. All plans get 13 built-in templates. A visual template builder is on the roadmap."
             }
           }
         ]
@@ -79,6 +79,11 @@ import BenchmarkCounters from '../../components/BenchmarkCounters';
 import OutputGallery from '../../components/OutputGallery';
 import FaqAccordion from '../../components/FaqAccordion';
 import ScrollReveal from '../../components/ScrollReveal';
+import SignupForm from '../../components/SignupForm';
+
+<div id="signup" class="hero-signup not-content">
+  <SignupForm client:load />
+</div>
 
 <div class="hero-showcase">
   <HeroRender client:visible />
@@ -89,7 +94,7 @@ import ScrollReveal from '../../components/ScrollReveal';
     <a href="https://github.com/Atypical-Consulting/og-engine"><img src="https://img.shields.io/github/stars/Atypical-Consulting/og-engine?style=flat&color=38ef7d&labelColor=0c1018" alt="GitHub stars" width="80" height="20" /></a>
   </div>
   <div class="trust-separator">/</div>
-  <div class="trust-item">~2ms average render</div>
+  <div class="trust-item">~22ms median render</div>
   <div class="trust-separator">/</div>
   <div class="trust-item">Open source + self-hostable</div>
   <div class="trust-separator">/</div>
@@ -120,7 +125,7 @@ Edit the fields and watch the image rebuild instantly. No API key, no backend, n
 
 ## Production-Quality Output
 
-Every image rendered server-side in under 3ms. Pixel-perfect text layout, gradient backgrounds, accent bars — no browser required.
+Every image below was rendered server-side in about 22ms — no browser, no screenshot step, no Xvfb. Pixel-perfect text layout, gradient backgrounds, accent bars.
 
 <OutputGallery client:visible />
 
@@ -134,9 +139,7 @@ Every image rendered server-side in under 3ms. Pixel-perfect text layout, gradie
 
 <div class="tech-stack-bar">
   Built with
-  <a href="https://github.com/chenglou/pretext" target="_blank" rel="noopener">Pretext</a>
-  <span class="tech-sep">+</span>
-  <a href="https://github.com/nicknisi/canvas" target="_blank" rel="noopener">@napi-rs/canvas</a>
+  <a href="https://github.com/Brooooooklyn/canvas" target="_blank" rel="noopener">@napi-rs/canvas</a>
   <span class="tech-sep">+</span>
   <a href="https://hono.dev" target="_blank" rel="noopener">Hono</a>
 </div>
@@ -166,7 +169,7 @@ Every image rendered server-side in under 3ms. Pixel-perfect text layout, gradie
 <div class="step-number">3</div>
 <div class="step-content">
 <h3>Get Your Image</h3>
-<p>PNG or WebP in the response. Typical render: ~2ms. Supports CJK, Arabic, emoji, and mixed scripts.</p>
+<p>PNG, WebP or PDF in the response. Typical render: ~22ms. Latin, CJK and Arabic glyphs ship in the bundled fonts. Emoji are not yet supported.</p>
 </div>
 </div>
 </div>
@@ -210,7 +213,7 @@ Every image rendered server-side in under 3ms. Pixel-perfect text layout, gradie
 
 ## Free Text Validation
 
-Check if your text fits — **free, unlimited, no signup required.**
+Check if your text fits — **free, no signup required, never counts against your render quota.**
 
 <div class="validate-terminal">
   <div class="validate-terminal-bar">
@@ -221,12 +224,12 @@ Check if your text fits — **free, unlimited, no signup required.**
     </div>
     <span class="hero-terminal-title">validate — text-fit check</span>
   </div>
-  <pre class="validate-terminal-body"><code>{"$ curl -X POST https://og-engine.com/validate \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"format\":\"og\",\"title\":\"Will this headline fit?\"}'\n\n"}<span class="term-response">{"HTTP/1.1 200 OK"}</span>{"\n"}<span class="term-header-accent">{"X-Compute-Time-Ms: 0.08"}</span>{"\n\n{\n  "}<span style={{color:'#67e8f9'}}>{'"fits"'}</span>{": "}<span style={{color:'#38ef7d'}}>{"true"}</span>{",\n  "}<span style={{color:'#67e8f9'}}>{'"title"'}</span>{": { "}<span style={{color:'#67e8f9'}}>{'"lines"'}</span>{": "}<span style={{color:'#fbbf24'}}>{"1"}</span>{", "}<span style={{color:'#67e8f9'}}>{'"maxLines"'}</span>{": "}<span style={{color:'#fbbf24'}}>{"3"}</span>{", "}<span style={{color:'#67e8f9'}}>{'"overflow"'}</span>{": "}<span style={{color:'#38ef7d'}}>{"false"}</span>{" }\n}"}</code></pre>
+  <pre class="validate-terminal-body"><code>{"$ curl -X POST https://og-engine.com/validate \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"format\":\"og\",\"title\":\"Will this headline fit?\"}'\n\n"}<span class="term-response">{"HTTP/1.1 200 OK"}</span>{"\n\n{\n  "}<span style={{color:'#67e8f9'}}>{'"fits"'}</span>{": "}<span style={{color:'#38ef7d'}}>{"true"}</span>{",\n  "}<span style={{color:'#67e8f9'}}>{'"title"'}</span>{": { "}<span style={{color:'#67e8f9'}}>{'"lines"'}</span>{": "}<span style={{color:'#fbbf24'}}>{"1"}</span>{", "}<span style={{color:'#67e8f9'}}>{'"maxLines"'}</span>{": "}<span style={{color:'#fbbf24'}}>{"3"}</span>{", "}<span style={{color:'#67e8f9'}}>{'"overflow"'}</span>{": "}<span style={{color:'#38ef7d'}}>{"false"}</span>{" }"}{",\n  "}<span class="term-header-accent">{'"computeTimeMs"'}</span>{": "}<span class="term-header-accent">{"0.02"}</span>{"\n}"}</code></pre>
 </div>
 
 <div class="validate-callout">
 
-`POST /validate` is always free. No API key. No rate limits. Use it in your CI pipeline, your CMS, your form validation — anywhere you need to know if text fits before rendering.
+`POST /validate` is always free. No API key, and it never touches your render quota. It is rate limited to 100 requests per minute per IP, like the render endpoints. Use it in your CI pipeline, your CMS, your form validation — anywhere you need to know if text fits before rendering.
 
 [Try it in the Playground &rarr;](/playground/)
 
@@ -258,12 +261,12 @@ All plans use the same engine — same speed, same quality, same fonts. Pick the
 <div class="pricing-strip-price"><span class="currency">&euro;</span>0<span class="period">/mo</span></div>
 <div class="pricing-strip-quota">500 renders</div>
 </a>
-<a href="https://buy.stripe.com/8x2cN56iE9EU9bQ0F5fAc00" class="pricing-strip-card">
+<a href="/upgrade/starter" class="pricing-strip-card">
 <div class="pricing-strip-tier">Starter</div>
 <div class="pricing-strip-price"><span class="currency">&euro;</span>10<span class="period">/mo</span></div>
 <div class="pricing-strip-quota">10k renders</div>
 </a>
-<a href="https://buy.stripe.com/7sY5kDcH26sI73IafFfAc01" class="pricing-strip-card pricing-strip-featured">
+<a href="/upgrade/pro" class="pricing-strip-card pricing-strip-featured">
 <div class="pricing-strip-badge">Most Popular</div>
 <div class="pricing-strip-tier">Pro</div>
 <div class="pricing-strip-price"><span class="currency">&euro;</span>39<span class="period">/mo</span></div>
@@ -276,7 +279,7 @@ All plans use the same engine — same speed, same quality, same fonts. Pick the
 </a>
 </div>
 
-<p class="pricing-strip-note">5 formats (OG, Twitter, Square, LinkedIn, Story) &middot; 12 templates &middot; 8 fonts &middot; <a href="/pricing/">Full comparison &rarr;</a></p>
+<p class="pricing-strip-note">6 formats (OG, Twitter, Square, LinkedIn, Story, README) &middot; 13 templates &middot; 53 fonts &middot; <a href="/pricing/">Full comparison &rarr;</a></p>
 
 </ScrollReveal>
 
@@ -302,7 +305,7 @@ OG Engine is open source. Run it on your own infrastructure with **zero per-rend
 <div class="closing-cta not-content">
   <div class="closing-cta-inner">
     <h2 class="closing-cta-title">Ready to kill Puppeteer?</h2>
-    <p class="closing-cta-desc">Start generating images in under 2ms. Free forever, no credit card.</p>
+    <p class="closing-cta-desc">Start generating images in ~22ms, with no browser to install. Free forever, no credit card.</p>
     <a href="/quick-start/" class="closing-cta-btn">Get Your API Key &mdash; It's Free</a>
   </div>
 </div>

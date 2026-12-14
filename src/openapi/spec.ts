@@ -23,7 +23,10 @@ export function createOpenApiSpec() {
     },
     servers: [
       {
-        url: 'https://api.og-engine.com',
+        // The API is served from the apex host at root paths (see src/index.ts
+        // route mounts). `api.og-engine.com` has a DNS record but no TLS
+        // certificate, so it cannot terminate HTTPS — do not advertise it.
+        url: 'https://og-engine.com',
         description: 'Production',
       },
       {
@@ -158,11 +161,20 @@ export function createOpenApiSpec() {
           },
           responses: {
             '200': {
-              description: 'ZIP archive of rendered images',
+              description:
+                'ZIP archive of rendered images. When at least one item failed, the archive also contains errors.json.',
               headers: {
                 'X-Batch-Count': {
                   schema: { type: 'integer' },
                   description: 'Number of images rendered',
+                },
+                'X-Batch-Errors': {
+                  schema: { type: 'integer' },
+                  description: 'Number of items that failed; those items are listed in errors.json',
+                },
+                'X-Render-Time-Ms': {
+                  schema: { type: 'number' },
+                  description: 'Total server-side render time for the batch, in milliseconds',
                 },
               },
               content: {
@@ -206,9 +218,22 @@ export function createOpenApiSpec() {
         post: {
           operationId: 'register',
           summary: 'Register for an API key',
-          description: 'Register with an email address and receive an API key for authenticating requests.',
+          description:
+            'Register with an email address and receive an API key for authenticating requests. ' +
+            'If the email is already registered the request fails with 409 account_exists and no key is returned — ' +
+            'recover the existing key with POST /auth/send-link.',
           tags: ['Auth'],
           security: [],
+          parameters: [
+            {
+              name: 'src',
+              in: 'query',
+              required: false,
+              schema: { type: 'string', example: '/quick-start/' },
+              description:
+                'Optional path of the page you signed up from. Used only to count which docs pages lead to signups; omitting it changes nothing about the response.',
+            },
+          ],
           requestBody: {
             required: true,
             content: {
@@ -224,7 +249,7 @@ export function createOpenApiSpec() {
             },
           },
           responses: {
-            '200': {
+            '201': {
               description: 'API key created',
               content: {
                 'application/json': {
@@ -232,15 +257,31 @@ export function createOpenApiSpec() {
                     type: 'object',
                     properties: {
                       apiKey: { type: 'string', description: 'Your API key (shown only once)' },
-                      email: { type: 'string' },
                       plan: { type: 'string', enum: ['free', 'starter', 'pro', 'scale'] },
-                      callsLimit: { type: 'integer' },
+                      limit: { type: 'integer', description: 'Monthly render quota for the plan' },
+                      message: { type: 'string' },
                     },
                   },
                 },
               },
             },
             '400': { $ref: '#/components/responses/ValidationError' },
+            '409': {
+              description:
+                'An account already exists for this email. No API key is returned — the caller recovers it via POST /auth/send-link.',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                  example: {
+                    error: 'account_exists',
+                    message:
+                      'An account already exists for this email. Log in at https://og-engine.com/auth/login to retrieve your API key.',
+                    docs: 'https://og-engine.com/api-reference/errors#account_exists',
+                  },
+                },
+              },
+            },
+            '429': { $ref: '#/components/responses/RateLimited' },
           },
         },
       },
@@ -301,7 +342,7 @@ export function createOpenApiSpec() {
           properties: {
             format: {
               type: 'string',
-              enum: ['og', 'twitter', 'square', 'linkedin', 'story'],
+              enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'],
               default: 'og',
               description: 'Output image format/dimensions',
             },
@@ -330,7 +371,7 @@ export function createOpenApiSpec() {
                 accent: { type: 'string', description: 'Accent color (hex)', default: '#38ef7d' },
                 layout: {
                   type: 'string',
-                  enum: ['left', 'center', 'right'],
+                  enum: ['left', 'center', 'bottom'],
                   default: 'left',
                 },
                 font: { type: 'string', default: 'Outfit' },
@@ -349,7 +390,7 @@ export function createOpenApiSpec() {
             output: {
               type: 'object',
               properties: {
-                format: { type: 'string', enum: ['png', 'webp'], default: 'png' },
+                format: { type: 'string', enum: ['png', 'webp', 'pdf'], default: 'png' },
                 quality: { type: 'integer', minimum: 1, maximum: 100, default: 90 },
               },
             },
@@ -359,7 +400,7 @@ export function createOpenApiSpec() {
           type: 'object',
           required: ['title'],
           properties: {
-            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story'], default: 'og' },
+            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'], default: 'og' },
             title: { type: 'string' },
             description: { type: 'string' },
             font: { type: 'string', default: 'Outfit' },
@@ -397,7 +438,7 @@ export function createOpenApiSpec() {
           required: ['url'],
           properties: {
             url: { type: 'string', format: 'uri', description: 'URL to fetch OG tags from' },
-            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story'], default: 'og' },
+            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'], default: 'og' },
             style: {
               type: 'object',
               properties: {

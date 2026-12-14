@@ -2,7 +2,7 @@
 
 > This file is the single source of truth for product decisions.
 > All documentation, analysis, and implementation MUST align with these decisions.
-> Last updated: 2026-04-03
+> Last updated: 2026-09-30
 
 ## Decision 1: Currency
 
@@ -13,12 +13,37 @@
 
 **Decision:** Volume-only (all features available on all plans)
 **Rationale:** Simpler to implement, simpler to explain, simpler to maintain. The only gating is:
-- **WebP output:** Starter+ (pure output format, not a core feature)
 - **Batch endpoint:** Pro+ (operational convenience, not a core feature)
-- **CDN caching:** Pro+ (infrastructure feature)
 - **Custom JSON templates:** Scale only
 
-All plans get: all 5 formats, all 4 built-in templates, all 8 fonts, /validate unlimited.
+`FEATURE_GATES` in `src/middleware/auth.ts` also declares **CDN caching** as Pro+, but no
+route calls `planGate('cdn')` — the gate is declared and unwired, so nothing currently
+enforces it. Tracked in ATY-195. Do not describe CDN caching as an enforced gate until
+that issue lands.
+
+Two different things are called "format" in the API, and **neither is gated**:
+
+- **Card format** — the top-level `format` key (`og`, `twitter`, `square`, `linkedin`,
+  `story`, `readme`; see `src/engine/formats.ts`). **Never gated.** All plans get all
+  card formats.
+- **Output format** — `output.format`, which is `png | webp | pdf` and nothing else
+  (`src/schemas/request.ts`). **All three are free on every plan, including Free**, and
+  each costs exactly one render.
+
+**Amended (2026-12-14, ATY-188):** this decision previously listed WebP output as
+Starter+ and claimed it was enforced behind a named build-time paywall flag. Both halves
+were wrong. That flag never existed anywhere in `src/` — this file was the only place in
+the repo it was ever named, so the record documented a switch nobody could throw. And the
+gate itself, while declared in `FEATURE_GATES`, was never wired to a route, so WebP in
+fact always rendered on Free. The ruling on ATY-188 settled the question in that
+direction on the merits as well: WebP has a ten-minute bypass (request PNG, convert
+locally), so it was never a credible €10/mo trigger. Starter's real and
+already-enforced trigger is the quota — 500 → 10,000 renders/month. The `webp` entry is
+now removed from `FEATURE_GATES`, and `tests/api/render-output-formats.test.ts` plus the
+`canAccessFeature` cases in `tests/middleware/auth.test.ts` fail if anyone re-adds it.
+
+All plans also get every built-in template, every bundled font, and unlimited `/validate`.
+The pricing page — not this file — is the authority on what we sell.
 
 ## Decision 3: /validate Authentication
 
@@ -28,8 +53,11 @@ All plans get: all 5 formats, all 4 built-in templates, all 8 fonts, /validate u
 
 ## Decision 4: /auth/register Key Delivery
 
-**Decision:** Both — return key in HTTP response AND send by email
-**Rationale:** Instant access (key in response) preserves the "2 minutes to first image" promise. Email provides a durable record and backup. The quick-start flow works without checking email. Duplicate registration returns the existing key (per US-1.1).
+**Decision:** For a **new** email, both — return the key in the HTTP response AND send it by email. For an **already-registered** email, return `409 account_exists` with no credential in the body and send no email.
+**Rationale:** Instant access (key in response) preserves the "2 minutes to first image" promise for the activation path. Email provides a durable record and backup. The quick-start flow works without checking email.
+**Amended (2026-10-01):** this decision originally said duplicate registration returns the existing key (per US-1.1), and the endpoint shipped that way. That was wrong. `/auth/register` is unauthenticated, so echoing the stored key back meant anyone who guessed or enumerated an email address received a working API key — unauthenticated credential disclosure, not idempotency. Options and accepted residual risk are recorded in ATY-68; Shape 1 (typed conflict) was chosen.
+**Wire behavior (duplicate email):** `409` with `{ "error": "account_exists", "message": …, "docs": … }`. No `apiKey`, no `plan`, no `limit`. No email is sent — recovery is the caller's own `POST /auth/send-link` request, because auto-sending would let an anonymous caller put mail in a stranger's inbox. `409` rather than `200` so a client can diagnose the failure instead of discovering `apiKey` became `undefined`.
+**Abuse bound:** `/auth/register` and `/auth/send-link` are rate limited at 20 requests/hour/IP (`src/index.ts`). Deliberately loose — signups can share a corporate NAT, and signup volume is a growth metric. `/auth/send-link`'s own limit is per-email (3 per 10 min) and therefore does not bound an attacker walking a list of addresses.
 **Security note:** No email verification required for free tier. Paid upgrades go through Stripe which has its own verification.
 
 ## Decision 5: Quota Reset Mechanism

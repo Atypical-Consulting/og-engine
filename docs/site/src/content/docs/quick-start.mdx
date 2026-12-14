@@ -16,10 +16,12 @@ Sign up with your email. No credit card required.
 <summary>Prefer the terminal? Use curl instead.</summary>
 
 ```bash
-curl -X POST https://og-engine.com/auth/register \
+curl -X POST "https://og-engine.com/auth/register?src=/quick-start/" \
   -H "Content-Type: application/json" \
   -d '{"email": "you@example.com"}'
 ```
+
+The optional `src` parameter just tells us which page you signed up from. Drop it and the request works identically.
 
 ```json
 { "apiKey": "oge_sk_a1b2c3...", "plan": "free", "limit": 500, "message": "API key also sent to you@example.com" }
@@ -68,7 +70,7 @@ Try editing the title below — the image updates instantly:
 
 <PlaygroundContextual client:visible panels={['content']} initialTitle="My First OG Image" initialDescription="Generated in ~22ms, no browser needed." />
 
-## Step 4 — Check If Text Fits (Free, Unlimited)
+## Step 4 — Check If Text Fits (Free, No Quota Cost)
 
 ```bash
 curl -X POST https://og-engine.com/validate \
@@ -84,9 +86,16 @@ curl -X POST https://og-engine.com/validate \
 }
 ```
 
+`/validate` never touches your render quota and needs no API key. It is rate limited to 100 requests per minute per IP, like the render endpoints.
+
 ## Step 5 — Use the SDK (Optional)
 
+The SDK is published to GitHub Packages rather than npmjs.com, so installing it
+needs a scope mapping and a GitHub token with `read:packages` — see
+[SDK Installation](/sdk/installation/). Everything above already works without it.
+
 ```bash
+# requires the .npmrc from /sdk/installation/ and GITHUB_TOKEN in your env
 npm install @atypical-consulting/og-engine-sdk
 ```
 
@@ -127,6 +136,6 @@ const image = await og.renderFromUrl({
 
 ## Next Steps
 
-- Explore the [Templates Gallery](/templates/gallery/) to see all 12 available designs
+- Explore the [Templates Gallery](/templates/gallery/) to see all 13 available designs
 - Learn about [Formats & Templates](/guides/formats-and-templates/) for different platforms
 - Dive into the [API Reference](/api-reference/overview/) for full endpoint details

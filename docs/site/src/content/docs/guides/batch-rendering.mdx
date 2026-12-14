@@ -14,7 +14,7 @@ Use the batch endpoint when you need to:
 - Create variations of a card across multiple formats simultaneously
 - Process a CSV export of content into images in one operation
 
-For one-off renders or low-volume generation (fewer than 10 images at a time), using individual `/render` requests is simpler and gives you per-image error handling.
+For one-off renders or low-volume generation (fewer than 10 images at a time), using individual `/render` requests is simpler — you get the image bytes back directly instead of a ZIP to unpack.
 
 **Plan requirement:** `/render/batch` is available on **Pro** and **Scale** plans only. Free and Starter plans receive a `plan_required` error.
 
@@ -51,7 +51,7 @@ curl -X POST https://og-engine.com/render/batch \
 
 Each item in the `items` array is a full render request. Items can have different formats, templates, styles — there are no constraints on mixing configurations within a single batch.
 
-**Maximum items per request:** 100
+**Maximum items per request:** 50. A batch of 51 or more returns `400 invalid_request`.
 
 ## Response: ZIP Archive
 
@@ -59,48 +59,67 @@ The response body is a ZIP archive with the following structure:
 
 ```
 images.zip
-├── 0.png          ← first item
-├── 1.png          ← second item
-├── 2.png          ← third item
+├── image-001.png  ← first rendered image
+├── image-002.png  ← second rendered image
+├── image-003.png  ← third rendered image
 └── errors.json    ← present only if any items failed
 ```
 
-Images are named by their zero-based index in the input array. If an item used `output.format: "webp"`, its file will be `0.webp`.
+Images are numbered from `001`, zero-padded to three digits, in the order the items appear in the input array. The extension follows the item's `output.format`, so an item with `output.format: "webp"` produces `image-001.webp` and `output.format: "pdf"` produces `image-001.pdf`.
+
+The numbering counts **rendered images only**. If item 2 of 3 fails, the ZIP holds `image-001.png` and `image-002.png` — there is no gap. Use `errors.json` to map images back to input items: it lists the indexes that did not render.
 
 ## Partial Failures
 
-If some items in the batch fail (for example, an invalid font name on item 3), the other items still render successfully. The failing items are recorded in `errors.json` inside the ZIP:
+If some items in the batch fail (for example, an invalid font name on item 2), the other items still render successfully. The failing items are recorded in `errors.json` inside the ZIP:
 
 ```json
 [
   {
-    "index": 3,
-    "error": "invalid_font",
-    "message": "Font 'Comic Sans' is not available. See /health for the list of supported fonts."
+    "index": 1,
+    "error": "invalid_request",
+    "message": "Font must be one of: Inter, Roboto, Open Sans, …",
+    "details": {
+      "fields": [
+        { "field": "style.font", "message": "Font must be one of: Inter, Roboto, Open Sans, …" }
+      ]
+    }
   }
 ]
 ```
 
-Your code should always check for `errors.json` in the extracted ZIP and handle failures appropriately. If **all** items fail, the response is a `400` error with a JSON body rather than a ZIP.
+`index` is the item's **zero-based position in the input `items` array**, so the example above is the second item. `error` is one of:
+
+| `error` | Cause |
+|---|---|
+| `invalid_request` | The item failed validation. `details.fields` names the offending fields. |
+| `render_failed` | The item was valid but rendering threw. `message` carries the renderer's text. |
+
+Your code should always check for `errors.json` in the extracted ZIP and handle failures appropriately. If **all** items fail, the response is a `400` error with a JSON body rather than a ZIP, and the per-item failures are repeated under `details.items`.
 
 ## Response Headers
 
 | Header | Example | Meaning |
 |---|---|---|
 | `Content-Type` | `application/zip` | Always ZIP for batch |
-| `X-Total-Render-Time-Ms` | `14.82` | Total server time for all renders |
+| `X-Render-Time-Ms` | `14.82` | Total server time for all renders |
 | `X-Batch-Count` | `3` | Number of images in the ZIP |
 | `X-Batch-Errors` | `0` | Number of items that failed |
 
 ## Performance
 
-Batch renders run in parallel on the server. Typical throughput:
+Batch items are dispatched with `Promise.allSettled`, but rendering is CPU-bound, so per-image
+cost stays flat as the batch grows. Measured server time — the `X-Render-Time-Ms`
+header, Apple M1 Max ([benchmarked](/benchmarks/)):
 
-- 10 images: ~15–30ms total
-- 50 images: ~70–120ms total
-- 100 images: ~130–200ms total
+| Items | Server time (P50) | Per image (P50) |
+|---|---|---|
+| 1 | 33.27ms | 33.27ms |
+| 10 | 332.69ms | 33.27ms |
+| 50 | 1,667.06ms | 33.34ms |
 
-Compare this to 100 sequential `/render` requests at ~3ms each: even with HTTP overhead, batch is substantially more efficient for bulk generation.
+Batch saves the per-image HTTP round trip, not the render itself. Run `bun run bench:batch`
+to measure on your own hardware.
 
 ## SDK Example
 
@@ -113,7 +132,7 @@ const og = new OGEngine(process.env.OG_ENGINE_KEY!)
 const posts = [
   { title: 'Introduction to Bun', description: 'A fast JS runtime.' },
   { title: 'Building APIs with Hono', description: 'Lightweight framework.' },
-  { title: 'Pretext Text Layout', description: 'Text measurement in ~0.1ms.' },
+  { title: 'Canvas Text Layout', description: 'Text measurement in ~0.1ms.' },
 ]
 
 const zipBuffer = await og.batch(
@@ -137,7 +156,7 @@ A common pattern is running batch generation as part of a CI/CD pipeline or stat
 ```typescript
 // scripts/generate-og-images.ts
 import { OGEngine } from '@atypical-consulting/og-engine-sdk'
-import { readFile, writeFile, mkdir } from 'fs/promises'
+import { readFile, rename, mkdir } from 'fs/promises'
 import AdmZip from 'adm-zip'
 
 const og = new OGEngine(process.env.OG_ENGINE_KEY!)
@@ -159,13 +178,22 @@ const zip = new AdmZip(zipBuffer)
 await mkdir('./public/og', { recursive: true })
 zip.extractAllTo('./public/og', true)
 
-// Rename files from 0.png to post slug
-posts.forEach((post: any, i: number) => {
-  // rename `./public/og/${i}.png` → `./public/og/${post.slug}.png`
-})
+// Fail loudly if anything did not render, so slugs never shift silently
+const failures = zip.getEntry('errors.json')
+if (failures) {
+  throw new Error(`Batch had failures: ${failures.getData().toString('utf-8')}`)
+}
+
+// Rename image-001.png, image-002.png, … to the post slug
+for (const [i, post] of posts.entries()) {
+  const name = `image-${String(i + 1).padStart(3, '0')}.png`
+  await rename(`./public/og/${name}`, `./public/og/${post.slug}.png`)
+}
 
 console.log(`Generated OG images for ${posts.length} posts`)
 ```
+
+The `errors.json` check matters here: image numbering counts rendered images only, so if an item fails, every later image shifts down one slot and the slug mapping above would silently attach the wrong file to the wrong post.
 
 ## Next Steps
 

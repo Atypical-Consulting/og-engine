@@ -1,5 +1,16 @@
 # OG Engine — Headless Chrome Killer
 
+> **Status: this is the original pre-build handoff brief, kept for history. It describes what we set out to
+> build in April 2026, not what shipped. Do not follow its install or layout instructions.**
+>
+> The one difference that matters: **`@chenglou/pretext` was never adopted.** It is not in `package.json` and
+> is imported nowhere. Text measurement is `src/engine/text-measure.ts` — `@napi-rs/canvas`'s `measureText()`
+> with a hand-rolled wrap — not the `src/engine/layout.ts` Pretext wrapper this brief plans. Every "Pretext"
+> below is aspirational; §10's `bun add @chenglou/pretext` would add a dependency we do not use.
+> The attribution was removed from the public site under the ATY-98 ruling and is not coming back.
+>
+> For current architecture read `src/` and the repo's docs site, not this file.
+
 ## Handoff Brief for Claude Code
 
 > **TL;DR:** Build a server-side image generation API powered by Pretext's text measurement engine. It replaces Puppeteer/headless Chrome for generating OG images, social cards, email banners, and dynamic visual content. ~22ms renders (text layout <1ms, [benchmarked](/benchmarks/)), zero browser dependencies.
@@ -38,11 +49,24 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 | | Puppeteer | OG Engine |
 |---|---|---|
 | Render time | ~130ms (warm) / ~660ms (cold) | ~22ms ([benchmarked](/benchmarks/)) |
-| Memory per render | ~200-500MB | ~10MB |
+| Memory per render | ~200-500MB | ~4.3MB (OG) / ~11.3MB (Story), on a ~90MB idle floor |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | Node.js process |
-| Concurrency | ~5-10 per instance | ~500+ per instance |
-| Cold start | ~2-5s | ~50ms |
+| Concurrency | One Chrome process per parallel render | 250 concurrent OG renders on a 2 GB machine, 150 Story ([measured](/self-hosting/docker/)) |
 | Languages | All (full browser) | All (Pretext handles bidi, CJK, emoji, grapheme clusters) |
+
+> **Do not copy the capacity row without its qualifiers.** The memory and concurrency figures
+> come from the ATY-241 concurrency ladder (`scripts/probe-concurrency.sh` via
+> `.github/workflows/container-concurrency-probe.yml`), run on the production image under a real
+> cgroup cap with `--cpus 1`, confirmed on `ubuntu-latest` linux/amd64. They are **per machine size
+> and per output format**: 512 MB holds 100 concurrent `og` or 35 concurrent `story`, 1 GB holds
+> 200/75, 2 GB holds 250/150. 250 was the ladder's highest rung for `og`, not the machine's ceiling.
+> A figure published without its machine size and format is a defect — that is what ATY-262 and
+> ATY-263 were opened to fix. The canonical table lives on the self-hosting page.
+>
+> The Puppeteer column is **not** our measurement. We have measured neither its concurrency
+> ceiling nor its per-render memory on comparable hardware, so that column states the mechanism
+> rather than a number we cannot cite, and no concurrency multiplier is available in either
+> direction. Do not re-introduce `~5-10 per instance`; it was never sourced.
 
 ---
 
@@ -380,7 +404,7 @@ type Template = (input: TemplateInput) => RenderResult
 
 - **Pretext repo:** https://github.com/chenglou/pretext
 - **Pretext npm:** `@chenglou/pretext`
-- **@napi-rs/canvas:** https://github.com/nicknisi/canvas
+- **@napi-rs/canvas:** https://github.com/Brooooooklyn/canvas
 - **Hono:** https://hono.dev
 - **POC code:** See the og-engine.jsx artifact from this conversation for the rendering logic — it's directly portable to server-side Canvas
 
