@@ -164,7 +164,7 @@ async function findMaxFontSize(title: string, format: string): Promise<number> {
 }
 ```
 
-Because `/validate` is free and ultra-fast (~0.1–0.3ms), you can run 5–6 iterations without worrying about cost or latency.
+Because `/validate` is free and runs only the text-measurement phase — ~0.1ms ([benchmarked](/benchmarks/)) — you can run 5–6 iterations without worrying about cost or latency. Every response reports its own `computeTimeMs`, so you can check this against your own payloads.
 
 ## Try It Live
 
