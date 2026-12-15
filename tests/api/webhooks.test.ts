@@ -460,8 +460,9 @@ describe('POST /webhooks/stripe', () => {
       const user = createUser('goingdown@example.com', 'pro');
       createApiKey(user.id);
       updateStripeInfo(user.id, 'cus_down', 'sub_down');
-      const { sendUpgradeEmail } = await import('../../src/email/send');
+      const { sendDowngradeEmail, sendUpgradeEmail } = await import('../../src/email/send');
       vi.mocked(sendUpgradeEmail).mockClear();
+      vi.mocked(sendDowngradeEmail).mockClear();
 
       const app = await importWebhooksRoute();
       const res = await postWebhook(app, {
@@ -473,12 +474,18 @@ describe('POST /webhooks/stripe', () => {
       });
 
       expect(res.status).toBe(200);
-      // Entitlement still converges on the new plan…
+      // The plan label converges on the new plan…
       const updated = findUserByEmail('goingdown@example.com');
       expect(updated!.plan).toBe('starter');
-      expect(updated!.calls_limit).toBe(10_000);
-      // …but the customer is not told they were upgraded.
+      // …the quota ceiling does not, until the next invoice.paid: the customer
+      // paid Pro for this period and must not be 429'd on it (ATY-337, pinned
+      // end to end in tests/api/plan-downgrade-quota.test.ts).
+      expect(updated!.calls_limit).toBe(PLAN_LIMITS.pro);
+      // …and the customer is not told they were upgraded. Nor is the
+      // cancellation email reused: this subscriber is still paying us.
+      // ATY-332 owns the copy for what should be sent instead.
       expect(sendUpgradeEmail).not.toHaveBeenCalled();
+      expect(sendDowngradeEmail).not.toHaveBeenCalled();
     });
 
     // The two fixes meet here. The event ledger and the ordering watermark
@@ -513,9 +520,10 @@ describe('POST /webhooks/stripe', () => {
       expect(replay.status).toBe(200);
       // The ledger claimed the id on the first delivery, so the retry never
       // reaches the handler: same plan, same limit, still no congratulations.
+      // The limit is still Pro's because the step-down defers it (ATY-337).
       const after = findUserByEmail('replaydown@example.com');
       expect(after!.plan).toBe('starter');
-      expect(after!.calls_limit).toBe(PLAN_LIMITS.starter);
+      expect(after!.calls_limit).toBe(PLAN_LIMITS.pro);
       expect(sendUpgradeEmail).not.toHaveBeenCalled();
       expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('evt_rd_down'));
       warnSpy.mockRestore();
