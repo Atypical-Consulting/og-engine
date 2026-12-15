@@ -164,7 +164,9 @@ describe('GET /usage reports the real card-format split', () => {
 
 describe('admin output-format split reads the real output.format', () => {
   it('counts an explicit webp separately from a defaulted png', async () => {
-    const { record } = freeUser('payload-funnel@example.com');
+    // Not @example.com: getFunnelStats() excludes reserved domains (ATY-144),
+    // so a fixture on one renders every counter below as 0.
+    const { record } = freeUser('payload-funnel@acme.com');
     const app = renderApp();
     const send = (body: object) =>
       app.request('/render', {
@@ -247,7 +249,9 @@ describe('POST /render/batch logs one row for the whole request', () => {
 
 describe('a metered 2xx with no published audit', () => {
   it('is logged loudly and never claims og/png', async () => {
-    const { record } = freeUser('payload-missing@example.com');
+    // Not @example.com — see the funnel note above; this asserts on
+    // empty_payload_renders, which the reserved-domain exclusion zeroes out.
+    const { record } = freeUser('payload-missing@acme.com');
     const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     // A handler that bills but publishes nothing — what every metered endpoint

@@ -121,7 +121,7 @@ export default defineConfig({
                 '~22ms render time (6-30x faster than Puppeteer, depending on browser reuse)',
                 'Zero browser dependencies',
                 '250 concurrent OG renders on a 2 GB instance, 150 Story (measured)',
-                'CJK and Arabic glyph support with right-to-left Arabic shaping',
+                'CJK and Arabic glyph support, selected per request via style.font (Noto Sans JP, SC, KR, Arabic), with right-to-left Arabic shaping',
                 'Emoji render automatically in full colour from a bundled emoji font, with no font selection required',
                 'PNG, WebP and PDF output',
                 '6 image formats (OG, Twitter, Square, LinkedIn, Story, README)',

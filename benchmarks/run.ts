@@ -1,9 +1,9 @@
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { registerFonts } from '../src/engine/fonts';
 import { renderCard } from '../src/engine/renderer';
 import { SCENARIOS, type Scenario } from './scenarios';
 import { computeStats, formatMs, type Stats } from './stats';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FONTS_DIR = join(__dirname, '..', 'fonts');
@@ -90,10 +90,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   console.log('\n--- Detailed Results ---\n');
   for (const r of results) {
     console.log(`${r.scenario.name}`);
-    console.log(`  Text measure:  ${formatMs(r.stats.textMeasure.p50)} (P50)  ${formatMs(r.stats.textMeasure.p95)} (P95)`);
-    console.log(`  Canvas draw:   ${formatMs(r.stats.canvasDraw.p50)} (P50)  ${formatMs(r.stats.canvasDraw.p95)} (P95)`);
+    console.log(
+      `  Text measure:  ${formatMs(r.stats.textMeasure.p50)} (P50)  ${formatMs(r.stats.textMeasure.p95)} (P95)`,
+    );
+    console.log(
+      `  Canvas draw:   ${formatMs(r.stats.canvasDraw.p50)} (P50)  ${formatMs(r.stats.canvasDraw.p95)} (P95)`,
+    );
     console.log(`  PNG encode:    ${formatMs(r.stats.pngEncode.p50)} (P50)  ${formatMs(r.stats.pngEncode.p95)} (P95)`);
-    console.log(`  Full pipeline: ${formatMs(r.stats.fullPipeline.p50)} (P50)  ${formatMs(r.stats.fullPipeline.p95)} (P95)`);
+    console.log(
+      `  Full pipeline: ${formatMs(r.stats.fullPipeline.p50)} (P50)  ${formatMs(r.stats.fullPipeline.p95)} (P95)`,
+    );
     console.log('');
   }
 }

@@ -72,7 +72,7 @@ OG Engine measures text and renders images using server-side Canvas. No DOM, no 
 | Memory per render | ~200-500MB | **~4.3MB (OG) / ~11.3MB (Story) per concurrent render, on a ~90MB idle floor** |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | **Node.js process** |
 | Concurrency | ~5-10 per instance | **250 concurrent OG / 150 Story on a 2 GB instance; 100 OG / 35 Story at 512MB** ([measured](https://og-engine.com/self-hosting/docker/)) |
-| CJK / Arabic glyphs | Yes (full browser) | **Yes** (Noto Sans JP, SC, KR and Arabic bundled) |
+| CJK / Arabic glyphs | Yes (full browser, automatic font fallback) | **Yes**, by naming the family (`style.font`: `Noto Sans JP`, `Noto Sans SC`, `Noto Sans KR`, `Noto Sans Arabic`) — bundled, but not reachable from the Latin-only `Outfit` default |
 | Emoji | Yes, from the host's system emoji font | **Yes** — Noto Color Emoji bundled in the image, applied automatically, identical on every host |
 
 ## Quick Start
@@ -521,7 +521,7 @@ og-engine/
 | Render speed | ~22ms | Not benchmarked | ~130ms (warm) / ~660ms (cold) | Not benchmarked |
 | Self-hostable | Yes | Vercel only | Yes | No |
 | No browser needed | Yes | Yes (Satori) | No | N/A |
-| CJK / Arabic glyphs | Yes | Partial | Yes | Yes |
+| CJK / Arabic glyphs | Yes, by naming the family | Partial | Yes | Yes |
 | Emoji | Yes | Partial | Yes | Yes |
 | Multiple formats | 6 | 1 | Any | Many |
 | Custom fonts | 53 built-in | Manual setup | Any | Limited |
