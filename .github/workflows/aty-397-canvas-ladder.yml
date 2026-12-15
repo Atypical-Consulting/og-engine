@@ -1,0 +1,98 @@
+# Temporary probe for ATY-397: does the @napi-rs/canvas 1.0.12 PNG encode
+# regression reproduce on linux/amd64 — the platform Fly actually runs?
+#
+# The bench runs inside oven/bun:1, the exact base image the production
+# Dockerfile uses, so it exercises the same @napi-rs/canvas-linux-x64-gnu
+# prebuilt binary the deployed service loads.
+#
+# Results are committed back to this branch because this repo exposes no
+# Actions API to the agent that opened the probe. Delete this workflow and
+# the branch once the ladder is recorded on the issue.
+name: ATY-397 canvas encode ladder (linux/amd64)
+
+on:
+  push:
+    branches: ['ci/aty-397-*']
+    paths-ignore:
+      - 'benchmarks/results/aty-397-linux-amd64.md'
+  workflow_dispatch:
+
+jobs:
+  ladder:
+    name: PNG encode ladder in oven/bun:1
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Record the runner and base image
+        run: |
+          {
+            echo "# ATY-397 — @napi-rs/canvas PNG encode ladder on linux/amd64"
+            echo
+            echo "Run: \`${{ github.run_id }}\` on \`${{ github.sha }}\`"
+            echo
+            echo '## Environment'
+            echo
+            echo '```'
+            echo "runner: $(uname -s)/$(uname -m) $(uname -r)"
+            docker pull --quiet oven/bun:1
+            echo "base image: oven/bun:1 ($(docker image inspect oven/bun:1 --format '{{.Id}}'))"
+            docker run --rm oven/bun:1 sh -c 'echo "bun: $(bun --version)"; . /etc/os-release; echo "distro: $PRETTY_NAME"; echo "libc: $(ldd --version 2>&1 | head -1)"'
+            echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
+            echo "nproc: $(nproc)"
+            echo '```'
+          } > ladder.md
+
+      - name: Run the ladder inside the production base image
+        run: |
+          mkdir -p probe
+          cp benchmarks/canvas-encode-ladder.ts probe/
+          echo '{"name":"aty-397-probe","private":true}' > probe/package.json
+
+          for v in 1.0.3 1.0.10 1.0.11 1.0.12 1.0.13 1.2.1; do
+            echo "::group::@napi-rs/canvas@$v"
+            docker run --rm -v "$PWD/probe:/probe" -w /probe oven/bun:1 \
+              sh -c "bun add @napi-rs/canvas@$v --silent >/dev/null 2>&1 && bun run canvas-encode-ladder.ts 60" \
+              | tee -a rungs.jsonl
+            echo "::endgroup::"
+          done
+
+      - name: Render the ladder table
+        run: |
+          {
+            echo
+            echo '## PNG encode, 1200x630, 60 iterations, identical canvas content'
+            echo
+            echo '| @napi-rs/canvas | PNG P50 | PNG P95 | PNG bytes | WebP P50 | WebP bytes |'
+            echo '|---|---|---|---|---|---|'
+          } >> ladder.md
+          docker run --rm -v "$PWD:/w" -w /w oven/bun:1 bun -e '
+            const ms = (n) => n.toFixed(2) + "ms";
+            const b = (n) => n.toLocaleString("en-US") + " B";
+            for (const line of (await Bun.file("rungs.jsonl").text()).trim().split("\n")) {
+              const r = JSON.parse(line);
+              console.log(`| ${r.version} | ${ms(r.png.p50)} | ${ms(r.png.p95)} | ${b(r.png.bytes)} | ${ms(r.webp.p50)} | ${b(r.webp.bytes)} |`);
+            }
+          ' >> ladder.md
+          {
+            echo
+            echo '## Raw'
+            echo
+            echo '```json'
+            cat rungs.jsonl
+            echo '```'
+          } >> ladder.md
+          cat ladder.md
+
+      - name: Commit the ladder back to this branch
+        run: |
+          mkdir -p benchmarks/results
+          mv ladder.md benchmarks/results/aty-397-linux-amd64.md
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add benchmarks/results/aty-397-linux-amd64.md
+          git commit -m 'ci(aty-397): record the linux/amd64 canvas encode ladder [skip ci]'
+          git push origin HEAD:${{ github.ref_name }}
