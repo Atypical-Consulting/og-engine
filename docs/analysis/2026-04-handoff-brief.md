@@ -74,7 +74,8 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 > 100/35. The figures are per machine size *and* per output format, and **250 was the ladder's
 > highest rung, not the machine's ceiling** — the probe stopped there, it did not fail there.
 > Source: the ATY-241 concurrency ladder, run in CI against the production image under a real
-> cgroup cap with `--cpus 1`. The canonical table is on the
+> cgroup cap with `--cpus 1`. The harness is not in the tree yet, so there is no path to
+> cite. The canonical table is on the
 > [self-hosting page](/self-hosting/docker/); read it there rather than restating it.
 >
 > **Memory per render — `~10MB` is wrong in both directions.** Measured: **~4.3 MB for `og`,
