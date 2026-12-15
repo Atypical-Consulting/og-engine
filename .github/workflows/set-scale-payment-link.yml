@@ -1,0 +1,167 @@
+name: Set STRIPE_PAYMENT_LINK_SCALE
+
+# Sequence step 4 of the ATY-411 sign-off, and a named production-write path
+# under ATY-102 / the deploy-policy page. It sets exactly one Fly secret on the
+# og-engine app and does nothing else.
+#
+# Two deliberate limits, both load-bearing:
+#
+#   1. The secret NAME is hard-coded below. It is not a dispatch input. A job
+#      taking (name, value) is a general production-config write channel for
+#      anyone with dispatch rights on this repo, and that is the thing the
+#      sign-off refuses. The URL is the only input.
+#   2. The URL is validated against ^https://buy\.stripe\.com/[A-Za-z0-9]+$
+#      before the set, and the job fails on no match. A typo here points every
+#      Scale buyer at a 404, and the value is copied by hand out of the
+#      Create Scale Payment Link run.
+#
+# Not authorised from this workflow: flyctl deploy, any other secret name, any
+# unset other than the rollback.
+#
+# ROLLBACK is pre-authorised and needs no sign-off from anyone:
+#   flyctl secrets unset STRIPE_PAYMENT_LINK_SCALE
+# That restores the previous state exactly — /upgrade/scale goes back to
+# redirecting to /pricing/.
+#
+# `secrets set` restarts the machine. The verify step therefore proves all three
+# tiers, not just the one being changed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'buy.stripe.com URL from the Create Scale Payment Link run'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # This serialises the job against a second dispatch of ITSELF, and against
+  # nothing else. No other workflow in this repo joins this group — ci.yml's is
+  # `${{ github.workflow }}-${{ github.ref }}`, i.e. `CI-refs/heads/dev`. So a
+  # `secrets set` (which restarts the machine) can still land while ci.yml's
+  # deploy job is rolling a release. Read the Actions queue before dispatching.
+  # Aligning ci.yml onto a shared group is a Tier 0 change to the deploy
+  # machinery and a separate decision — do not bundle it here.
+  group: og-engine-production-config
+  cancel-in-progress: false
+
+jobs:
+  set-secret:
+    name: flyctl secrets set STRIPE_PAYMENT_LINK_SCALE
+    runs-on: ubuntu-latest
+
+    steps:
+      # Validated before flyctl is even installed, so a bad value cannot reach
+      # the Fly token. Input arrives through the env, never interpolated into
+      # the run script.
+      - name: Validate the URL
+        env:
+          SCALE_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+
+          if ! printf '%s' "$SCALE_URL" | grep -Eq '^https://buy\.stripe\.com/[A-Za-z0-9]+$'; then
+            echo "::error::'$SCALE_URL' does not match ^https://buy\.stripe\.com/[A-Za-z0-9]+\$ — refusing to set the secret."
+            exit 1
+          fi
+
+          echo "URL shape OK: $SCALE_URL"
+
+          # The link must actually resolve. A well-formed URL for a deactivated
+          # or mistyped link still sends every buyer to a dead page.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -L --max-time 20 "$SCALE_URL")
+          echo "GET $SCALE_URL -> $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::The Payment Link does not return 200 (got $code). Refusing to publish it."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Record the pre-change redirect targets
+        run: |
+          set -euo pipefail
+          for plan in starter pro scale; do
+            printf '%s before: %s -> %s\n' \
+              "$plan" \
+              "$(curl -sS -o /dev/null -w '%{http_code}' "https://og-engine.com/upgrade/$plan")" \
+              "$(curl -sS -o /dev/null -w '%{redirect_url}' "https://og-engine.com/upgrade/$plan")"
+          done
+
+      - name: Set the secret
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          SCALE_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+
+          # Name hard-coded. Value from the env. App from fly.toml in the checkout.
+          flyctl secrets set "STRIPE_PAYMENT_LINK_SCALE=$SCALE_URL"
+
+      - name: Verify all three tiers
+        env:
+          SCALE_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+
+          # The set restarts the machine. Wait for it to answer before judging
+          # the redirects, or a cold machine reads as a broken tier.
+          for attempt in $(seq 1 24); do
+            if [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 https://og-engine.com/health || true)" = "200" ]; then
+              echo "Healthy after ${attempt} attempt(s)."
+              break
+            fi
+            if [ "$attempt" = "24" ]; then
+              echo "::error::og-engine.com/health did not return 200 within ~120s of the restart."
+              echo "::error::Roll back with: flyctl secrets unset STRIPE_PAYMENT_LINK_SCALE"
+              exit 1
+            fi
+            sleep 5
+          done
+
+          failed=0
+          {
+            echo "## /upgrade/* after setting STRIPE_PAYMENT_LINK_SCALE"
+            echo
+            echo "| Tier | Status | Location |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for plan in starter pro scale; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' "https://og-engine.com/upgrade/$plan")
+            loc=$(curl -sS -o /dev/null -w '%{redirect_url}' "https://og-engine.com/upgrade/$plan")
+            echo "$plan: $code -> $loc"
+            echo "| \`$plan\` | $code | \`$loc\` |" >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$code" != "302" ]; then
+              echo "::error::/upgrade/$plan returned $code, expected 302."
+              failed=1
+              continue
+            fi
+            case "$loc" in
+              https://buy.stripe.com/*) ;;
+              *)
+                echo "::error::/upgrade/$plan redirects to '$loc', not a buy.stripe.com link."
+                failed=1
+                ;;
+            esac
+          done
+
+          # The tier being changed must point at exactly the URL we set.
+          scale_loc=$(curl -sS -o /dev/null -w '%{redirect_url}' https://og-engine.com/upgrade/scale)
+          if [ "$scale_loc" != "$SCALE_URL" ]; then
+            echo "::error::/upgrade/scale redirects to '$scale_loc', not the URL that was set."
+            failed=1
+          fi
+
+          if [ "$failed" != "0" ]; then
+            echo "::error::Roll back with: flyctl secrets unset STRIPE_PAYMENT_LINK_SCALE (pre-authorised, no sign-off needed)."
+            exit 1
+          fi
+
+          echo "All three tiers redirect to a live Payment Link; scale points at the URL that was set."
