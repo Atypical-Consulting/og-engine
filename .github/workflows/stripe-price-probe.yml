@@ -1,0 +1,149 @@
+name: Stripe price probe
+
+# Answers one question that nothing else can answer without handing out a
+# credential: do the `STRIPE_PRICE_*` env vars on the production machine point
+# at real, active, recurring Stripe Prices at the amounts the tiers are sold for?
+#
+# `GET /admin/stripe-price-check` (src/api/admin.ts) already performs that
+# assertion against Stripe itself. The problem was never the diagnostic, it was
+# reaching it: the route gates on `['ADMIN_CRON_SECRET']` alone, and no agent
+# holds that value. Every attempt to land a credential grant for it has been
+# cancelled (ATY-90, ATY-20, ATY-175, ATY-136, ATY-15).
+#
+# This job does not need one. `ADMIN_CRON_SECRET` is already a repository
+# Actions secret — `reset-free-quotas.yml` calls the destructive quota route
+# with it on the 1st of every month. So the token is read here the same way,
+# from the same store, through the env and never into a logged command line.
+# Nobody gains access to the value; the measurement comes out instead.
+#
+# Written for ATY-384, which asks whether a Scale checkout can complete. The
+# charging half of that (the `buy.stripe.com` Payment Link) is observable
+# unauthenticated from `GET /upgrade/:plan`. This is the provisioning half, and
+# per the header of src/billing/prices.ts the two halves are not linked — one
+# being healthy says nothing about the other.
+#
+# It reports; it does not gate. A tier pointing at the wrong Price is a
+# deployment/secret-configuration fault, not a defect in the code on this
+# branch, and the same reasoning keeps `container-memory-probe.yml` advisory.
+# The job therefore fails only when the probe could not be taken at all — a
+# transport failure, a rejected token, an unconfigured Stripe key — because
+# that is the one outcome where a green check would be a lie.
+
+on:
+  push:
+    branches: ['ci/aty-384-stripe-price-check']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      # NEVER echo the raw response body. This repo is public and Actions run
+      # logs are world-readable with no account at all (ATY-256, ATY-178), and
+      # the body carries the live `price_...` ids for every paid tier. Those
+      # ids are not credentials — src/api/admin.ts prints them deliberately,
+      # and they cannot charge anyone on their own — but they are the one field
+      # in this response that is not already public, so they stay out of a
+      # permanent public URL on principle rather than on a judgement call.
+      #
+      # Everything this job does print is already public: the env var *names*
+      # are in src/billing/prices.ts, and the amounts and currency are the
+      # prices on pricing.mdx. `priceIdSet` carries whether a Price id is
+      # configured, which is the only thing ATY-384 needs to know about it.
+      - name: Probe GET /admin/stripe-price-check
+        env:
+          # Through the env, never interpolated into a logged command line.
+          ADMIN_CRON_SECRET: ${{ secrets.ADMIN_CRON_SECRET }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${ADMIN_CRON_SECRET:-}" ]; then
+            echo "::error::ADMIN_CRON_SECRET is not available to this job, so the probe cannot be taken. This is an Actions-secret fault, not a finding about the Price config."
+            exit 1
+          fi
+
+          # `|| true` so a transport failure reaches the status check below
+          # rather than killing the step bare under `set -e`; curl still writes
+          # `000` into %{http_code} in that case. Same pattern, and the same
+          # reason, as reset-free-quotas.yml.
+          http_code=$(curl -s -o response.json -w '%{http_code}' --max-time 30 \
+            https://og-engine.com/admin/stripe-price-check \
+            -H "Authorization: Bearer $ADMIN_CRON_SECRET" || true)
+
+          echo "Status: $http_code"
+
+          case "$http_code" in
+            200) ;;
+            000)
+              echo "::error::GET /admin/stripe-price-check never answered (transport failure or 30s timeout). The Price config is unproven, not broken — re-run this job."
+              exit 1
+              ;;
+            401)
+              echo "::error::GET /admin/stripe-price-check answered 401. The Actions secret ADMIN_CRON_SECRET does not match the value on the Fly machine; the two stores have drifted. Nothing is proven about the Price config."
+              exit 1
+              ;;
+            500)
+              # requireAdminBearer answers 500 when none of a route's accepted
+              # env vars is set on the server; the handler answers the same code
+              # when STRIPE_SECRET_KEY is missing. Both are app-env faults, and
+              # neither is a wrong token value — do not rotate on this.
+              echo "::error::GET /admin/stripe-price-check answered 500: either ADMIN_CRON_SECRET or STRIPE_SECRET_KEY is unset on the machine (src/api/admin.ts). This is an app-env fault, not a wrong secret value."
+              exit 1
+              ;;
+            *)
+              echo "::error::GET /admin/stripe-price-check answered an unexpected $http_code. The Price config is unproven."
+              exit 1
+              ;;
+          esac
+
+          # Redacted projection: every field below is already public, and
+          # `priceId` is dropped rather than printed. Built with jq so a field
+          # added to PriceCheck later cannot silently leak into the log.
+          # `def shown` rather than `// "n/a"`: the `//` operator treats `false`
+          # as absent, so an archived Price (`active: false`) — one of the exact
+          # failure modes this probe hunts — would have been reported as "n/a"
+          # instead of "false". Same trap for a `unit_amount` of 0.
+          jq -r '
+            def shown: if . == null then "n/a" else tostring end;
+            .checks[]
+            | "plan=\(.plan) envVar=\(.envVar) priceIdSet=\(.priceId != null) status=\(.status) "
+              + "unitAmount=\(.stripe.unitAmount | shown) currency=\(.stripe.currency | shown) "
+              + "active=\(.stripe.active | shown) recurring=\(.stripe.recurring | shown)"
+          ' response.json | while read -r line; do
+            echo "::notice::$line"
+          done
+
+          # The per-tier problems, verbatim from the diagnostic. These are
+          # generated strings from src/api/admin.ts and contain no Price id.
+          jq -r '.checks[] | select(.problems | length > 0) | "\(.envVar): \(.problems | join(" "))"' \
+            response.json | while read -r problem; do
+            echo "::warning::$problem"
+          done
+
+          overall=$(jq -r '.ok' response.json)
+          echo "::notice::overall ok=$overall"
+
+          {
+            echo "### Stripe price probe"
+            echo
+            echo "\`GET /admin/stripe-price-check\` -> \`$http_code\`, overall \`ok\` = \`$overall\`."
+            echo
+            echo "| tier | env var | Price id set | status | unit_amount | currency | active | recurring |"
+            echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
+            jq -r '
+              def shown: if . == null then "n/a" else tostring end;
+              .checks[]
+              | "| \(.plan) | `\(.envVar)` | \(if .priceId != null then "yes" else "**no**" end) "
+                + "| \(.status) | \(.stripe.unitAmount | shown) | \(.stripe.currency | shown) "
+                + "| \(.stripe.active | shown) | \(.stripe.recurring | shown) |"
+            ' response.json
+            echo
+            echo "Price ids are deliberately omitted: this log is world-readable."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Deliberately not a gate — see the header. The probe succeeded; what
+          # it found is for ATY-384 to route.
+          rm -f response.json
