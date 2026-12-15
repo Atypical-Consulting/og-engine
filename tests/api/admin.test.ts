@@ -53,7 +53,10 @@ vi.mock('stripe', () => {
             if (stripeLinks.createRejectsWith) throw stripeLinks.createRejectsWith;
             stripeLinks.created.push({ params, options });
             const id = `plink_${stripeLinks.created.length}`;
-            return { id, url: `https://buy.stripe.com/${id}` };
+            // Stripe echoes the created object back, which is what the route
+            // reads its `settings` off; mirroring that here keeps the response
+            // body in the tests honest.
+            return { id, url: `https://buy.stripe.com/${id}`, ...params };
           }),
       },
     };
@@ -206,6 +209,124 @@ describe('POST /admin/payment-links/:plan', () => {
 
     expect(res.status).toBe(201);
     expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
+  });
+
+  // The quiet half of ATY-400. A link made from Stripe's defaults collects no
+  // VAT, no tax id and no billing address, so Scale would invoice differently
+  // from the hand-made Pro link at the same amount. Same price, different total.
+  describe('settings parity with the tier we already sell', () => {
+    /** The live Pro link, at the URL `DEFAULT_PAYMENT_LINKS.pro` sends buyers to. */
+    function proLink() {
+      return {
+        id: 'plink_pro_live',
+        url: 'https://buy.stripe.com/7sY5kDcH26sI73IafFfAc01',
+        line_items: { data: [{ price: { id: 'price_pro' } }] },
+        allow_promotion_codes: true,
+        automatic_tax: { enabled: true, liability: null },
+        billing_address_collection: 'required',
+        customer_creation: 'always',
+        phone_number_collection: { enabled: false },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+        after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        // A commercial term of Pro, not a presentation setting. Must not travel.
+        subscription_data: { trial_period_days: 14 },
+      };
+    }
+
+    it('copies tax, promotion codes and address collection from the Pro link', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(201);
+      expect(stripeLinks.created[0].params).toEqual({
+        allow_promotion_codes: true,
+        automatic_tax: { enabled: true },
+        billing_address_collection: 'required',
+        customer_creation: 'always',
+        phone_number_collection: { enabled: false },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+        after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        line_items: [{ price: 'price_scale', quantity: 1 }],
+      });
+
+      const body = await res.json();
+      expect(body.settingsMirroredFrom).toEqual({ plan: 'pro', paymentLinkId: 'plink_pro_live' });
+      expect(body.settings).toEqual({
+        allowPromotionCodes: true,
+        automaticTax: true,
+        taxIdCollection: 'if_supported',
+        billingAddressCollection: 'required',
+        customerCreation: 'always',
+        phoneNumberCollection: false,
+        afterCompletion: 'redirect',
+      });
+      expect(body.warnings).toEqual([]);
+    });
+
+    it('never copies subscription_data — a trial is a commercial term of its own tier', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0].params).not.toHaveProperty('subscription_data');
+    });
+
+    it('keys the create call on the reference link, so a later reference is not refused as a reused key', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0].options).toMatchObject({
+        idempotencyKey: 'og-engine:payment-link:scale:price_scale:plink_pro_live',
+      });
+    });
+
+    it('says so loudly when there is no tier to copy from, instead of quietly shipping Stripe defaults', async () => {
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      const body = await res.json();
+      expect(body.settingsMirroredFrom).toBeNull();
+      expect(body.warnings).toHaveLength(1);
+      expect(body.warnings[0]).toContain('no automatic tax');
+    });
+
+    it('reports drift on a link that already exists rather than calling it done', async () => {
+      stripeLinks.list = [
+        proLink(),
+        {
+          id: 'plink_scale_handmade',
+          url: 'https://buy.stripe.com/plink_scale_handmade',
+          line_items: { data: [{ price: { id: 'price_scale' } }] },
+          // Made by hand with the boxes left unticked.
+          allow_promotion_codes: false,
+          automatic_tax: { enabled: false, liability: null },
+          billing_address_collection: 'auto',
+          customer_creation: 'always',
+          phone_number_collection: { enabled: false },
+          tax_id_collection: { enabled: false, required: 'never' },
+          after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        },
+      ];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.created).toBe(false);
+      expect(body.warnings).toEqual([
+        'allowPromotionCodes is false here and true on pro.',
+        'automaticTax is false here and true on pro.',
+        'taxIdCollection is "disabled" here and "if_supported" on pro.',
+        'billingAddressCollection is "auto" here and "required" on pro.',
+      ]);
+      expect(stripeLinks.created).toHaveLength(0);
+    });
   });
 
   it('refuses a tier whose Price id is not configured rather than guessing one', async () => {
