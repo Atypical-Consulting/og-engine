@@ -394,6 +394,177 @@ describe('POST /webhooks/stripe', () => {
     });
   });
 
+  // A branch that answers 200 without provisioning is invisible to Stripe — it
+  // never retries a 2xx. These assert the drop leaves a trace naming the event.
+  // (An unmapped price id is covered separately below: it fails the delivery
+  // rather than dropping it, because a retry can actually fix that one.)
+  describe('silent-drop branches are logged', () => {
+    it('logs when no local account is linked to a cancelled subscription', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_orphan',
+        type: 'customer.subscription.deleted',
+        data: { object: { id: 'sub_no_such_user' } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining('evt_orphan'),
+        expect.objectContaining({ subId: 'sub_no_such_user' }),
+      );
+      errSpy.mockRestore();
+    });
+
+    it('logs when a paid invoice belongs to a subscription we have no account for', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_orphan_invoice',
+        type: 'invoice.paid',
+        data: { object: { parent: { subscription_details: { subscription: 'sub_unknown' } } } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining('evt_orphan_invoice'),
+        expect.objectContaining({ subId: 'sub_unknown' }),
+      );
+      errSpy.mockRestore();
+    });
+  });
+
+  describe('customer.subscription.updated — upgrade vs downgrade', () => {
+    it('emails the customer when the plan actually goes up', async () => {
+      const user = createUser('goingup@example.com', 'starter');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_up', 'sub_up');
+      const { sendUpgradeEmail } = await import('../../src/email/send');
+      vi.mocked(sendUpgradeEmail).mockClear();
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_up',
+        type: 'customer.subscription.updated',
+        data: { object: { id: 'sub_up', items: { data: [{ price: { id: 'price_pro_monthly' } }] } } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(findUserByEmail('goingup@example.com')!.plan).toBe('pro');
+      expect(sendUpgradeEmail).toHaveBeenCalledWith('goingup@example.com', 'pro');
+    });
+
+    it('does not congratulate a mid-period downgrade', async () => {
+      const user = createUser('goingdown@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_down', 'sub_down');
+      const { sendUpgradeEmail } = await import('../../src/email/send');
+      vi.mocked(sendUpgradeEmail).mockClear();
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_down',
+        type: 'customer.subscription.updated',
+        data: {
+          object: { id: 'sub_down', items: { data: [{ price: { id: 'price_starter_monthly' } }] } },
+        },
+      });
+
+      expect(res.status).toBe(200);
+      // Entitlement still converges on the new plan…
+      const updated = findUserByEmail('goingdown@example.com');
+      expect(updated!.plan).toBe('starter');
+      expect(updated!.calls_limit).toBe(10_000);
+      // …but the customer is not told they were upgraded.
+      expect(sendUpgradeEmail).not.toHaveBeenCalled();
+    });
+
+    // The two fixes meet here. The event ledger and the ordering watermark
+    // decide *whether* the transition applies; the plan comparison decides what
+    // the customer is told about it. A downgrade that Stripe re-delivers, or
+    // delivers late, must come out of both gates silent — neither a second
+    // entitlement change nor a "Plan upgraded!".
+    it('is idempotent and still silent when Stripe re-delivers the same downgrade', async () => {
+      const user = createUser('replaydown@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_rd', 'sub_rd');
+      const { sendUpgradeEmail } = await import('../../src/email/send');
+      vi.mocked(sendUpgradeEmail).mockClear();
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const downgrade = {
+        id: 'evt_rd_down',
+        type: 'customer.subscription.updated',
+        created: 1_700_000_600,
+        data: {
+          object: { id: 'sub_rd', status: 'active', items: { data: [{ price: { id: 'price_starter_monthly' } }] } },
+        },
+      };
+
+      const app = await importWebhooksRoute();
+
+      const first = await postWebhook(app, downgrade);
+      expect(first.status).toBe(200);
+      expect(findUserByEmail('replaydown@example.com')!.plan).toBe('starter');
+
+      const replay = await postWebhook(app, downgrade);
+      expect(replay.status).toBe(200);
+      // The ledger claimed the id on the first delivery, so the retry never
+      // reaches the handler: same plan, same limit, still no congratulations.
+      const after = findUserByEmail('replaydown@example.com');
+      expect(after!.plan).toBe('starter');
+      expect(after!.calls_limit).toBe(PLAN_LIMITS.starter);
+      expect(sendUpgradeEmail).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('evt_rd_down'));
+      warnSpy.mockRestore();
+    });
+
+    it('neither applies nor announces a downgrade that arrives after a newer upgrade', async () => {
+      const user = createUser('lateDown@example.com', 'starter');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_ld', 'sub_ld');
+      const { sendUpgradeEmail } = await import('../../src/email/send');
+      vi.mocked(sendUpgradeEmail).mockClear();
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+
+      const upgrade = await postWebhook(app, {
+        id: 'evt_ld_up',
+        type: 'customer.subscription.updated',
+        created: 1_700_000_900,
+        data: {
+          object: { id: 'sub_ld', status: 'active', items: { data: [{ price: { id: 'price_pro_monthly' } }] } },
+        },
+      });
+      expect(upgrade.status).toBe(200);
+      expect(findUserByEmail('lateDown@example.com')!.plan).toBe('pro');
+      expect(sendUpgradeEmail).toHaveBeenCalledTimes(1);
+
+      // Distinct event id, so the ledger lets it through — only the watermark
+      // can stop it. Stripe generated it *before* the upgrade.
+      const late = await postWebhook(app, {
+        id: 'evt_ld_down',
+        type: 'customer.subscription.updated',
+        created: 1_700_000_400,
+        data: {
+          object: { id: 'sub_ld', status: 'active', items: { data: [{ price: { id: 'price_starter_monthly' } }] } },
+        },
+      });
+      expect(late.status).toBe(200);
+
+      const after = findUserByEmail('lateDown@example.com')!;
+      expect(after.plan).toBe('pro');
+      expect(after.calls_limit).toBe(PLAN_LIMITS.pro);
+      // Still exactly the one upgrade email from the event that really applied.
+      expect(sendUpgradeEmail).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('evt_ld_down'), expect.anything());
+      warnSpy.mockRestore();
+    });
+  });
+
   it('returns 500 when Stripe is not configured', async () => {
     // No vi.resetModules(): the handler reads STRIPE_SECRET_KEY per request, and
     // resetting would give the route a second `file::memory:` database.
