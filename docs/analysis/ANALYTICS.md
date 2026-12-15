@@ -105,9 +105,26 @@ A compact table from the funnel endpoint:
 ```bash
 curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/funnel?days=30" \
-  | jq -r '["PAGE","SESSIONS","SIGNUPS","CONV%"], (.rows[] | [.path, .sessions, .signups, .conversionRate]) | @tsv' \
+  | jq -r '["PAGE","SESSIONS","SIGNUPS","CONV%","SYNTH"],
+           (.rows[] | [.path, .sessions, .signups, .conversionRate, .syntheticSignups]) | @tsv' \
   | column -t
 ```
+
+### Probe signups are excluded, and the exclusion is reported
+
+Production register probes create real accounts on reserved domains
+(`probe-aty112@example.invalid`). ATY-448 removed them from `GET /admin/stats`; ATY-513 removed them
+from this endpoint too, by joining `signup_attribution` back to `users` at read time.
+
+- `totals.signups`, `totals.attributedSignups`, `totals.byConfidence`, `totals.bySource` and every
+  `rows[].signups` / `rows[].conversionRate` count real accounts only.
+- `totals.syntheticSignupsExcluded` and `rows[].syntheticSignups` report what was removed, so
+  `signups + syntheticSignupsExcluded` reproduces a pre-ATY-513 reading without a second query.
+- The join is a `LEFT JOIN`: `signup_attribution.user_id` has no foreign key, so an attribution row
+  whose account was deleted still counts as a **real** signup rather than being dropped.
+
+Nothing is backfilled or deleted — the predicate lives in `src/utils/synthetic-email.ts` and the rows
+stay auditable.
 
 ### Via SQL (direct against the database on the box)
 
@@ -124,23 +141,44 @@ WHERE created_at >= datetime('now', '-30 days')
 GROUP BY path, source, referrer_host
 ORDER BY sessions DESC;
 
--- Page → signup, last 30 days
+-- Page → signup, last 30 days.
+-- `is_probe` mirrors syntheticEmailSql() in src/utils/synthetic-email.ts: reserved
+-- domains only. The LEFT JOIN onto users keeps an orphan attribution row (deleted
+-- account) counted as real, which is what the endpoint does.
 SELECT pv.path,
        COUNT(DISTINCT pv.session_id) AS sessions,
        COALESCE(s.signups, 0)        AS signups,
-       ROUND(100.0 * COALESCE(s.signups, 0) / COUNT(DISTINCT pv.session_id), 2) AS conversion_pct
+       ROUND(100.0 * COALESCE(s.signups, 0) / COUNT(DISTINCT pv.session_id), 2) AS conversion_pct,
+       COALESCE(s.synthetic, 0)      AS synthetic_signups
 FROM page_views pv
 LEFT JOIN (
-  SELECT last_page, COUNT(*) AS signups
-  FROM signup_attribution
-  WHERE created_at >= datetime('now', '-30 days')
-  GROUP BY last_page
+  SELECT sa.last_page,
+         SUM(CASE WHEN u.email IS NULL OR NOT (
+               lower(trim(u.email)) LIKE '%@%.test'    OR lower(trim(u.email)) LIKE '%@%.example'
+            OR lower(trim(u.email)) LIKE '%@%.invalid' OR lower(trim(u.email)) LIKE '%@%.localhost'
+            OR lower(trim(u.email)) LIKE '%@example.com'
+            OR lower(trim(u.email)) LIKE '%@example.net'
+            OR lower(trim(u.email)) LIKE '%@example.org'
+         ) THEN 1 ELSE 0 END) AS signups,
+         COUNT(*) - SUM(CASE WHEN u.email IS NULL OR NOT (
+               lower(trim(u.email)) LIKE '%@%.test'    OR lower(trim(u.email)) LIKE '%@%.example'
+            OR lower(trim(u.email)) LIKE '%@%.invalid' OR lower(trim(u.email)) LIKE '%@%.localhost'
+            OR lower(trim(u.email)) LIKE '%@example.com'
+            OR lower(trim(u.email)) LIKE '%@example.net'
+            OR lower(trim(u.email)) LIKE '%@example.org'
+         ) THEN 1 ELSE 0 END) AS synthetic
+  FROM signup_attribution sa
+  LEFT JOIN users u ON u.id = sa.user_id
+  WHERE sa.created_at >= datetime('now', '-30 days')
+  GROUP BY sa.last_page
 ) s ON s.last_page = pv.path
 WHERE pv.created_at >= datetime('now', '-30 days')
 GROUP BY pv.path
 ORDER BY signups DESC, sessions DESC;
 
 -- How much of the attribution can you actually trust?
+-- Probes are not filtered here on purpose: this is the raw shape of the table.
+-- Compare it against totals.byConfidence, which is filtered.
 SELECT confidence, COUNT(*) AS signups
 FROM signup_attribution
 WHERE created_at >= datetime('now', '-30 days')
