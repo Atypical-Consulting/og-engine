@@ -7,6 +7,7 @@ import { loadRemoteImages } from '../engine/image-loader';
 import { extractMeta } from '../engine/meta-extract';
 import { renderCard } from '../engine/renderer';
 import { TEMPLATE_NAMES } from '../engine/templates';
+import { setRenderAudit } from '../middleware/render-audit';
 
 const fontNames = FONTS.map((f) => f.name);
 const gradientSlugs = GRADIENTS.map((g) => g.slug);
@@ -15,10 +16,15 @@ const formatEnum = z.enum(FORMAT_KEYS as [string, ...string[]]);
 export const renderFromUrlSchema = z.object({
   url: z.string().url('A valid URL is required.'),
   format: formatEnum.default('og'),
+  // `custom:<name>` is deliberately NOT accepted here (ATY-252). This endpoint
+  // never called findCustomTemplate, so the string reached the renderer
+  // unresolved and getTemplate() fell back to `default` — the caller got a
+  // silently wrong image with a 200. Rejecting the input is the honest
+  // behaviour; /render is where stored templates are resolved and gated.
   template: z
     .string()
-    .refine((v) => TEMPLATE_NAMES.includes(v) || v.startsWith('custom:'), {
-      message: `Template must be one of: ${TEMPLATE_NAMES.join(', ')}, or "custom:<name>"`,
+    .refine((v) => TEMPLATE_NAMES.includes(v), {
+      message: `Template must be one of: ${TEMPLATE_NAMES.join(', ')}. Custom templates ("custom:<name>") are only supported on POST /render.`,
     })
     .default('default'),
   style: z
@@ -97,6 +103,11 @@ renderFromUrlRoute.post('/render/from-url', async (c) => {
   }
 
   const data = parsed.data;
+
+  // See setRenderAudit's contract (ATY-305). The content comes from the fetched
+  // page, but the card format and template are the caller's — those are what
+  // render_history.format/template mean here.
+  setRenderAudit(c, { requestPayload: raw, format: data.format, template: data.template });
 
   // Fetch the URL
   let html: string;

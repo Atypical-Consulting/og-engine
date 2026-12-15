@@ -1,0 +1,291 @@
+name: Container memory probe
+
+# Measures what og-engine actually costs in memory on Linux, inside the real
+# production image, and compares it against what `fly.toml` buys.
+#
+# This exists because the only memory figures we had were measured on macOS /
+# arm64 (ATY-241: 238 MB warm floor, 690 MB sustained peak against a 512 MB
+# machine). Fly runs Linux on amd64, where the allocator and RSS accounting
+# differ, so those numbers could not be used to size a machine — the reason
+# ATY-241 is parked on "get the Linux number first". `ubuntu-latest` is the same
+# OS and architecture Fly runs, which is the whole point of measuring here
+# rather than on a laptop.
+#
+# Runs two refs in one cycle: on a pull request, the base branch and the head
+# branch, so the memory cost of the change under review is the delta between
+# two rows rather than a comparison against a number from another machine.
+#
+# Not a gate by default. It reports; it does not fail a PR for being over the
+# limit, because the limit is a spend decision (board approval) and not a code
+# defect. Dispatch with `fail_on_threshold` when you want it to block.
+
+on:
+  pull_request:
+    paths:
+      - 'fonts/**'
+      - 'src/engine/font*.ts'
+      - 'scripts/download-fonts.ts'
+      - 'scripts/probe-container-memory.sh'
+      - 'Dockerfile'
+      - 'fly.toml'
+      - '.github/workflows/container-memory-probe.yml'
+  workflow_dispatch:
+    inputs:
+      refs:
+        description: Comma-separated branches/tags/SHAs to measure
+        required: false
+        default: ''
+      machine_mb:
+        description: Machine memory to judge against, in MB
+        required: false
+        default: '512'
+      fail_on_threshold:
+        description: Fail the job when a ref exceeds the machine
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: container-memory-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Decide which refs to measure
+    runs-on: ubuntu-latest
+    outputs:
+      refs: ${{ steps.refs.outputs.json }}
+    steps:
+      - id: refs
+        env:
+          INPUT_REFS: ${{ inputs.refs }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          THIS_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_REFS" ]; then
+            json="$(jq -cRn --arg s "$INPUT_REFS" '$s | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))')"
+          elif [ -n "$BASE_REF" ]; then
+            # Pull request: baseline first, then the change under review.
+            json="$(jq -cn --arg b "$BASE_REF" --arg h "$HEAD_REF" '[$b, $h]')"
+          else
+            json="$(jq -cn --arg r "$THIS_REF" '[$r]')"
+          fi
+          echo "json=$json" | tee -a "$GITHUB_OUTPUT"
+
+  measure:
+    name: Measure ${{ matrix.ref }}
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+    permissions:
+      contents: read
+    steps:
+      # Two checkouts: the probe script comes from this workflow's own ref so
+      # every row is measured by identical code, while the image is built from
+      # the ref under measurement.
+      - name: Check out the probe harness
+        uses: actions/checkout@v7
+        with:
+          path: harness
+
+      - name: Check out the ref under measurement
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          path: image-src
+
+      - name: Build the production image
+        working-directory: image-src
+        run: |
+          set -euo pipefail
+          echo "sha: $(git rev-parse HEAD)"
+          docker build -t og-engine:mem .
+
+      # `ref` goes through the environment, never interpolated into the script
+      # body, so a branch name cannot become shell.
+      - name: Probe memory inside the container
+        env:
+          MACHINE_MB: ${{ inputs.machine_mb || '512' }}
+          REF: ${{ matrix.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          slug="$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "slug=$slug" >> "$GITHUB_ENV"
+          # The probe exits non-zero when a phase did not render what it claims.
+          # Stamp the sha anyway: the report needs the artifact to say which ref
+          # produced the void measurement, then re-raise so the job is red.
+          probe_rc=0
+          bash harness/scripts/probe-container-memory.sh \
+            og-engine:mem "out/mem-$slug.json" "$REF" || probe_rc=$?
+          if [ -s "out/mem-$slug.json" ]; then
+            jq --arg sha "$(git -C image-src rev-parse HEAD)" \
+               '. + {sha: $sha}' "out/mem-$slug.json" > "out/mem-$slug.tmp"
+            mv "out/mem-$slug.tmp" "out/mem-$slug.json"
+          fi
+          exit "$probe_rc"
+
+      - name: Upload the measurement
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: container-memory-${{ env.slug }}
+          path: out/
+          retention-days: 30
+
+  report:
+    name: Report the table
+    needs: measure
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: container-memory-*
+          merge-multiple: true
+          path: out
+
+      - name: Build the report
+        id: build
+        env:
+          MACHINE_MB: ${{ inputs.machine_mb || '512' }}
+        run: |
+          set -euo pipefail
+          ls -l out/ || true
+          if ! ls out/mem-*.json >/dev/null 2>&1; then
+            echo "## Container memory probe — no measurement produced" > report.md
+            echo >> report.md
+            echo "Every \`measure\` job failed before writing a result. Check the job logs." >> report.md
+            echo '[]' > all.json
+            cat report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "over=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -s 'sort_by(.label)' out/mem-*.json > all.json
+
+          # 60% of the machine is the headroom bar ATY-242 set: boot and
+          # post-load both under it means the image has room for traffic
+          # spikes, not just room to exist.
+          jq -r --argjson limit "$MACHINE_MB" '
+            def pct($v): (($v / $limit) * 1000 | round / 10 | tostring) + "%";
+            "## Container memory probe — Linux, inside the production image",
+            "",
+            "Built `docker build .` and measured on `ubuntu-latest` (same OS and",
+            "architecture Fly runs). RSS figures are the kernel'"'"'s own counters from",
+            "`/proc/<pid>/status` inside the container: `VmRSS` for the live number,",
+            "`VmHWM` for the peak, so no spike can slip between two samples.",
+            "",
+            "Judged against **\($limit) MB**, `fly.toml` `[[vm]]`. The container runs",
+            "under a real \(.[0].memory_limit_mb // 0) MB cgroup cap with swap disabled, so",
+            "`OOM killed` is the kernel'"'"'s answer and not a formality.",
+            "",
+            # A phase whose requests did not return 200 did not render the load
+            # the column claims. Say so at the top, not in a footnote.
+            (if any(.[]; (.render_failures // 0) > 0) then
+              ("> [!WARNING]",
+               "> **This measurement is void.** A render phase did not return 200 for every",
+               "> request, so the figures below describe less load than they claim.",
+               # A bare blank line here would close the alert block and drop the
+               # list out of it; every line inside has to start with `>`.
+               ">",
+               (.[] | select((.render_failures // 0) > 0) |
+                 "> - `\(.label)`: \(.event_failures) of \(.event_renders) event, " +
+                 "\(.sustained_failures) of \(.sustained_renders) og, " +
+                 "\(.story_failures) of \(.story_renders) story renders failed."),
+               "")
+            else empty end),
+            "| Ref | Boot RSS | Warm floor | After \(.[0].event_renders) event renders | Sustained peak (\(.[0].sustained_renders) renders) | Settled | Boot time |",
+            "|---|---|---|---|---|---|---|",
+            (.[] |
+              "| `\(.label)` <br> `\(.sha[0:7])` " +
+              "| \(.boot_mb) MB (\(pct(.boot_mb))) " +
+              "| \(.floor_mb) MB (\(pct(.floor_mb))) " +
+              "| \(.event_mb) MB " +
+              "| **\(.peak_mb) MB (\(pct(.peak_mb)))** " +
+              "| \(.settled_mb) MB " +
+              "| \(.boot_ms) ms |"),
+            "",
+            "Story is 1080x1920, 2.6x the pixels of OG, and is the format that decides",
+            "1 GB vs 2 GB. It renders last, so every column above is OG-only. `VmHWM` is a",
+            "high-water mark for the life of the process, so the story peak includes the OG",
+            "peak; the `on top of OG` column is what Story itself adds.",
+            "",
+            "| Ref | Story renders | RSS after story | Story peak | On top of OG | Settled |",
+            "|---|---|---|---|---|---|",
+            (.[] |
+              "| `\(.label)` | \(.story_renders) " +
+              "| \(.story_mb) MB " +
+              "| **\(.story_peak_mb) MB (\(pct(.story_peak_mb)))** " +
+              "| +\((.story_peak_mb - .peak_mb) * 10 | round / 10) MB " +
+              "| \(.story_settled_mb) MB |"),
+            "",
+            "| Ref | Font families | .ttf files | Font bytes | Image size | OOM killed |",
+            "|---|---|---|---|---|---|",
+            (.[] |
+              "| `\(.label)` | \(.fonts_families) | \(.fonts_files) " +
+              "| \(.fonts_bytes / 1048576 * 10 | round / 10) MB " +
+              "| \(.image_bytes / 1048576 | round) MB " +
+              "| \(if .oom_killed then "**yes**" else "no" end) |"),
+            "",
+            "### Verdict",
+            "",
+            (.[] |
+              if (.render_failures // 0) > 0 then
+                "- `\(.label)` — **no verdict**: \(.render_failures) render(s) failed, so nothing here was measured under the stated load."
+              else
+              "- `\(.label)` — warm floor \(if .floor_mb > ($limit * 0.6) then "**over**" else "under" end) 60% of \($limit) MB; " +
+              "sustained peak \(if .peak_mb > $limit then "**over the machine**" else "under the machine" end); " +
+              "story peak \(if .story_peak_mb > $limit then "**over the machine**" else "under the machine" end); " +
+              "boot \(.boot_ms) ms vs the \(.boot_grace_ms) ms health grace period \(if .boot_ms > .boot_grace_ms then "— **over**" else "— ok" end)."
+              end),
+            "",
+            "<sub>Each request carries a unique title so the image cache cannot serve it",
+            "without rendering. `AUTH_ENABLED=false` so the probe needs no API key, and",
+            "`RATE_LIMIT_MAX` is raised so the 100-per-minute limiter on `/render` cannot",
+            "turn a render phase into 429s; neither changes what the renderer allocates.</sub>",
+            "",
+            "<sub>Kernel: \(.[0].kernel) · Bun \(.[0].bun) · produced by",
+            "`.github/workflows/container-memory-probe.yml`</sub>"
+          ' all.json > report.md
+
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+
+          # Story counts: the machine has to hold the largest format it serves,
+          # not the smallest.
+          over="$(jq -r --argjson limit "$MACHINE_MB" '[.[] | select(.peak_mb > $limit or .story_peak_mb > $limit)] | length' all.json)"
+          echo "over=$over" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the report
+        uses: actions/upload-artifact@v7
+        with:
+          name: container-memory-report
+          path: |
+            report.md
+            all.json
+          retention-days: 30
+
+      # The one channel readable without Actions-artifact access, which is how
+      # the render probe already reports. Same reasoning applies here.
+      - name: Comment the table on the PR
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.number }}
+        run: gh pr comment "$PR" --body-file report.md
+
+      - name: Fail when a ref exceeds the machine
+        if: inputs.fail_on_threshold && steps.build.outputs.over != '0'
+        run: |
+          echo "::error::${{ steps.build.outputs.over }} ref(s) peaked above ${{ inputs.machine_mb || '512' }} MB"
+          exit 1
