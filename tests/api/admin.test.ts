@@ -200,7 +200,7 @@ describe('POST /admin/payment-links/:plan', () => {
     expect(stripeLinks.created).toHaveLength(1);
     expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
     expect(stripeLinks.created[0].options).toMatchObject({
-      idempotencyKey: 'og-engine:payment-link:scale:price_scale',
+      idempotencyKey: expect.stringMatching(/^og-engine:payment-link:scale:price_scale:[0-9a-f]{16}$/),
     });
   });
 
@@ -354,15 +354,41 @@ describe('POST /admin/payment-links/:plan', () => {
       expect(body.warnings).toEqual([]);
     });
 
-    it('keys the create call on the reference link, so a later reference is not refused as a reused key', async () => {
+    // The regression that wedged production for `scale`. Run 49492792312 sent
+    // `customer_creation` and Stripe refused the payload; og-engine#180 removed
+    // the field; run 49497476003 replayed the *old* key with the *new* payload
+    // and got `StripeIdempotencyError`. A key that cannot move when the payload
+    // moves locks the tier out for Stripe's full 24h key lifetime.
+    it('gives a changed payload a different key, so a fixed payload is not refused as a reused one', async () => {
       stripeLinks.list = [proLink()];
+      const first = await createApp();
+      await postPaymentLink(first, 'scale', 'test_admin_secret');
+      const beforeFix = stripeLinks.created[0].options?.idempotencyKey;
 
-      const app = await createApp();
-      await postPaymentLink(app, 'scale', 'test_admin_secret');
+      // Exactly the shape of #180: same plan, same price, same reference link —
+      // only what we send Stripe differs.
+      stripeLinks.created = [];
+      stripeLinks.list = [{ ...proLink(), billing_address_collection: 'auto' }];
+      const second = await createApp();
+      await postPaymentLink(second, 'scale', 'test_admin_secret');
+      const afterFix = stripeLinks.created[0].options?.idempotencyKey;
 
-      expect(stripeLinks.created[0].options).toMatchObject({
-        idempotencyKey: 'og-engine:payment-link:scale:price_scale:plink_pro_live',
-      });
+      expect(afterFix).not.toBe(beforeFix);
+      expect(beforeFix).toMatch(/^og-engine:payment-link:scale:price_scale:[0-9a-f]{16}$/);
+    });
+
+    it('gives an unchanged payload the same key, so an ordinary retry still collides', async () => {
+      stripeLinks.list = [proLink()];
+      const first = await createApp();
+      await postPaymentLink(first, 'scale', 'test_admin_secret');
+      const firstKey = stripeLinks.created[0].options?.idempotencyKey;
+
+      stripeLinks.created = [];
+      stripeLinks.list = [proLink()];
+      const second = await createApp();
+      await postPaymentLink(second, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0].options?.idempotencyKey).toBe(firstKey);
     });
 
     it('says so loudly when there is no tier to copy from, instead of quietly shipping Stripe defaults', async () => {

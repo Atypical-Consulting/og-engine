@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import Stripe from 'stripe';
 import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS, type PaidPlan } from '../billing/prices';
@@ -460,6 +461,64 @@ function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentL
 }
 
 /**
+ * The `Idempotency-Key` for one `paymentLinks.create`, fingerprinted on the
+ * params actually being sent.
+ *
+ * Stripe binds a key to the *payload* it first saw, and it binds it on failure
+ * too. Replaying a key with a changed payload is `StripeIdempotencyError`, and
+ * the key lives for 24h. So a key derived only from identifiers wedges the
+ * route for a day the moment a bug fix changes the params:
+ *
+ *   1. Run 49492792312 (`a956a54`) sent `customer_creation` and Stripe refused
+ *      it with `StripeInvalidRequestError` — key recorded against that payload.
+ *   2. og-engine#180 removed the field. Run 49497476003 (`8442598`) sent the
+ *      corrected payload under the *same* `scale:<priceId>:<referenceLinkId>`
+ *      key, because none of those three identifiers had changed, and Stripe
+ *      answered `StripeIdempotencyError`. Scale stayed unbuyable (ATY-402).
+ *
+ * Hashing the params fixes the direction that was wrong without loosening the
+ * one that was right: an identical retry still collides (same payload, same
+ * key), while a payload we genuinely changed gets a key of its own. The
+ * reference link id no longer needs to be in the key by hand — it only ever
+ * mattered because it changes the params, and now the params are the key.
+ *
+ * This is not what stops a tier getting two links. That is the `active: true`
+ * scan on `priceId` above, which holds beyond the 24h window the key does not.
+ */
+function paymentLinkIdempotencyKey(plan: PaidPlan, priceId: string, params: Stripe.PaymentLinkCreateParams): string {
+  const fingerprint = createHash('sha256').update(stableStringify(params)).digest('hex').slice(0, 16);
+
+  return `og-engine:payment-link:${plan}:${priceId}:${fingerprint}`;
+}
+
+/**
+ * `JSON.stringify` with object keys sorted at every depth.
+ *
+ * Needed because the fingerprint must change when a *value* changes and must
+ * not change when only key order does — `settingsCreateParams` assigns its
+ * fields conditionally, so the insertion order of an unchanged payload is not
+ * stable across edits to that function.
+ *
+ * Written out rather than using `JSON.stringify`'s replacer-array form: that
+ * form filters by key name at every level, so a top-level key list silently
+ * flattens `automatic_tax: { enabled: true }` to `{}` and two payloads that
+ * differ only in a nested value would fingerprint identically.
+ */
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`);
+    return `{${entries.join(',')}}`;
+  }
+
+  return JSON.stringify(value) ?? 'null';
+}
+
+/**
  * Same checkout URL ignoring host case, trailing slash and any query we append
  * for attribution.
  *
@@ -631,16 +690,14 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
       }
     }
 
-    const link = await stripe.paymentLinks.create(
-      { ...(reference ? settingsCreateParams(reference.link) : {}), line_items: [{ price: priceId, quantity: 1 }] },
-      // Scoped to the price *and* the reference link, not just the plan.
-      // Repointing a tier at a new Price must be allowed to create a new link,
-      // and Stripe rejects a reused key whose params changed — which is exactly
-      // what happens when a reference link appears between two calls.
-      {
-        idempotencyKey: `og-engine:payment-link:${plan}:${priceId}${reference ? `:${reference.link.id}` : ''}`,
-      },
-    );
+    const createParams: Stripe.PaymentLinkCreateParams = {
+      ...(reference ? settingsCreateParams(reference.link) : {}),
+      line_items: [{ price: priceId, quantity: 1 }],
+    };
+
+    const link = await stripe.paymentLinks.create(createParams, {
+      idempotencyKey: paymentLinkIdempotencyKey(plan, priceId, createParams),
+    });
 
     return c.json(
       {
