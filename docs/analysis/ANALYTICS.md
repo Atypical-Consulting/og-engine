@@ -180,19 +180,51 @@ line. `bouncedNoLink` is the counter that catches it. **Read it first; it is zer
 
 Bots and prefetches are dropped with the same `isAutomatedClient()` / `isPrefetch()` helpers the
 page-view tracker uses: a prefetched `/upgrade/pro` is not intent, and counting it would turn the
-free→paid rate into noise. `ANALYTICS_ENABLED=false` turns the write off, like page views.
+free→paid rate into noise.
+
+### The swallow is observable
 
 The whole write is wrapped. A sick database, a missing salt or a schema that has not converged costs us
 the row, never the sale — `tests/analytics/upgrade-clicks.test.ts` proves that by dropping the table and
 asserting the `302` still lands on `buy.stripe.com`.
 
+But a swallowed insert and a click that never happened leave the same absence of a row and the same zero
+in the aggregate, and the error term is not random — writes fail under contention, i.e. correlated with
+traffic — so the counter would under-report hardest exactly when the number matters most. A metric with
+an invisible, load-correlated error term is worse than a missing one. So:
+
+- the catch logs under its own prefix, `[upgrade-click]`, never the page-view tracker's `[analytics]`;
+- every drop is counted in `src/analytics/write-failures.ts` and reported as
+  `upgradeClicks.writeFailures` next to the counts.
+
+That tally is **deliberately not a table.** The failures it counts are database failures, so a counter
+stored in the same database would disappear exactly when it has something to say. The cost is that it
+resets when the process restarts, which is why `since` is reported next to it: `dropped: 0` means "none
+since `since`", never "none ever". A non-zero value is trustworthy; a zero is a weaker claim than the
+click counts themselves.
+
+For the same reason the *read* is wrapped too. Drop `upgrade_clicks` under a running process and the
+unwrapped query answered `500`, taking the signup funnel numbers and the drop tally down with it. The
+block now degrades to `available: false` with the reason and the tally, and the counts are **omitted
+rather than zeroed** — `clicks: 0` would quietly read as a quiet week.
+
+### `ANALYTICS_ENABLED=false` switches the revenue counter off too
+
+This is a deliberate choice, not an oversight. `analyticsEnabled()` is the privacy switch for everything
+that hashes a visitor's IP, and this route hashes it through `identifyVisitor()`, so the flag has to
+reach it. The consequence is that one env var now also switches off the free→paid measurement — the
+funnel's only read on the step that produces MRR. The route keeps selling either way; it just stops
+being measurable. The old promise in `src/middleware/analytics.ts` that "nothing else in the request
+path depends on it" is no longer true and the comment there now names the new blast radius.
+
 No Stripe `price_` id and no Payment Link URL is stored or returned; the table holds the plan slug only.
 
 ```bash
-# The free→paid multiplier, read straight off the funnel endpoint
+# The free→paid multiplier, read straight off the funnel endpoint.
+# Check `writeFailures.dropped` and `available` before you quote the counts.
 curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/funnel?days=30" \
-  | jq '.upgradeClicks | {clicks, toStripe, bouncedNoLink, bouncedUnknownPlan}'
+  | jq '.upgradeClicks | {available, clicks, toStripe, bouncedNoLink, bouncedUnknownPlan, writeFailures}'
 
 # Tier mix and surface attribution
 curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \

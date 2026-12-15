@@ -11,6 +11,7 @@
 
 import type { Context } from 'hono';
 import { Hono } from 'hono';
+import { upgradeClickDrops } from '../analytics/write-failures';
 import {
   getFunnelTotals,
   getPageFunnel,
@@ -72,6 +73,14 @@ analyticsRoute.get('/admin/analytics/pages', (c) => {
  * funnel, and any other value means buyers for that plan are being returned to
  * the pricing page because its Payment Link is unset. Counts only; no visitor
  * hash, no user id and no Payment Link or `price_` id is returned.
+ *
+ * Read `upgradeClicks.writeFailures` second, and before you trust any of the
+ * numbers above it. `GET /upgrade/:plan` swallows a failing insert so the buyer
+ * still reaches Stripe, which means a dropped row and a click that never
+ * happened read identically. `dropped` is how many rows we know we lost — and
+ * because it is held in process memory rather than in the database it is
+ * reporting on, a non-zero value is trustworthy while a zero only ever means
+ * "none since `since`".
  */
 analyticsRoute.get('/admin/analytics/funnel', (c) => {
   const denied = denyUnlessAdmin(c);
@@ -84,9 +93,36 @@ analyticsRoute.get('/admin/analytics/funnel', (c) => {
     networkAttributionWindowMinutes: NETWORK_ATTRIBUTION_WINDOW_MINUTES,
     totals: getFunnelTotals(days),
     rows: getPageFunnel(days),
-    upgradeClicks: getUpgradeClicks(days),
+    upgradeClicks: upgradeClickReport(days),
   });
 });
+
+/**
+ * The upgrade-click block, which never takes the rest of the funnel down with it.
+ *
+ * Found by exercising it: drop `upgrade_clicks` under a running process and the
+ * unwrapped read threw, so the endpoint answered 500 — losing the signup funnel
+ * numbers *and* the write-failure tally, in the exact failure the tally exists to
+ * report. Keeping the counter out of the database buys nothing if the only way to
+ * read it is a query against that database.
+ *
+ * On a failed read the counts are **omitted entirely** rather than zeroed:
+ * `available: false` cannot be misread, where `clicks: 0` would quietly look like
+ * a quiet week.
+ */
+function upgradeClickReport(days: number) {
+  const writeFailures = upgradeClickDrops();
+  try {
+    return { available: true as const, ...getUpgradeClicks(days), writeFailures };
+  } catch (err) {
+    console.error('[upgrade-click] could not read the click counts', err);
+    return {
+      available: false as const,
+      reason: err instanceof Error ? err.message.slice(0, 200) : 'unknown',
+      writeFailures,
+    };
+  }
+}
 
 /**
  * Question 3 — the 402 `plan_required` refusals (ATY-404).

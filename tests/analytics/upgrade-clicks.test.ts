@@ -10,6 +10,7 @@
 
 import { Hono } from 'hono';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetUpgradeClickDrops, upgradeClickDrops } from '../../src/analytics/write-failures';
 import { analyticsRoute } from '../../src/api/analytics';
 import { upgradeRoute } from '../../src/api/upgrade';
 import { closeDb, createSession, createUser } from '../../src/db';
@@ -31,6 +32,7 @@ beforeEach(() => {
   delete process.env.ANALYTICS_ENABLED;
   for (const key of Object.values(PAYMENT_LINK_ENV_KEYS)) delete process.env[key];
   analyticsDb();
+  resetUpgradeClickDrops();
   app = new Hono();
   app.route('/', analyticsRoute);
   app.route('/', upgradeRoute);
@@ -174,7 +176,9 @@ describe('GET /upgrade/:plan — the write can never cost us the sale', () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.get('Location')).toContain('buy.stripe.com');
-    expect(logged).toHaveBeenCalledWith(expect.stringContaining('[upgrade]'), expect.anything());
+    // Its own prefix, not the page-view tracker's `[analytics]` — the two
+    // failures have different consequences and must grep apart.
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('[upgrade-click]'), expect.anything());
     logged.mockRestore();
   });
 
@@ -186,6 +190,31 @@ describe('GET /upgrade/:plan — the write can never cost us the sale', () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.get('Location')).toBe('/pricing/');
+    logged.mockRestore();
+  });
+
+  it('counts the drop so a lost row cannot read as a click that never happened', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    analyticsDb().exec('DROP TABLE upgrade_clicks');
+
+    await click('/upgrade/pro');
+    await click('/upgrade/scale');
+
+    const drops = upgradeClickDrops();
+    expect(drops.dropped).toBe(2);
+    expect(drops.firstAt).not.toBeNull();
+    expect(drops.lastError).toContain('upgrade_clicks');
+    logged.mockRestore();
+  });
+
+  it('keeps the drop counter out of the database it reports on', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    analyticsDb().exec('DROP TABLE upgrade_clicks');
+    await click('/upgrade/pro');
+
+    // The whole point: the tally survives a database that cannot be written to,
+    // so it is still readable in exactly the failure it exists to report.
+    expect(upgradeClickDrops().dropped).toBe(1);
     logged.mockRestore();
   });
 });
@@ -219,7 +248,11 @@ describe('GET /admin/analytics/funnel — upgrade clicks', () => {
     });
     expect(res.status).toBe(200);
     return (await res.json()) as {
-      upgradeClicks: ReturnType<typeof getUpgradeClicks>;
+      upgradeClicks: Partial<ReturnType<typeof getUpgradeClicks>> & {
+        available: boolean;
+        reason?: string;
+        writeFailures: ReturnType<typeof upgradeClickDrops>;
+      };
     };
   }
 
@@ -245,7 +278,49 @@ describe('GET /admin/analytics/funnel — upgrade clicks', () => {
   it('reads zero on an empty window instead of omitting the counter', async () => {
     const { upgradeClicks } = await funnel();
 
-    expect(upgradeClicks).toMatchObject({ clicks: 0, toStripe: 0, bouncedNoLink: 0, bouncedUnknownPlan: 0 });
+    expect(upgradeClicks).toMatchObject({
+      available: true,
+      clicks: 0,
+      toStripe: 0,
+      bouncedNoLink: 0,
+      bouncedUnknownPlan: 0,
+    });
+  });
+
+  it('degrades to available:false rather than 500ing the whole funnel when the read fails', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await click('/upgrade/pro');
+    analyticsDb().exec('DROP TABLE upgrade_clicks');
+    await click('/upgrade/scale');
+
+    const { upgradeClicks } = await funnel();
+
+    // No `clicks: 0` to mistake for a quiet week, the signup funnel above it
+    // still answers 200, and the drop tally survives the thing it reports on.
+    expect(upgradeClicks.available).toBe(false);
+    expect(upgradeClicks.clicks).toBeUndefined();
+    expect(upgradeClicks.reason).toContain('upgrade_clicks');
+    expect(upgradeClicks.writeFailures.dropped).toBe(1);
+    logged.mockRestore();
+  });
+
+  it('reports the dropped writes next to the counts, so a zero can be trusted', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    analyticsDb().exec('DROP TABLE upgrade_clicks');
+    await click('/upgrade/pro');
+    analyticsDb().exec(
+      'CREATE TABLE upgrade_clicks (id TEXT PRIMARY KEY, plan TEXT, outcome TEXT, user_id TEXT, visitor_hash TEXT, source TEXT, referrer_host TEXT, referrer_path TEXT, created_at TEXT)',
+    );
+    await click('/upgrade/pro');
+
+    const { upgradeClicks } = await funnel();
+
+    // One click recorded, one lost. Without `writeFailures` those two look like
+    // one click and nothing else — which is the whole hazard.
+    expect(upgradeClicks.clicks).toBe(1);
+    expect(upgradeClicks.writeFailures.dropped).toBe(1);
+    expect(upgradeClicks.writeFailures.since).toEqual(expect.any(String));
+    logged.mockRestore();
   });
 
   it('returns no visitor hash, no user id, no raw IP and no price_ id', async () => {

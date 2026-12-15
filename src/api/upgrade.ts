@@ -8,6 +8,7 @@ import {
   normalisePath,
   referrerHost,
 } from '../analytics/identity';
+import { recordUpgradeClickDrop } from '../analytics/write-failures';
 import { getCookie } from '../auth/middleware';
 import { getDailySalt, recordUpgradeClick, type UpgradeClickOutcome } from '../db/analytics';
 import { findSessionByToken, findUserById } from '../db/index';
@@ -81,6 +82,19 @@ upgradeRoute.get('/upgrade/:plan', (c) => {
  * Bots and prefetches are dropped using the same helpers the page-view tracker
  * uses. A prefetched `/upgrade/pro` is not intent, and counting it would make the
  * free→paid rate in the weekly report noise rather than a number.
+ *
+ * The swallow is *observable*: a dropped write is counted in
+ * `src/analytics/write-failures.ts` and reported by `GET /admin/analytics/funnel`
+ * next to the click counts, under its own log prefix. Otherwise a dropped insert
+ * and a click that never happened would read identically — and dropped writes
+ * correlate with traffic, so the counter would be wrong hardest exactly when the
+ * number matters most.
+ *
+ * `ANALYTICS_ENABLED=false` turns this off along with page views. That is the
+ * deliberate choice and it has a cost: the flag now also switches off the
+ * free→paid measurement. It is the privacy switch, and this route hashes the
+ * client IP via `identifyVisitor()`, so the flag has to reach it — see the note
+ * on `analyticsEnabled()`.
  */
 function recordClick(c: Context, plan: string, outcome: UpgradeClickOutcome, user: CheckoutIdentity | null): void {
   if (!analyticsEnabled()) return;
@@ -105,7 +119,10 @@ function recordClick(c: Context, plan: string, outcome: UpgradeClickOutcome, use
       referrerPath: sameOriginPath(referrer, refHost, selfHost),
     });
   } catch (err) {
-    console.error('[upgrade] failed to record the click — the redirect still stands', err);
+    // Its own prefix, not the page-view tracker's: these two failures have very
+    // different consequences and must be greppable apart in the Fly logs.
+    console.error('[upgrade-click] dropped the click row — the redirect still stands', err);
+    recordUpgradeClickDrop(err);
   }
 }
 
