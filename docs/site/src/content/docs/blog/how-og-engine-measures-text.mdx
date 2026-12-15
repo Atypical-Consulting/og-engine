@@ -193,8 +193,8 @@ curl -s -X POST https://og-engine.com/validate \
 First call, then the same call again:
 
 ```json
-{"fits":true,"title":{"lines":2,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":1.32}
-{"fits":true,"title":{"lines":2,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":0.03}
+{"fits":true,"format":"og","title":{"lines":2,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":0.69}
+{"fits":true,"format":"og","title":{"lines":2,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":0.02}
 ```
 
 No API key, no account — `/validate` is open. Note `font` is a top-level field on this endpoint, not nested under `style`.

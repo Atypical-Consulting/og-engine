@@ -187,9 +187,10 @@ Check if text fits without generating an image. Ultra-fast.
 ```json
 {
   "fits": true,
-  "title": { "lines": 2, "maxLines": 3, "overflow": false },
+  "format": "og",
+  "title": { "lines": 1, "maxLines": 3, "overflow": false },
   "description": { "lines": 1, "maxLines": 4, "overflow": false },
-  "computeTimeMs": 0.12
+  "computeTimeMs": 0.43
 }
 ```
 

@@ -225,13 +225,13 @@ curl -X POST https://og-engine.com/validate \
 ```
 
 ```json
-{"fits":false,"title":{"lines":4,"maxLines":3,"overflow":true},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":0.56}
+{"fits":false,"format":"og","title":{"lines":4,"maxLines":3,"overflow":true},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":1.09}
 ```
 
 Add `"autoFit": true` and it tells you the type sizes that would fit instead:
 
 ```json
-{"fits":true,"autoFit":{"titleSize":38,"descSize":22},"title":{"lines":3,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":2.76}
+{"fits":true,"format":"og","autoFit":{"titleSize":38,"descSize":22},"title":{"lines":3,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":6.01}
 ```
 
 One measured caveat: `/validate` counts lines with the same whitespace rule as the renderer, so for a title in a space-free script it answers `"fits": true` for text that visibly overruns the card. Trust it for Latin, Cyrillic, Greek and Arabic; for CJK, render once and look at the PNG.
