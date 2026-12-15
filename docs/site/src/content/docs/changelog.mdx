@@ -43,7 +43,11 @@ Five canonical format presets covering every major platform:
 
 ### Fonts
 
-Eight pre-loaded font families — including CJK and Arabic support:
+Eight pre-loaded font families, including CJK and Arabic coverage. Coverage is
+selected, not automatic: the engine draws with the family named in `style.font` and
+does not fall back across the rest of the catalogue, so non-Latin text needs the
+matching Noto family named explicitly — see
+[Non-Latin scripts](/guides/customizing-styles/#non-latin-scripts-you-have-to-name-the-family).
 
 - **Outfit** — Modern geometric sans-serif (default). Best for tech and SaaS.
 - **Inter** — Neutral, screen-optimized. Best for data-heavy content.
