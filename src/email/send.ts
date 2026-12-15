@@ -102,7 +102,7 @@ const ENFORCED_FEATURE_LABELS: Record<string, string> = {
  * in the same period, the lookup would say 50,000 and understate their own quota
  * by 150,000 renders. Read the column.
  *
- * Copy owned by ATY-332 (`downgrade-email` document, revision 2) — every
+ * Copy owned by ATY-332 (`downgrade-email` document, revision 3) — every
  * sentence below is theirs. Do not reword it here.
  */
 export async function sendTierDowngradeEmail(
@@ -144,13 +144,21 @@ export async function sendTierDowngradeEmail(
   // subscriber.
   const lostFeaturesHtml = lost.length > 0 ? `<p>No longer included, from now: ${lost.join(', ')}.</p>` : '';
 
+  // On a second step-down inside one period the catalogue limit of the plan they
+  // are leaving is not the ceiling they actually held: a Scale subscriber stepped
+  // down to Pro is labelled `pro` while holding 200,000. Naming 50,000 here would
+  // contradict the held ceiling named in the next sentence, so when the two
+  // disagree the clause names the plan and drops the number.
+  const previousAllowance =
+    heldLimit === previousLimit ? `${previousLimit.toLocaleString()} on ${previousPlanName}` : previousPlanName;
+
   await resend.emails.send({
     from: FROM,
     to: email,
     subject: `OG Engine plan changed to ${planName}`,
     html: `
       <h2>Plan changed</h2>
-      <p>Your plan is now <strong>${planName}</strong> (€${price}/month) with <strong>${limit.toLocaleString()}</strong> renders/month — down from ${previousLimit.toLocaleString()} on ${previousPlanName}.</p>
+      <p>Your plan is now <strong>${planName}</strong> (€${price}/month) with <strong>${limit.toLocaleString()}</strong> renders/month — down from ${previousAllowance}.</p>
       <p><strong>Your current quota is not cut today.</strong> You keep the <strong>${heldLimit.toLocaleString()}</strong> renders you already paid for until your next invoice is paid — you are at ${callsUsed.toLocaleString()} of them. When that invoice is paid, the counter resets to zero and the ${planName} limit of ${limit.toLocaleString()} takes over.</p>
       ${overQuotaHtml}
       ${lostFeaturesHtml}

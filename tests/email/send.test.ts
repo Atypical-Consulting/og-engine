@@ -53,7 +53,7 @@ describe('email/send', () => {
 
   // ATY-332 / ATY-337. These assertions exist because this email makes promises
   // about money the customer has already spent. The copy is owned by ATY-332's
-  // `downgrade-email` document, revision 2; each check below is one of the six
+  // `downgrade-email` document, revision 3; each check below is one of the seven
   // things its §10 asks a reviewer to confirm.
   describe('sendTierDowngradeEmail', () => {
     async function sent(
@@ -91,6 +91,10 @@ describe('email/send', () => {
       const { html } = await sent('double@example.com', 'starter', 'pro', 1_204, 200_000);
       expect(html).toContain('You keep the <strong>200,000</strong> renders you already paid for');
       expect(html).not.toContain('You keep the <strong>50,000</strong>');
+      // Revision 3: the opening clause must not name 50,000 either — two figures
+      // for the same ceiling, one sentence apart, and the first one false.
+      expect(html).not.toContain('down from 50,000 on Pro');
+      expect(html).toContain('down from Pro.');
     });
 
     it('invents no renewal date — there is none in the schema to print', async () => {
