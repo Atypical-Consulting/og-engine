@@ -17,6 +17,8 @@ import {
 const stripePrices = vi.hoisted(() => {
   class StripeError extends Error {
     code?: string;
+    /** Set without `code` on a parameter rejection — the shape the live run returned. */
+    param?: string;
   }
   return {
     StripeError,
@@ -73,7 +75,18 @@ vi.mock('stripe', () => {
             // Stripe echoes the created object back, which is what the route
             // reads its `settings` off; mirroring that here keeps the response
             // body in the tests honest.
-            return { id, url: `https://buy.stripe.com/${id}`, ...params };
+            //
+            // `customer_creation` is echoed even though it cannot be sent: on a
+            // subscription-mode link Stripe always reports `always`, while
+            // refusing the field as input. That asymmetry is what made the
+            // first live run fail, so the fake reproduces it rather than
+            // defaulting the field away and hiding it again.
+            return {
+              id,
+              url: `https://buy.stripe.com/${id}`,
+              customer_creation: 'always',
+              ...params,
+            };
           }),
       },
     };
@@ -273,7 +286,6 @@ describe('POST /admin/payment-links/:plan', () => {
         allow_promotion_codes: true,
         automatic_tax: { enabled: true },
         billing_address_collection: 'required',
-        customer_creation: 'always',
         phone_number_collection: { enabled: false },
         tax_id_collection: { enabled: true, required: 'if_supported' },
         after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
@@ -301,6 +313,45 @@ describe('POST /admin/payment-links/:plan', () => {
       await postPaymentLink(app, 'scale', 'test_admin_secret');
 
       expect(stripeLinks.created[0].params).not.toHaveProperty('subscription_data');
+    });
+
+    // This one is paid for. The first live run (Actions 49492792312) sent
+    // `customer_creation: 'always'`, read straight off the Pro link, and Stripe
+    // answered `StripeInvalidRequestError` — the field can only be set in
+    // `payment` and `setup` mode, and every tier here is a recurring price.
+    // Stripe reports the field on a subscription link but refuses it as input,
+    // the SDK types do not encode the restriction, and the fake Stripe below
+    // accepts anything, so nothing except the live API said no. This test is
+    // what says no now.
+    it('never copies customer_creation — Stripe refuses it on a subscription link', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(201);
+      expect(stripeLinks.created[0].params).not.toHaveProperty('customer_creation');
+    });
+
+    // The same field, from the other side: it is still worth *reporting*, and
+    // it must never appear as drift, because the create job hard-stops on any
+    // warning and no operator could close this one.
+    it('reports customerCreation but never counts it as drift', async () => {
+      const handmade = {
+        ...proLink(),
+        id: 'plink_scale_handmade',
+        url: 'https://buy.stripe.com/plink_scale_handmade',
+        line_items: { data: [{ price: { id: 'price_scale' } }] },
+        customer_creation: 'if_required',
+      };
+      stripeLinks.list = [proLink(), handmade];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      const body = await res.json();
+      expect(body.settings.customerCreation).toBe('if_required');
+      expect(body.warnings).toEqual([]);
     });
 
     it('keys the create call on the reference link, so a later reference is not refused as a reused key', async () => {
@@ -398,6 +449,24 @@ describe('POST /admin/payment-links/:plan', () => {
     const body = await res.text();
     expect(body).toContain('api_key_expired');
     expect(body).not.toContain('1234');
+  });
+
+  // The first live run returned `StripeInvalidRequestError` and nothing else,
+  // so it took a source read to learn which field Stripe had objected to.
+  // `param` is a name from Stripe's own schema, not a message, so echoing it
+  // costs no disclosure and saves the next dispatch.
+  it('names the rejected parameter, without echoing the message that carries it', async () => {
+    const err = new stripePrices.StripeError('Received unknown parameter: customer_creation on sk_live_1234');
+    err.param = 'customer_creation';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.param).toBe('customer_creation');
+    expect(JSON.stringify(body)).not.toContain('1234');
   });
 });
 
