@@ -1,5 +1,13 @@
 # OG Engine Documentation & User Manual — Design Spec
 
+> **Superseded in part (2026-12-14, ATY-188).** This dated record states WebP output as Starter+ —
+> here in the Section 7 content outline, in the request-parameters table, and as a
+> `403 plan_required` row in the error table — the last two read as an API contract. That is no longer
+> true: `png`, `webp` and `pdf` are free on every plan, including Free, each costs exactly one render,
+> and asking for WebP never returns `plan_required`. The record is preserved as written — see
+> `docs/analysis/DECISIONS.md` for the current decision and
+> `tests/api/render-output-formats.test.ts` for the guard.
+
 > **Goal:** Build a complete, Stripe-quality documentation site before writing any API code. The docs become the definitive spec. An embedded interactive playground (client-side Canvas from the POC) lets visitors try the product before it exists.
 
 ---

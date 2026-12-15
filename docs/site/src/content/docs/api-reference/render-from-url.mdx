@@ -26,7 +26,7 @@ POST https://og-engine.com/render/from-url
 | `format` | string | No | `"og"` | Output image format preset: `og`, `twitter`, `square`, `linkedin`, `story`, `readme` |
 | `template` | string | No | `"default"` | Template to use. Supports all 13 built-in templates and `custom:<name>` (Scale plan). |
 | `style` | object | No | — | Style overrides applied after content extraction. Same fields as [POST /render](/api-reference/render/) `style`. |
-| `output.format` | string | No | `"png"` | `png`, `pdf`, `webp` (Starter+) |
+| `output.format` | string | No | `"png"` | `png`, `pdf`, `webp` — all plans, all cost one render |
 | `output.quality` | number | No | `90` | 1–100 (WebP only) |
 
 ## Example Request
@@ -78,10 +78,10 @@ On success, the response body is the raw binary image. HTTP status: `200`. Respo
 | 400 | `missing_field` | `url` not provided |
 | 400 | `invalid_url` | `url` is not a valid HTTPS URL |
 | 401 | `unauthorized` | Missing or invalid API key |
-| 402 | `plan_required` | WebP output requested on Free plan |
 | 422 | `fetch_failed` | OG Engine could not fetch the URL (network error, timeout, or non-2xx HTTP response) |
 | 422 | `no_content` | Page was fetched but no usable title could be extracted |
-| 429 | `rate_limited` | Monthly quota exceeded |
+| 429 | `quota_exceeded` | Monthly render quota exceeded |
+| 429 | `rate_limit_exceeded` | Per-IP request window exhausted (100 per minute) |
 | 500 | `server_error` | Internal error |
 
 ### `fetch_failed` Details

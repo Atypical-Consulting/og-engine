@@ -143,10 +143,56 @@ WHERE created_at >= datetime('now', '-30 days')
 GROUP BY confidence;
 ```
 
+## Plan-gate refusals (`plan_gate_rejections`)
+
+Every `402 plan_required` is appended to `plan_gate_rejections` by `planRequiredResponse()`
+(`src/middleware/auth.ts`), which is the single refusal body shared by `planGate` and the `custom:`
+branch of `/render` (ATY-252).
+
+This is the only demand signal the paid tiers have above the quota ladder. A 402 on
+`custom_templates` is a caller who built a custom template and tried to use it — i.e. a
+self-identified Scale prospect — and no Scale checkout exists yet, so that intent is invisible
+everywhere else in the funnel.
+
+| Column | Value |
+|---|---|
+| `feature` | the `FEATURE_GATES` key that refused, e.g. `custom_templates`, `batch`, `cdn` |
+| `plan` | the caller's plan at the moment of refusal |
+| `method` | HTTP method |
+| `endpoint` | the **registered** route path, e.g. `/templates` or `/templates/:id` |
+
+No API key, no email, no user id, no template name or contents — plan and route only, so a
+`DELETE /templates/:id` never stores the id. The write is best-effort and wrapped: a logging failure
+must never turn a 402 into a 500. It is deliberately **not** behind `ANALYTICS_ENABLED`, which governs
+docs page-view tracking (visitor hashes); this table holds no visitor data and is billing signal.
+
+```sql
+-- custom_templates 402s in the last 7 days, grouped by plan
+SELECT plan, COUNT(*) AS rejections
+FROM plan_gate_rejections
+WHERE feature = 'custom_templates'
+  AND created_at >= datetime('now', '-7 days')
+GROUP BY plan
+ORDER BY rejections DESC;
+
+-- Same window, broken out by the endpoint they hit
+SELECT plan, method, endpoint, COUNT(*) AS rejections
+FROM plan_gate_rejections
+WHERE feature = 'custom_templates'
+  AND created_at >= datetime('now', '-7 days')
+GROUP BY plan, method, endpoint
+ORDER BY rejections DESC;
+```
+
+`getPlanGateRejections(days, feature?)` (`src/db/analytics.ts`) returns the second query's rows.
+Unlike `page_views`, these rows are **not** covered by `purgeOldAnalytics` — they carry no identity,
+and the series is the only history of paid-tier demand we have.
+
 ## Event schema — do not rename these
 
 `source` values: `direct`, `organic_search`, `ai_assistant`, `social`, `referral`, `campaign`.
 `confidence` values: `explicit`, `visitor`, `network`, `none`.
+`plan_gate_rejections.feature` values: the `FEATURE_GATES` keys in `src/middleware/auth.ts`.
 
 Renaming any of them silently destroys the historical funnel. Add a value rather than repurposing one.
 

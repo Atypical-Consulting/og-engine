@@ -161,11 +161,20 @@ export function createOpenApiSpec() {
           },
           responses: {
             '200': {
-              description: 'ZIP archive of rendered images',
+              description:
+                'ZIP archive of rendered images. When at least one item failed, the archive also contains errors.json.',
               headers: {
                 'X-Batch-Count': {
                   schema: { type: 'integer' },
                   description: 'Number of images rendered',
+                },
+                'X-Batch-Errors': {
+                  schema: { type: 'integer' },
+                  description: 'Number of items that failed; those items are listed in errors.json',
+                },
+                'X-Render-Time-Ms': {
+                  schema: { type: 'number' },
+                  description: 'Total server-side render time for the batch, in milliseconds',
                 },
               },
               content: {
@@ -329,12 +338,11 @@ export function createOpenApiSpec() {
       schemas: {
         RenderRequest: {
           type: 'object',
-          required: ['title'],
+          required: ['format', 'title'],
           properties: {
             format: {
               type: 'string',
-              enum: ['og', 'twitter', 'square', 'linkedin', 'story'],
-              default: 'og',
+              enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'],
               description: 'Output image format/dimensions',
             },
             template: {
@@ -362,7 +370,7 @@ export function createOpenApiSpec() {
                 accent: { type: 'string', description: 'Accent color (hex)', default: '#38ef7d' },
                 layout: {
                   type: 'string',
-                  enum: ['left', 'center', 'right'],
+                  enum: ['left', 'center', 'bottom'],
                   default: 'left',
                 },
                 font: { type: 'string', default: 'Outfit' },
@@ -381,7 +389,7 @@ export function createOpenApiSpec() {
             output: {
               type: 'object',
               properties: {
-                format: { type: 'string', enum: ['png', 'webp'], default: 'png' },
+                format: { type: 'string', enum: ['png', 'webp', 'pdf'], default: 'png' },
                 quality: { type: 'integer', minimum: 1, maximum: 100, default: 90 },
               },
             },
@@ -391,7 +399,7 @@ export function createOpenApiSpec() {
           type: 'object',
           required: ['title'],
           properties: {
-            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story'], default: 'og' },
+            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'], default: 'og' },
             title: { type: 'string' },
             description: { type: 'string' },
             font: { type: 'string', default: 'Outfit' },
@@ -405,6 +413,11 @@ export function createOpenApiSpec() {
           type: 'object',
           properties: {
             fits: { type: 'boolean' },
+            format: {
+              type: 'string',
+              enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'],
+              description: 'The format the measurement was taken against, including the default',
+            },
             title: {
               type: 'object',
               properties: {
@@ -429,7 +442,7 @@ export function createOpenApiSpec() {
           required: ['url'],
           properties: {
             url: { type: 'string', format: 'uri', description: 'URL to fetch OG tags from' },
-            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story'], default: 'og' },
+            format: { type: 'string', enum: ['og', 'twitter', 'square', 'linkedin', 'story', 'readme'], default: 'og' },
             style: {
               type: 'object',
               properties: {

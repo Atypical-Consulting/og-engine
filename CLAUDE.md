@@ -1,430 +1,252 @@
-# OG Engine — Headless Chrome Killer
+# CLAUDE.md — OG Engine
 
-## Handoff Brief for Claude Code
+Conventions for working in this repository. Written against the shipped tree, not against a plan.
+If something here disagrees with the code, the code wins — fix this file in the same PR.
 
-> **TL;DR:** Build a server-side image generation API powered by Pretext's text measurement engine. It replaces Puppeteer/headless Chrome for generating OG images, social cards, email banners, and dynamic visual content. ~22ms renders (text layout <1ms, [benchmarked](/benchmarks/)), zero browser dependencies.
+> The original April 2026 greenfield handoff brief is archived at
+> [`docs/analysis/2026-04-handoff-brief.md`](./docs/analysis/2026-04-handoff-brief.md).
+> It is historical and must not be followed — among other things it installs a
+> text-layout library that was evaluated and rejected and is not in `package.json`.
+> Its own banner names what is wrong with it.
 
 ---
 
-## 1. What the POC Proved
+## 1. What this is
 
-We built a working browser-based prototype that demonstrates:
+A server-side image generation API. Send JSON, get back a PNG/WebP/PDF with correctly
+laid-out text. It replaces Puppeteer/headless Chrome for OG images, social cards, email
+banners and README banners — no browser, no Chrome binary.
 
-- **Canvas-based text measurement** (Pretext's core principle) computes exact line breaks, heights, and overflow for any text — including CJK, Arabic, emoji — without DOM
-- **~22ms renders** vs Puppeteer (~130ms warm, ~660ms cold) = **6-30x speedup** ([benchmarked](/benchmarks/))
-- **Multi-format output** (OG 1200×630, Twitter, Square, LinkedIn, Story)
-- **Google Fonts integration** with dynamic loading
+It is a **shipped, billed product**, not a prototype: API keys, plan gating, metering,
+Stripe checkout, a session-protected dashboard and transactional email are all live.
+
+- **Canvas-based text measurement** — exact line breaks, heights and overflow computed from
+  `measureText()`, with no DOM
+- **Multi-format output** (OG 1200×630, Twitter, Square, LinkedIn, Story, README 1280×640)
+- **Google Fonts** downloaded to `fonts/` and registered with the canvas at boot
 - **Background image compositing** with overlay controls
-- **PNG export** directly from Canvas
+- **PNG / WebP / PDF output**
 
-The POC runs entirely client-side. The production version should run **server-side as an HTTP API**.
-
-> **Canonical decisions:** Product decisions (pricing, auth model, feature gating) are defined in `docs/analysis/DECISIONS.md`. That file is the source of truth — all documentation and implementation must align with it.
-
----
-
-## 2. Product Vision
-
-### What it is
-An API service that generates images with perfectly laid-out text. Send JSON, get back a PNG/SVG/WebP.
-
-### Who it's for
-- **SaaS platforms** generating OG/social cards per page (blogs, docs, e-commerce)
-- **Email marketing tools** generating personalized banners at scale
-- **Ad tech** validating creative copy fits ad unit dimensions
-- **Any product** currently running Puppeteer/Playwright to render text into images
-
-### Why it wins
-| | Puppeteer | OG Engine |
-|---|---|---|
-| Render time | ~130ms (warm) / ~660ms (cold) | ~22ms ([benchmarked](/benchmarks/)) |
-| Memory per render | ~200-500MB | ~10MB |
-| Infrastructure | Chrome binary, Xvfb, sandboxing | Node.js process |
-| Concurrency | ~5-10 per instance | ~500+ per instance |
-| Cold start | ~2-5s | ~50ms |
-| Languages | All (full browser) | All (Pretext handles bidi, CJK, emoji, grapheme clusters) |
+> **Canonical product decisions** (pricing, auth model, feature gating) live in
+> [`docs/analysis/DECISIONS.md`](./docs/analysis/DECISIONS.md). That file is the source of
+> truth; code and docs must align with it.
 
 ---
 
-## 3. Technical Architecture
+## 2. Stack
 
-### Stack
+Exactly the runtime dependencies in `package.json` — nothing else is installed, and
+**nothing here authorises adding a dependency.** If you believe you need a new one, say so
+in the PR description first.
+
+| Concern | What we use |
+|---|---|
+| Runtime | **Bun** (`bun run dev` / `bun run start`) |
+| HTTP | **hono** |
+| Canvas / rasterisation | **@napi-rs/canvas** |
+| Persistence | **better-sqlite3** |
+| Billing | **stripe** |
+| Transactional email | **resend** |
+| Validation | **zod** |
+| HTML parsing (OG tag scraping) | **cheerio** |
+
+Dev-only: **typescript**, **vitest**, **@biomejs/biome**, **lefthook**, **puppeteer**
+(benchmark baseline only — it is not in the render path), `@types/bun`,
+`@types/better-sqlite3`.
+
+Deployment: Docker (`Dockerfile`) → Fly.io (`fly.toml`). Runtime secrets are documented at
+the top of `fly.toml` and set with `fly secrets set`. **Never commit a secret.**
+
+---
+
+## 3. Commands
+
+```bash
+bun install
+bun run dev          # hot-reloading server on :3000
+bun run start        # plain server
+bun run test         # vitest run
+bun run test:watch
+bun run type-check   # tsc --noEmit
+bun run lint         # biome check src/ tests/
+bun run lint:fix     # biome check --write src/ tests/
+bun run format       # biome format --write src/ tests/
+bun run bench        # benchmarks/run.ts
+bun run fonts:download
+```
+
+`lefthook` runs `lint` and `type-check` on pre-commit, in parallel. Don't bypass it; if you
+must, put the reason in the commit message.
+
+Formatting is Biome's, configured in `biome.json`: 2-space indent, **120-column lines**,
+single quotes, organised imports. Run `bun run lint:fix` rather than hand-formatting.
+
+Run the **smallest** set of tests that proves your change. The suite is large; do not run it
+all by default.
+
+---
+
+## 4. Project structure
+
+Every path below exists. Keep this section honest when you add a directory.
 
 ```
-Runtime:        Bun (preferred) or Node.js 20+
-Text layout:    @chenglou/pretext (npm)
-Canvas:         @napi-rs/canvas (for server-side Canvas API)
-HTTP:           Hono (lightweight, works on Bun/Node/CF Workers)
-Fonts:          Google Fonts downloaded + cached locally
-Image output:   PNG (default), WebP, SVG
-Deployment:     Docker → Fly.io / Railway / any container platform
-```
+src/
+├── index.ts              # Hono app: middleware order, route mounting, boot
+├── types.ts
+├── api/                  # HTTP endpoints
+│   ├── render.ts         # POST /render
+│   ├── render-from-url.ts# POST /render/from-url  (scrapes OG tags via cheerio)
+│   ├── batch.ts          # POST /render/batch
+│   ├── validate.ts       # POST /validate  (fits-check, no image)
+│   ├── health.ts         # GET  /health
+│   ├── templates.ts      # custom templates (plan-gated)
+│   ├── triggers.ts       # webhook triggers
+│   ├── usage.ts          # GET  /usage
+│   ├── register.ts       # signup
+│   ├── billing.ts        # Stripe portal
+│   ├── upgrade.ts        # GET /upgrade/:plan — identity-carrying purchase hop
+│   ├── webhooks.ts       # inbound Stripe webhooks (signature-verified)
+│   ├── analytics.ts
+│   └── admin.ts          # token-gated ops endpoints
+├── engine/               # rendering core
+│   ├── text-measure.ts   # measureText() line measurement + LRU cache
+│   ├── line-break.ts     # script-aware breaking (CJK, Korean, space-free scripts)
+│   ├── renderer.ts       # composites background, text, decorations
+│   ├── formats.ts        # FORMATS — the format registry
+│   ├── templates/        # one file per template, re-exported by templates/index.ts
+│   ├── templates.ts      # template dispatch
+│   ├── custom-template.ts
+│   ├── fonts.ts          # registration at boot
+│   ├── font-catalog.ts   # CURATED_FONTS — the font registry
+│   ├── autofit.ts        # shrink-to-fit sizing
+│   ├── gradients.ts
+│   ├── language-colors.ts
+│   ├── image-loader.ts
+│   ├── image-cache.ts    # rendered-image cache
+│   ├── cache.ts          # LRUCache
+│   ├── meta-extract.ts   # OG tag extraction
+│   └── pdf.ts
+├── auth/                 # magic-link auth, sessions, CSRF
+├── middleware/           # auth, rate-limit, analytics, error-handler
+├── billing/prices.ts     # Stripe price id wiring
+├── db/                   # better-sqlite3 handle, migrations, analytics tables
+├── email/send.ts         # Resend
+├── dashboard/            # server-rendered dashboard (htmx), routes + views
+├── analytics/            # attribution + identity
+├── openapi/              # OpenAPI spec + Swagger UI
+├── schemas/request.ts    # Zod request schemas
+├── data/google-fonts.json
+├── static/               # htmx, dashboard CSS
+└── utils/
 
-### Why these choices
-
-- **@chenglou/pretext** — the core engine. Use `prepare()` + `layout()` for height-only checks, `prepareWithSegments()` + `layoutWithLines()` when we need actual line content for rendering
-- **@napi-rs/canvas** — Node-compatible Canvas API (same as browser Canvas). Fastest server-side canvas for Node/Bun. Alternative: `skia-canvas`
-- **Hono** — ultra-lightweight HTTP framework, runs everywhere (Bun, Node, Cloudflare Workers, Deno)
-- **Local font files** — download Google Fonts as .ttf/.woff2 and register them with the canvas. No runtime font fetching
-
-### Project Structure
-
-```
-og-engine/
-├── CLAUDE.md              # This file
-├── package.json
-├── tsconfig.json
-├── Dockerfile
-├── src/
-│   ├── index.ts           # HTTP server (Hono)
-│   ├── api/
-│   │   ├── render.ts      # POST /render endpoint
-│   │   ├── validate.ts    # POST /validate endpoint (text-fits-check)
-│   │   └── health.ts      # GET /health
-│   ├── engine/
-│   │   ├── layout.ts      # Pretext wrapper — text measurement & line breaking
-│   │   ├── renderer.ts    # Canvas rendering — composites bg, text, decorations
-│   │   ├── fonts.ts       # Font loading & registration
-│   │   └── templates.ts   # Built-in card templates
-│   ├── templates/
-│   │   ├── og-default.ts  # Default OG card template
-│   │   ├── social-card.ts # Social media card
-│   │   ├── blog-hero.ts   # Blog post hero image
-│   │   └── email-banner.ts
-│   ├── fonts/             # Downloaded .ttf files
-│   │   ├── inter/
-│   │   ├── outfit/
-│   │   ├── playfair-display/
-│   │   └── ...
-│   └── utils/
-│       ├── color.ts       # Color manipulation
-│       ├── image.ts       # Image loading/resizing
-│       └── cache.ts       # LRU cache for prepared text
-├── tests/
-│   ├── layout.test.ts     # Text measurement accuracy tests
-│   ├── render.test.ts     # Snapshot/visual regression tests
-│   ├── api.test.ts        # API endpoint tests
-│   └── benchmark.ts       # Performance benchmarks
-└── scripts/
-    └── download-fonts.ts  # Script to fetch Google Fonts
+tests/        # vitest, mirrors src/ (tests/api, tests/engine, tests/db, ...)
+benchmarks/   # performance harness + dated results
+sdk/          # TypeScript client library
+scripts/      # font download, Google Fonts refresh, README banner generation
+docs/
+├── site/      # Astro docs site (docs.* / og-engine.com), built to docs-dist/
+├── adr/       # architecture decision records
+├── analysis/  # dated planning + decision artifacts (incl. DECISIONS.md)
+└── superpowers/
+fonts/        # downloaded .ttf/.woff2, registered at boot
 ```
 
 ---
 
-## 4. API Design
+## 5. Registries — read the code, do not copy the list
 
-### `POST /render`
+Three things in this repo are enumerations that grow. **Do not restate their contents in
+prose or docs.** Point at the source instead; a copied list is stale on the next addition,
+and silently so, because a list of twelve reads as correct next to a sentence saying twelve.
 
-Generate an image from text + configuration.
+| Registry | Source of truth |
+|---|---|
+| Output formats | `FORMATS` / `FORMAT_KEYS` in `src/engine/formats.ts` |
+| Templates | `TEMPLATES` / `TEMPLATE_NAMES` in `src/engine/templates/index.ts` |
+| Fonts | `CURATED_FONTS` in `src/engine/font-catalog.ts` |
 
-**Request:**
-```json
-{
-  "format": "og",
-  "template": "default",
-  "title": "Server-Side Text Layout Without a Browser",
-  "description": "Pure JS text measurement replaces Puppeteer.",
-  "author": "Pretext Engine",
-  "tag": "Open Source",
-  "variables": {
-    "read_time": "4 min read",
-    "category": "Engineering"
-  },
-  "images": {
-    "avatar": "https://example.com/author.png"
-  },
-  "style": {
-    "accent": "#38ef7d",
-    "layout": "left",
-    "font": "Outfit",
-    "titleSize": 48,
-    "descSize": 22,
-    "gradient": "void",
-    "backgroundImage": null,
-    "overlayOpacity": 0.65
-  },
-  "output": {
-    "format": "png",
-    "quality": 90
-  }
-}
+The live answer is always one request away:
+
+```bash
+curl -s localhost:3000/health | jq '{formats, templates: (.templates|length), fonts: (.fonts|length)}'
 ```
-
-**Response:** Binary image (PNG/WebP) with headers:
-```
-Content-Type: image/png
-X-Render-Time-Ms: 2.34
-X-Title-Lines: 2
-X-Desc-Lines: 3
-X-Layout-Overflow: false
-```
-
-### `POST /validate`
-
-Check if text fits a given layout WITHOUT generating an image. Ultra-fast.
-
-**Request:**
-```json
-{
-  "format": "og",
-  "title": "Some headline",
-  "description": "Some body text",
-  "font": "Outfit",
-  "titleSize": 48,
-  "descSize": 22,
-  "maxTitleLines": 3,
-  "maxDescLines": 4
-}
-```
-
-**Response:**
-```json
-{
-  "fits": true,
-  "title": { "lines": 2, "maxLines": 3, "overflow": false },
-  "description": { "lines": 3, "maxLines": 4, "overflow": false },
-  "computeTimeMs": 0.12
-}
-```
-
-### `POST /render/from-url`
-
-Zero-config image generation — fetches OG tags from a URL and renders a card automatically.
-
-**Request:**
-```json
-{
-  "url": "https://myblog.com/posts/my-article",
-  "format": "og",
-  "style": { "gradient": "deep-sea" },
-  "overrides": { "tag": "New Post" }
-}
-```
-
-**Response:** Binary image (PNG/WebP), same headers as `POST /render`.
-
-### `POST /render/batch`
-
-Render multiple images in one request (for bulk generation).
-
-**Request:**
-```json
-{
-  "items": [
-    { "format": "og", "title": "Post 1", ... },
-    { "format": "twitter", "title": "Post 2", ... }
-  ]
-}
-```
-
-**Response:** Multipart or ZIP archive of images.
 
 ### `GET /health`
+
+Response shape (`src/api/health.ts`). The `fonts` and `templates` arrays are **abridged
+here** — they are long and they grow; `formats` is shown in full because it is short and
+load-bearing:
 
 ```json
 {
   "status": "ok",
-  "fonts": ["Outfit", "Playfair Display", "Sora", ...],
-  "formats": ["og", "twitter", "square", "linkedin", "story"],
-  "templates": ["default", "social-card", "blog-hero", "email-banner", "product-card", "event", "testimonial", "github-repo", "news-article", "pricing", "profile-card", "announcement"],
-  "version": "0.1.0"
+  "fonts": ["Inter", "Roboto", "Open Sans", "…"],
+  "formats": ["og", "twitter", "square", "linkedin", "story", "readme"],
+  "templates": ["default", "social-card", "…"],
+  "version": "0.3.0",
+  "build": { "commit": null, "image": null, "machineVersion": null }
 }
 ```
 
----
-
-## 5. Engine Implementation Notes
-
-### Text Layout (layout.ts)
-
-```typescript
-import { prepareWithSegments, layoutWithLines } from '@chenglou/pretext'
-
-// Wrapper that returns lines + overflow info for a text block
-export function layoutText(text: string, font: string, maxWidth: number, lineHeight: number, maxLines: number) {
-  const prepared = prepareWithSegments(text, font)
-  const { lines, height, lineCount } = layoutWithLines(prepared, maxWidth, lineHeight)
-  
-  const visibleLines = lines.slice(0, maxLines)
-  const overflow = lineCount > maxLines
-  
-  // Add ellipsis to last visible line if overflow
-  if (overflow && visibleLines.length > 0) {
-    const last = visibleLines[visibleLines.length - 1]
-    visibleLines[visibleLines.length - 1] = {
-      ...last,
-      text: last.text + '…'
-    }
-  }
-  
-  return { visibleLines, totalLines: lineCount, overflow, height }
-}
-```
-
-### Font Registration (fonts.ts)
-
-```typescript
-import { GlobalFonts } from '@napi-rs/canvas'
-import { readdir } from 'fs/promises'
-
-export async function registerFonts(fontsDir: string) {
-  // Register all .ttf files in the fonts directory
-  // GlobalFonts.registerFromPath(path, familyName)
-  // Build a map of available fonts for validation
-}
-```
-
-### Caching Strategy
-
-- **Font preparation cache:** Pretext's `prepare()` results can be cached per (text, font) pair using an LRU cache. This avoids re-segmenting identical strings.
-- **Image cache:** Optional Redis/memory cache keyed on request hash. Most OG images are requested repeatedly (every social share hits the same URL).
+`version` is read from `package.json`. `build.commit` is `GIT_SHA`, baked in at image build
+time, so "did my fix ship?" is one curl against production. `image`/`machineVersion` come
+from Fly at runtime. All three are build identifiers, not secrets.
 
 ---
 
-## 6. Templates System
+## 6. Accuracy rules for docs and copy
 
-Templates are functions that take structured content + style and return Canvas drawing instructions:
+This file, `README.md` and `docs/site/**` are read by customers and by every agent that
+touches the repo. A wrong number in them is a defect, not a typo.
 
-```typescript
-interface TemplateInput {
-  canvas: Canvas
-  ctx: CanvasRenderingContext2D
-  width: number
-  height: number
-  content: { title: string; description?: string; author?: string; tag?: string }
-  style: { accent: string; font: string; layout: string; titleSize: number; descSize: number }
-  backgroundImage?: Image | null
-  overlayOpacity?: number
-}
-
-type Template = (input: TemplateInput) => RenderResult
-```
-
-12 templates are available:
-1. **default** — accent bar, grid background, tag pill (from POC)
-2. **social-card** — large centered title, minimal
-3. **blog-hero** — background image focused, text overlay at bottom
-4. **email-banner** — horizontal, CTA-style
-5. **product-card** — product name, price, and image highlight
-6. **event** — date, venue, and event title prominent
-7. **testimonial** — quote, author, and avatar layout
-8. **github-repo** — repo name, description, and stats
-9. **news-article** — publication, headline, and category badge
-10. **pricing** — plan name, price, and key features
-11. **profile-card** — avatar, name, title, and social handles
-12. **announcement** — large headline with accent, ideal for launches
+- **Derive counts from source, never from another document.** Copying a figure out of
+  `README.md` or a docs page is how a stale count spreads; both have been wrong before.
+- **Never quote a latency, throughput or memory figure that is not in `benchmarks/results/`.**
+  If you need a number, measure it and cite the results file.
+- **Never credit a dependency the repo does not have.** This file credited a text-layout
+  library the repo has never imported, for eight months, in its first sentence. Check
+  `package.json` before attributing anything to anything.
+- **Keep fenced API examples literally true.** A response example either matches what the
+  endpoint returns, is explicitly marked abridged, or is deleted.
+- Dated artifacts under `docs/analysis/` and `docs/superpowers/` are history. They may be
+  wrong about the present and that is fine — do not "fix" them into sounding current, and do
+  not cite them as conventions.
 
 ---
 
-## 7. Build Priorities
+## 7. Conventions
 
-### Phase 1 — Core API (week 1)
-- [ ] Project setup (Bun + Hono + TypeScript)
-- [ ] Font downloading script + registration with @napi-rs/canvas
-- [ ] Pretext integration for text measurement
-- [ ] Canvas renderer for the default template
-- [ ] `POST /render` endpoint returning PNG
-- [ ] `POST /validate` endpoint
-- [ ] `GET /health` endpoint
-- [ ] Basic tests + benchmark script
-- [ ] Dockerfile
-
-### Phase 2 — Production Features (week 2)
-- [ ] All 12 templates
-- [ ] `variables` and `images` fields for template-level dynamic content
-- [ ] `POST /render/from-url` endpoint
-- [ ] Background image upload support (multipart form)
-- [ ] WebP output option
-- [ ] LRU cache for prepared text
-- [ ] Request validation with Zod
-- [ ] Error handling + structured error responses
-- [ ] Rate limiting
-- [ ] CORS configuration
-- [ ] Batch endpoint
-
-### Phase 3 — Scale & Polish (week 3)
-- [ ] Redis cache layer for rendered images
-- [ ] API key authentication
-- [ ] Usage tracking / metering
-- [ ] OpenAPI/Swagger documentation
-- [ ] SDK (TypeScript client library)
-- [ ] Deploy to Fly.io with auto-scaling
-- [ ] Landing page
-
-### Phase 4 — Growth (future)
-- [ ] Custom template builder (JSON DSL)
-- [ ] Webhook triggers (auto-regenerate on content update)
-- [ ] Edge deployment (Cloudflare Workers — may need alternative to @napi-rs/canvas)
-- [ ] AI text fitting: auto-adjust font size to fit constraints
-- [ ] PDF output
+- **TypeScript throughout.** No new JS files.
+- **Validate at the boundary** with Zod schemas in `src/schemas/request.ts`.
+- **Webhooks verify signatures** before doing anything. `src/api/webhooks.ts` is the pattern;
+  an unverified webhook handler does not merge.
+- **Provisioning is idempotent.** Stripe retries webhooks. Anything on the money path must be
+  safe to run twice and must converge.
+- **Route order matters** in `src/index.ts` — anything that must beat the `serveStatic('*')`
+  docs mount has to be registered above it. There are comments there explaining why; keep
+  them accurate if you move a route.
+- **Auth can be switched off** with `AUTH_ENABLED=false` for local work without a database.
+  `ANALYTICS_ENABLED=false` turns off page-view tracking.
+- **Secrets come from the environment**, documented in `fly.toml`. Never hard-code one, never
+  put one in a test fixture, never paste one into a PR.
+- Commit messages follow Conventional Commits (`fix(engine):`, `docs(site):`, `chore(fly):`) —
+  release-please consumes them to cut releases and build the changelog.
 
 ---
 
-## 8. Key Decisions to Make
+## 8. Release checklist (licence)
 
-1. **@napi-rs/canvas vs skia-canvas vs node-canvas?**
-   → Recommend @napi-rs/canvas for performance. Benchmark all three.
-
-2. **Bun vs Node?**
-   → Bun preferred for speed + native TypeScript. Ensure @napi-rs/canvas works in Bun (has native addon support since 1.0).
-
-3. **Pricing model?**
-   → Free tier: 500 renders/month. Starter: €10/mo for 10k. Pro: €39/mo for 50k. Scale: €99/mo for 200k. See docs/analysis/DECISIONS.md for canonical pricing.
-
-4. **Monorepo or separate repos?**
-   → Start monorepo: API + landing page + SDK in one repo.
-
----
-
-## 9. Reference
-
-- **Pretext repo:** https://github.com/chenglou/pretext
-- **Pretext npm:** `@chenglou/pretext`
-- **@napi-rs/canvas:** https://github.com/nicknisi/canvas
-- **Hono:** https://hono.dev
-- **POC code:** See the og-engine.jsx artifact from this conversation for the rendering logic — it's directly portable to server-side Canvas
-
----
-
-## 10. First Command for Claude Code
-
-```bash
-mkdir og-engine && cd og-engine
-bun init -y
-bun add @chenglou/pretext @napi-rs/canvas hono zod
-bun add -d typescript @types/node vitest
-```
-
-Then: implement `src/index.ts` with the Hono server, `src/engine/layout.ts` with Pretext integration, and `src/engine/renderer.ts` with the Canvas rendering logic ported from the POC.
-
----
-
-## 11. Release Checklist (License)
-
-Every time a release tag is pushed, append a row to
-[`LICENSE-HISTORY.md`](./LICENSE-HISTORY.md):
+Every release ships under [FSL-1.1-Apache-2.0](./LICENSE) and converts to
+[Apache-2.0](./LICENSE-APACHE-2.0) two years later. When a release tag is pushed, append a
+row to [`LICENSE-HISTORY.md`](./LICENSE-HISTORY.md):
 
 ```
-| <version> | <YYYY-MM-DD today> | <YYYY-MM-DD today + 2 years> |
+| <version> | <release date YYYY-MM-DD> | <release date + 2 years> |
 ```
 
-This is required so that the FSL Change Date for each release is
-discoverable. Without it, the license conversion clause is legally vague.
+Without that row the FSL Change Date is not discoverable and the conversion clause is
+legally vague.
 
-### When cutting v0.1.0 (the first release)
-
-Update the existing `0.1.0` row **in place** — do not add a new row. Replace
-both `TBD` cells with the real release date and `release date + 2 years`.
-After this update, the table should have exactly one row.
-
-### When cutting any subsequent release (v0.2.0, v0.3.0, ...)
-
-Append a new row below the existing ones. Example for a release cut on
-2026-06-01:
-
-```
-| 0.2.0   | 2026-06-01   | 2028-06-01                |
-```
-
-Never modify an already-published release's row — the Change Date is a
-legal commitment tied to the release date and must not move.
+**Never modify an already-published release's row.** The Change Date is a legal commitment
+tied to the original release date and must not move.

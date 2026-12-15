@@ -1,5 +1,6 @@
 import { runOgBenchmarks } from './run';
 import { runPuppeteerBaseline } from './puppeteer-baseline';
+import { runStartupBenchmarks } from './startup';
 import { writeJsonReport, writeMarkdownReport } from './report';
 import { getMachineInfo } from './machine-info';
 
@@ -23,10 +24,17 @@ console.log('── Puppeteer Baseline ──');
 const puppeteerResults = await runPuppeteerBaseline();
 console.log('');
 
-// Phase 3: Reports
+// Phase 3: Cold start. Runs after the latency phases because it spawns its own
+// processes and launches its own browsers, and a contended machine would show up
+// in the start-up figures as a regression that is not one.
+console.log('── Cold Start ──');
+const startupResults = await runStartupBenchmarks();
+console.log('');
+
+// Phase 4: Reports
 console.log('── Generating Reports ──');
-const jsonPath = await writeJsonReport(machine, ogResults, puppeteerResults);
-const mdPath = await writeMarkdownReport(machine, ogResults, puppeteerResults);
+const jsonPath = await writeJsonReport(machine, ogResults, puppeteerResults, startupResults);
+const mdPath = await writeMarkdownReport(machine, ogResults, puppeteerResults, startupResults);
 console.log(`  JSON: ${jsonPath}`);
 console.log(`  Markdown: ${mdPath}`);
 console.log('');

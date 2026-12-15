@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { Hono } from 'hono';
 import { serveStatic } from 'hono/bun';
 import { cors } from 'hono/cors';
-import { adminRoute } from './api/admin';
+import { adminRoute, reportAdminCronConfig } from './api/admin';
 import { analyticsRoute } from './api/analytics';
 import { batchRoute } from './api/batch';
 import { billingRoute } from './api/billing';
@@ -27,6 +27,7 @@ import { pageViewTracking } from './middleware/analytics';
 import { authMiddleware, optionalAuthMiddleware, planGate, usageTracking } from './middleware/auth';
 import { errorHandler } from './middleware/error-handler';
 import { rateLimit } from './middleware/rate-limit';
+import { permanentRedirects } from './middleware/redirects';
 import { openapiRoutes } from './openapi/swagger';
 
 const app = new Hono();
@@ -83,12 +84,11 @@ if (authEnabled) {
   // Usage endpoint — requires auth
   app.use('/usage', authMiddleware());
 
-  // Custom templates — auth is applied per-route in src/api/templates.ts
-  // so it doesn't shadow the /templates/gallery/ docs page. planGate stays
-  // path-wide: it no-ops when no apiKey is set in context, so docs requests
-  // fall through to the static handler.
-  app.use('/templates', planGate('custom_templates'));
-  app.use('/templates/*', planGate('custom_templates'));
+  // Custom templates — both authMiddleware() and planGate('custom_templates')
+  // are applied per-route in src/api/templates.ts, in that order. Neither may
+  // move back up here: a path-wide `app.use('/templates/*')` would shadow the
+  // /templates/gallery/ docs page, and a path-wide planGate runs *before* the
+  // per-route auth, so it reads no user and gates nothing (ATY-252).
 
   // Webhook triggers — requires auth
   app.use('/triggers', authMiddleware());
@@ -156,6 +156,11 @@ app.route('/', billingRoute);
 // ─── Static docs site (Astro build output) ─────────────────
 const DOCS_DIR = join(import.meta.dir, '..', 'docs-dist');
 
+// Retired docs URLs answer a real 301 here, above both the tracker and the
+// static handler — Astro's own `redirects` only emits a 200 meta-refresh stub,
+// and that stub is a file inside ./docs-dist.
+app.use('*', permanentRedirects());
+
 // Page-view tracking sits here on purpose: every API route above has already
 // claimed its requests, so this only ever wraps the docs handler. It records
 // successful HTML GETs only. ANALYTICS_ENABLED=false turns it off.
@@ -204,6 +209,7 @@ const FONTS_DIR = join(import.meta.dir, '..', 'fonts');
 async function start() {
   await registerFonts(FONTS_DIR);
   reportStripePriceConfig();
+  reportAdminCronConfig();
   warnIfBaseUrlUnset();
   console.log(`OG Engine listening on http://localhost:${PORT}`);
   if (authEnabled) {

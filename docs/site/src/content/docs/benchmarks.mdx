@@ -37,7 +37,41 @@ PNG encoding dominates render time. The actual text layout and compositing — t
 | Baseline | **21.57ms** | 128.75ms | **6x** |
 | Long text | **24.83ms** | 132.14ms | **5x** |
 
-Against cold-start Puppeteer (serverless deployments), the speedup is **30x**.
+Against the Puppeteer **cold** column — a fresh Chrome launched for every render — the ratio
+is **30x** (657.55ms ÷ 21.57ms). Read it for what it is: **our warm number against their cold
+one.** It is the figure for a long-lived server that calls `puppeteer.launch()` inside the
+request handler, which is the most common way OG-image endpoints are written. It is **not** a
+serverless figure. On a platform that spawns a fresh process per request we pay our own
+start-up too, and the like-for-like comparison is cold against cold:
+[349.28ms against 696.99ms, or 2.0x](#process-cold-start).
+
+### Process Cold Start
+
+Time from process spawn to an image in hand, in a process that did not exist when the clock
+started. This is a different measurement from the Puppeteer "cold" column above, which
+launches a browser from inside a process that has been running for minutes with Puppeteer
+already imported. A serverless invocation or a scaled-up container pays for the process too.
+
+| Engine | Spawn → runtime ready | Module load | Launch / font registration | First render | Unattributed | Spawn → first image (P50) | P95 |
+|---|---|---|---|---|---|---|---|
+| OG Engine | 5.32ms | 120.71ms | 45.67ms | 171.65ms | 5.33ms | **349.28ms** | 360.43ms |
+| Puppeteer | 5.49ms | 35.10ms | 456.00ms | 195.12ms | 7.66ms | **696.99ms** | 1,215.77ms |
+
+Puppeteer takes **2.0x** longer than OG Engine to reach a first image at P50, and **3.4x** at
+P95. Each row is an independent median, so the rows do not sum to the total column exactly;
+**Unattributed** is the per-iteration remainder after boot and all phases are subtracted,
+published so that a broken decomposition is visible rather than hidden.
+
+Two things worth reading off this table rather than past it:
+
+- **First render is not the 21.57ms steady-state figure.** The first render in a fresh
+  process pays for JIT compilation and for faulting in glyphs. That is where most of OG
+  Engine's cold start goes.
+- **It is a lower bound on the API server's start-up, not an estimate of it.** The probe
+  imports the render engine; production runs the whole server, which also loads every route
+  plus Hono, Stripe, Resend and SQLite. It also says nothing about container cold start —
+  the machine is warm and Chrome is already on disk, so there is no image pull or kernel
+  boot in these numbers.
 
 ## Where the Time Goes
 
@@ -49,17 +83,42 @@ Against cold-start Puppeteer (serverless deployments), the speedup is **30x**.
 | **Full pipeline** | All three (= API response time) | ~22ms |
 
 The speed advantage over Puppeteer comes from architecture, not just raw encoding speed:
-- **No browser launch** — zero cold start overhead
+- **No browser launch** — 349.28ms to a first image from a cold process, against Puppeteer's 696.99ms ([measured](#process-cold-start)). Not zero: module load and font registration are real costs, and the first render is slower than the steady-state one.
 - **No DOM/CSS** — text layout computed mathematically, not via Blink
 - **No Xvfb** — no headless display server required
-- **10MB vs 200-500MB** — per-render memory footprint
-- **500+ concurrent renders** — single Node.js process vs 5-10 Chrome instances
+- **~4.3MB (OG) / ~11.3MB (Story) vs 200-500MB** — per-render memory footprint
+- **250 concurrent OG renders on a 2 GB machine, 150 Story** — one Node.js process, versus one Chrome process per parallel render
+
+<sub>**Capacity source:** the concurrency ladder in `scripts/probe-concurrency.sh`, run by `.github/workflows/container-concurrency-probe.yml`. It runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Confirmed on `ubuntu-latest` (linux/amd64) against `dev` `620e6c3`. **250 was the ladder's own highest rung for `og`, not the machine's ceiling** — a 2 GB machine served it fully and we do not know where it actually stops. Smaller machines hold less: 512 MB holds 100 concurrent `og` or 35 concurrent `story`. The per-machine-size table and the arithmetic for a size we did not measure are on the [self-hosting page](/self-hosting/docker/). The `200-500 MB` Puppeteer figure is not ours and we have not measured Puppeteer's concurrency ceiling on comparable hardware, so neither of those two bullets is a multiple we are claiming.</sub>
+
+## Batch Throughput
+
+`POST /render/batch` dispatches its items with `Promise.all`, but rendering is CPU-bound,
+so per-image cost does not fall as the batch grows. Batch saves the per-image HTTP round
+trip, not the render.
+
+> Measured on Apple M1 Max, 64 GB RAM, macOS — **not** the Apple M2 used for the tables
+> above, so the per-image figure here is slower than the 21.57ms baseline. Run
+> `bun run bench:batch` to measure on your own machine.
+
+| Items | Server time (P50) | Server time (P95) | Per image (P50) |
+|---|---|---|---|
+| 1 | **33.27ms** | 42.56ms | 33.27ms |
+| 10 | **332.69ms** | 358.23ms | 33.27ms |
+| 25 | **832.22ms** | 845.92ms | 33.29ms |
+| 50 | **1,667.06ms** | 1,705.18ms | 33.34ms |
+
+Server time is the `X-Render-Time-Ms` response header, which the route measures across all
+renders plus the ZIP build. `items` is capped at 50 per request; 51 or more returns
+`400 invalid_request`, so there is no figure above 50.
 
 ## Methodology
 
 - **OG Engine:** 1000 iterations per scenario, 50 warmup discarded
+- **Batch:** 20 iterations at 1 and 10 items, 10 iterations at 25 and 50, 3 warmup discarded
 - **Puppeteer warm:** 50 iterations, browser reused, 5 warmup
 - **Puppeteer cold:** 10 iterations, fresh browser per render
+- **Process cold start:** 20 freshly spawned processes per engine, no warmup discarded — a discarded warmup would warm exactly what is being measured. Both engines spawned the same way under the same Bun binary. Run `bun run bench:startup`.
 - All times measured with `performance.now()`
 - P50 (median) used for all headline numbers
 - Machine info captured in every report
@@ -82,8 +141,9 @@ bun run bench:full
 Results are saved to `benchmarks/results/`. The markdown report is human-readable; the JSON contains every individual timing for your own analysis.
 
 To measure OG Engine on its own and skip the Puppeteer baseline (no Chrome
-needed), run `bun run bench` instead.
+needed), run `bun run bench` instead. For the batch table, run `bun run bench:batch` —
+it also needs no Chrome.
 
 ## Source
 
-The benchmark code is in the [`benchmarks/`](https://github.com/phmatray/og-engine/tree/main/benchmarks) directory.
+The benchmark code is in the [`benchmarks/`](https://github.com/Atypical-Consulting/og-engine/tree/dev/benchmarks) directory.

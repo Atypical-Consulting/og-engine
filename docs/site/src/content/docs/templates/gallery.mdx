@@ -1,11 +1,11 @@
 ---
 title: Templates Gallery
-description: Visual guide to all twelve built-in templates — default, social-card, blog-hero, email-banner, product-card, event, testimonial, github-repo, news-article, pricing, profile-card, and announcement.
+description: Visual guide to all thirteen built-in templates — default, social-card, blog-hero, email-banner, product-card, readme-banner, event, testimonial, github-repo, news-article, pricing, profile-card, and announcement.
 ---
 
 import PlaygroundContextual from '../../../components/PlaygroundContextual';
 
-OG Engine ships with twelve built-in templates. Each template defines the visual structure, typography placement, and decorative elements. You choose the template once per request; it combines with your format, content, and style settings to produce the final image.
+OG Engine ships with thirteen built-in templates. Each template defines the visual structure, typography placement, and decorative elements. You choose the template once per request; it combines with your format, content, and style settings to produce the final image.
 
 ## default
 
@@ -157,6 +157,47 @@ curl -X POST https://og-engine.com/render \
     },
     "style": { "accent": "#f59e0b" }
   }' --output product.png
+```
+
+---
+
+## readme-banner
+
+The template behind the 1280 × 640 image GitHub shows when someone shares a repository link. It renders a repository identity card — wordmark, repo name, tagline, language, clone path, star count — on a dark mesh background tinted with your accent colour. Pair it with the `readme` format, which is the only format sized for GitHub's social preview slot.
+
+**Layout elements:**
+- Dark `void` mesh background, tinted by `style.accent`
+- Rotated accent diamond mark in the top-left, followed by the wordmark in uppercase
+- Language chip in the top-right: an accent dot and label inside a translucent accent pill
+- Repository name (from `title`) as a heavy 800-weight headline, auto-fitted to the format's two-line limit
+- Tagline (from `description`) below it in muted grey, up to three lines
+- Bottom bar: a hairline accent rule, the repo path in a monospace face on the left, and a filled accent star with the star count on the right
+
+The language chip and the star block are both conditional — omit `language` or `stars` and that element is skipped rather than rendered empty. `wordmark` falls back to `owner` when absent, and `monoFamily` falls back to `style.font`.
+
+**Best for:** GitHub repository social previews, open source project banners, the image committed as `.github/banner.png` at the top of a README.
+
+**Works best with:** `readme` format.
+
+**Variables used:** `wordmark`, `owner`, `language`, `stars`, `repoPath`, `monoFamily`
+
+```bash
+curl -X POST https://og-engine.com/render \
+  -H "Authorization: Bearer oge_sk_YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "format": "readme",
+    "template": "readme-banner",
+    "title": "og-engine",
+    "description": "Server-side Open Graph image generation. No headless browser required.",
+    "variables": {
+      "wordmark": "Atypical Consulting",
+      "language": "TypeScript",
+      "repoPath": "github.com/Atypical-Consulting/og-engine",
+      "monoFamily": "JetBrains Mono"
+    },
+    "style": { "accent": "#38ef7d" }
+  }' --output readme-banner.png
 ```
 
 ---
@@ -338,7 +379,7 @@ curl -X POST https://og-engine.com/render \
       "plan": "Pro",
       "price": "€39",
       "period": "/ month",
-      "features": "50,000 renders/mo\nWebP output\nBatch API\nPriority support",
+      "features": "50,000 renders/mo\nBatch API\nAll 13 templates\nPriority email support",
       "cta": "Start free trial"
     },
     "style": { "accent": "#38ef7d", "gradient": "void" }
