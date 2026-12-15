@@ -66,7 +66,18 @@ describe('GET /usage', () => {
       remaining: true,
       periodStart: true,
     };
-    const usage: Record<keyof UsageResult['usage'], true> = { total: true, byEndpoint: true, byFormat: true };
+    // ATY-406: four keys, not three. #130 adds `byTemplate` to getUsageStats()
+    // and src/api/usage.ts returns that record verbatim as `usage`, so this
+    // fixture and the SDK interface must both carry it. The mapped type is
+    // exhaustive in both directions, so widening one without the other does not
+    // type-check — which is what makes the merge order mechanical rather than
+    // remembered: this assertion is red until #130 is on dev.
+    const usage: Record<keyof UsageResult['usage'], true> = {
+      total: true,
+      byEndpoint: true,
+      byFormat: true,
+      byTemplate: true,
+    };
 
     const user = createUser('usage-shape@example.com');
     const record = createApiKey(user.id);

@@ -233,6 +233,7 @@ interface UsageResult {
     total: number
     byEndpoint: Record<string, number>
     byFormat: Record<string, number>
+    byTemplate: Record<string, number>
   }
 }
 ```
@@ -240,9 +241,18 @@ interface UsageResult {
 `quota.periodStart` is the start of the current period, not a reset time — the
 response carries no reset timestamp.
 
-`usage.byEndpoint` and `usage.byFormat` are computed from your full render
-history, so `usage.total` can exceed `quota.used` once a period has rolled over.
-Use `quota.*` for anything that needs to know how much capacity is left.
+`usage.byEndpoint`, `usage.byFormat` and `usage.byTemplate` are computed from
+your full render history, so `usage.total` can exceed `quota.used` once a period
+has rolled over. Use `quota.*` for anything that needs to know how much capacity
+is left.
+
+`usage.byTemplate` counts renders per template name, with two buckets worth
+knowing about before reading a number as a census. A request that named no
+template is counted under `(none)` rather than `default` — it renders with the
+`default` template but never asked for it by name. `/render/batch` requests also
+land in `(none)`, because a batch names its template per item rather than at the
+top level. A template's real count is therefore at least the count reported
+here.
 
 ### Example
 
