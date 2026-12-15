@@ -9,6 +9,7 @@ import {
   getFunnelStats,
   listErrors,
   listOrphanedStripeEvents,
+  logError,
   purgeExpiredMagicLinks,
   purgeExpiredSessions,
   resetFreeQuotas,
@@ -138,6 +139,22 @@ function unresolvedLinkCheck(plan: string, checkoutUrl: string | null): Omit<Pay
     linkedPriceMatchesConfigured: null,
     lineItemCount: null,
   };
+}
+
+/**
+ * Replace Stripe object ids with a fixed placeholder, prefix included.
+ *
+ * The prefix goes with the id rather than being left behind as
+ * `price_[redacted]`, because ATY-402 requires `grep -cE 'price_[A-Za-z0-9]{8,}'`
+ * over every published log to stay `0` and a stored row may later be read out.
+ *
+ * Matched by an explicit prefix list rather than a generic `word_word` shape:
+ * Stripe writes parameter names the same way (`tax_id_collection`,
+ * `automatic_tax[enabled]`), and a shape rule would redact the half of the
+ * message that is the diagnosis.
+ */
+export function maskStripeObjectIds(text: string): string {
+  return text.replace(/\b(?:price|prod|plink|sub|cus|in|pi|seti|cs|txr)_[A-Za-z0-9]{6,}/g, '[redacted-stripe-id]');
 }
 
 /** The error's code/type only — Stripe's auth errors quote the key back. */
@@ -769,6 +786,39 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
       `[admin] could not ${operation} for the ${plan} tier on price ${priceId} ` +
         `(${reason}${param ? ` on param ${param}` : ''}${requestId ? `, request ${requestId}` : ''}).`,
     );
+    // Keep Stripe's own message, in the one place it is already safe to keep.
+    //
+    // Five live dispatches have been refused and not one of them named a field.
+    // `param` was added for exactly that and Stripe sets it only when the error
+    // is parameter-specific; this class of refusal is not. Stripe puts the
+    // diagnosis in `message`, and the rule above — rightly — keeps `message` out
+    // of the response and therefore out of a world-readable Actions log.
+    //
+    // So it goes to the ERROR_LOG_TOKEN-gated ring buffer instead: not public,
+    // and already the destination for every unhandled exception's message via
+    // `src/middleware/error-handler.ts`. `logError` runs every string through
+    // `redactSensitive`, which strips API keys, Stripe keys, webhook secrets,
+    // bearer tokens and customer emails — the whole reason the no-message rule
+    // exists. Object ids are masked here as well, prefix included, because
+    // `redactSensitive` does not cover them and an invalid-request message
+    // quotes the value it objected to ("No such price: …").
+    //
+    // The response is unchanged. Nothing public gains a byte, and the next
+    // refusal is diagnosable without a sixth guess.
+    if (stripeErr) {
+      try {
+        logError({
+          method: 'POST',
+          path: `/admin/payment-links/${plan}`,
+          status: 502,
+          message: `Stripe refused to ${operation} (${reason}): ${maskStripeObjectIds(stripeErr.message)}`,
+          requestId: requestId ?? null,
+        });
+      } catch (logErr) {
+        // A diagnostic must never be able to change the money path's answer.
+        console.error('[admin] could not persist the Stripe refusal to the error log.', logErr);
+      }
+    }
     return c.json(
       {
         error: 'stripe_error',
