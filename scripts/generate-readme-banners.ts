@@ -82,9 +82,7 @@ async function main() {
   // account(s) — require the caller to explicitly bound the blast radius
   // before anything is cloned or pushed.
   if (flags.commit && !flags.only?.length && flags.limit == null && flags.batch == null) {
-    console.error(
-      'Refusing to --commit to ALL repos unscoped. Pass --only <repos>, --limit <N>, or --batch <N>.',
-    );
+    console.error('Refusing to --commit to ALL repos unscoped. Pass --only <repos>, --limit <N>, or --batch <N>.');
     process.exit(1);
   }
 
@@ -141,8 +139,7 @@ async function main() {
     const workdir = join(process.cwd(), 'out', 'clones');
     await mkdir(workdir, { recursive: true });
 
-    const results: Array<{ repo: string; action: 'pr-opened' | 'pushed' | 'skipped' | 'dry-run' }> =
-      [];
+    const results: Array<{ repo: string; action: 'pr-opened' | 'pushed' | 'skipped' | 'dry-run' }> = [];
     const failures: Array<{ repo: string; error: unknown }> = [];
 
     const runOne = async (repo: RepoDescriptor): Promise<void> => {
@@ -150,8 +147,12 @@ async function main() {
       const png = join(outDir, `${repo.owner}__${repo.name}.png`);
       try {
         const r = await commitBanner({
-          owner: repo.owner, name: repo.name, pngPath: png, workdir,
-          dryRun: flags.dryRun, noPr: flags.noPr,
+          owner: repo.owner,
+          name: repo.name,
+          pngPath: png,
+          workdir,
+          dryRun: flags.dryRun,
+          noPr: flags.noPr,
         });
         console.log(`  ${r.action}: ${r.repo}`);
         results.push(r);
@@ -200,16 +201,10 @@ async function main() {
     const skippedCount = results.filter((r) => r.action === 'skipped').length;
     if (flags.dryRun) {
       const wouldCommitCount = results.filter((r) => r.action === 'dry-run').length;
-      console.log(
-        `\nWould commit: ${wouldCommitCount}, Skipped: ${skippedCount}, Failed: ${failures.length}`,
-      );
+      console.log(`\nWould commit: ${wouldCommitCount}, Skipped: ${skippedCount}, Failed: ${failures.length}`);
     } else {
-      const committedCount = results.filter(
-        (r) => r.action === 'pr-opened' || r.action === 'pushed',
-      ).length;
-      console.log(
-        `\nCommitted: ${committedCount}, Skipped: ${skippedCount}, Failed: ${failures.length}`,
-      );
+      const committedCount = results.filter((r) => r.action === 'pr-opened' || r.action === 'pushed').length;
+      console.log(`\nCommitted: ${committedCount}, Skipped: ${skippedCount}, Failed: ${failures.length}`);
     }
     if (failures.length) {
       console.log('Failed repos:');

@@ -149,7 +149,10 @@ export class OGEngineError extends Error {
   status: number;
   details: Record<string, unknown> | null;
 
-  constructor(status: number, body: { error?: string; code?: string; message: string; details?: Record<string, unknown> }) {
+  constructor(
+    status: number,
+    body: { error?: string; code?: string; message: string; details?: Record<string, unknown> },
+  ) {
     super(body.message);
     this.name = 'OGEngineError';
     this.code = body.code ?? body.error ?? 'unknown';
@@ -187,9 +190,7 @@ export class OGEngine {
 
   constructor(apiKey: string, options?: OGEngineOptions) {
     if (!apiKey) {
-      throw new OGEngineConfigError(
-        'Missing API key. Pass your key as the first argument: new OGEngine("oge_sk_...")',
-      );
+      throw new OGEngineConfigError('Missing API key. Pass your key as the first argument: new OGEngine("oge_sk_...")');
     }
     this.apiKey = apiKey;
     this.baseUrl = (options?.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, '');
