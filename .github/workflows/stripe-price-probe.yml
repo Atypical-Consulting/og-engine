@@ -202,6 +202,16 @@ jobs:
           grep -F '[checkout]' raw.log \
             | grep -oE 'STRIPE_PAYMENT_LINK_[A-Z]+' | sort -u > checkout-vars.txt || true
 
+          # The empirical counterpart to Probe 3. Probe 3 asks "could a payment
+          # land on an unmapped Price?"; this asks "has one, in the window read?".
+          # src/api/webhooks.ts logs this exact phrase before throwing
+          # UnprocessableEvent, so a real occurrence is observable here.
+          #
+          # COUNT ONLY. That line interpolates the offending Stripe Price id and
+          # the event id, so publishing it would defeat the redaction every other
+          # part of this workflow maintains.
+          unmapped=$(grep -c 'maps to no plan' raw.log || true)
+
           {
             echo "### Probe 2 - billing and checkout log lines (\`$FLY_APP\`, $lines lines read)"
             echo
@@ -230,6 +240,15 @@ jobs:
           else
             echo "::notice::[checkout] no matching line"
             echo '`[checkout] no matching line`. Note this is weak evidence on its own: `resolvePaymentLink()` logs per request, not at boot, so the line only appears if `/upgrade/:plan` was hit while a malformed override was set. Probe 1 is the independent answer.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo >> "$GITHUB_STEP_SUMMARY"
+          if [ "$unmapped" -gt 0 ]; then
+            echo "::warning::$unmapped webhook event(s) in the window read carried a Price id that maps to no plan — a real charge that could not be provisioned. Line withheld: it interpolates the Price id and event id."
+            echo "**$unmapped** webhook event(s) in the window carried a Price id mapping to no plan: a real charge that could not be provisioned. Stripe retried these and they show as failed deliveries. The line is withheld because it interpolates the Price id." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::no webhook event in the window read carried an unmapped Price id"
+            echo "No webhook event in the window carried an unmapped Price id. Window-limited, so this is \"no occurrence in $lines lines\", not \"never happened\"." >> "$GITHUB_STEP_SUMMARY"
           fi
 
           rm -f raw.log billing.txt checkout-vars.txt fly-stderr.txt
