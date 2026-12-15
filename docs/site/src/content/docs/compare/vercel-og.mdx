@@ -56,7 +56,7 @@ And the whole thing is coupled to a deployment target. The CDN caching, the OG p
 | **Cost** | Free | 500 renders/month free, then €10 / €39 / €99 per month |
 | **Caching** | Automatic on Vercel's CDN | `Cache-Control` you set, plus an in-process response cache |
 | **Arabic / Cyrillic / Greek** | Works if you load and ship the right font | Works by naming the font |
-| **CJK line breaking** | Wraps — Satori breaks between characters | **Whitespace-based — a space-free title never wraps** |
+| **CJK line breaking** | Wraps — Satori breaks between characters | Wraps — ICU word boundaries plus kinsoku shori, with syllable breaking for space-free Korean |
 | **Emoji** | Supported via `graphemeImages` / Vercel's emoji examples | **Not supported** — renders as `▯` |
 
 That last row is not a typo, and it is covered properly below.
@@ -208,11 +208,11 @@ Your `generateMetadata` does not change at all — it still points at `/api/og`.
 ## Where OG Engine is worse
 
 - **Emoji do not render.** An emoji in your title comes out as `▯`. Verified on v0.2.0: `"Ship it 🚀 without a browser"` renders the rocket as an empty box, because none of the 53 bundled font families carries emoji glyphs. `@vercel/og` and Satori both have a documented escape hatch for this (`graphemeImages`); OG Engine has none. If your titles contain emoji, this is disqualifying today.
-- **CJK titles do not wrap.** The glyphs render — `"style": {"font": "Noto Sans JP"}` draws Japanese correctly with no font for you to source — but line breaking in v0.2.0 splits on whitespace, and Japanese and Chinese are normally written without spaces. A 28-character Japanese title is therefore one unbreakable token: 1336.8px of text at 48px inside the 1032px content box of a 1200×630 card, overrunning it by 305px. `/validate` reports `"fits": true`, because one line is within the three-line limit. `@vercel/og` does not have this problem — it is Satori-based, and Satori wraps the same string onto two lines. You can insert `\n` in the title yourself and OG Engine honours it. **If you publish CJK titles you do not author by hand, this alone should keep you on `@vercel/og`.**
+- **No line breaking inside a Latin token.** CJK is no longer the gap it was. The glyphs render — `"style": {"font": "Noto Sans JP"}` draws Japanese with no font for you to source — and as of v0.3.0 the line breaking works too: OG Engine segments space-free scripts with the ICU word segmenter built into the runtime and applies kinsoku shori, with a second tier for Korean because ICU ships no Hangul word dictionary. Verified against production on 15 December 2026 with `POST /validate`, `format: "og"`, `maxTitleLines: 3` — a 48-character Japanese sentence returns `lines: 2`, a 44-character Korean title with no spaces at all returns `lines: 2`, a 72-character Thai sentence returns `lines: 3`. What remains is Latin-only: OG Engine never breaks inside a Latin token at any length, with no hyphenation and no full UAX #14, so a 59-character Latin word returns `lines: 1` and overruns its box. Whether Satori breaks a single unbroken Latin word we did not test; if your titles can contain one, measure it before you switch. You can insert `\n` in the title yourself and OG Engine honours it.
 - **You cannot draw arbitrary layouts.** 13 templates and a style object. If your design does not fit one, `@vercel/og`'s JSX is strictly more expressive.
 - **It costs money past 500 renders/month.** See [pricing](https://og-engine.com/pricing/).
 
-Arabic, Cyrillic and Greek are fine, and need no font from you: Noto Sans Arabic renders right-to-left with correct glyph joining, and because Arabic delimits words with spaces it wraps normally — a 74-character Arabic title validates at three lines. Measured against production on 14 December 2026, and by rendering and inspecting the output.
+Arabic, Cyrillic and Greek are fine, and need no font from you: Noto Sans Arabic renders right-to-left with correct glyph joining, and it wraps on real word boundaries — a 74-character Arabic title validates at three lines. Measured against production on 15 December 2026, and by rendering and inspecting the output.
 
 ## Check your text fits before you render
 
@@ -234,7 +234,7 @@ Add `"autoFit": true` and it tells you the type sizes that would fit instead:
 {"fits":true,"format":"og","autoFit":{"titleSize":38,"descSize":22},"title":{"lines":3,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":6.01}
 ```
 
-One measured caveat: `/validate` counts lines with the same whitespace rule as the renderer, so for a title in a space-free script it answers `"fits": true` for text that visibly overruns the card. Trust it for Latin, Cyrillic, Greek and Arabic; for CJK, render once and look at the PNG.
+One measured caveat, and it is no longer about CJK: `/validate` counts lines through exactly the same code path the renderer uses, so its answer is as reliable for Japanese, Chinese, Korean and Thai as it is for Latin, Cyrillic, Greek and Arabic. The one title it still reports as `"fits": true` while the text overruns the card is a single unbroken Latin word — OG Engine never breaks inside a Latin token, so a 59-character Latin word comes back as `lines: 1`.
 
 More patterns in the [text validation guide](https://og-engine.com/guides/text-validation/).
 
