@@ -1,6 +1,6 @@
 ---
 title: Kill Puppeteer. OG Images in ~22ms, No Browser.
-description: Generate OG images, social cards and email banners in ~22ms — 6x faster than warm Puppeteer, 30x faster than cold-start Chrome. Free tier, no card.
+description: OG images, social cards and email banners in ~22ms — 6x faster than warm Puppeteer, 30x faster than Chrome relaunched per render. Free tier, no card.
 template: splash
 hero:
   tagline: "Server-side image generation API. Send JSON, get a PNG. No headless browser, no Chrome in your Dockerfile, no infrastructure headaches."
@@ -25,7 +25,7 @@ head:
             "name": "How is this so fast?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "OG Engine measures text with Canvas metrics and draws straight to a bitmap, server-side — there is no browser in the path. No browser startup, no DOM layout, no paint cycle. Text layout takes about 0.1ms. A full render is 21.57ms median on an Apple M2, and PNG encoding is ~21ms of that — so the win over Puppeteer is the browser you never launch, not the encoder. Cold-start headless Chrome takes 657ms for the same image."
+              "text": "OG Engine measures text with Canvas metrics and draws straight to a bitmap, server-side — there is no browser in the path. No browser startup, no DOM layout, no paint cycle. Text layout takes about 0.1ms. A full render is 21.57ms median on an Apple M2, and PNG encoding is ~21ms of that — so the win over Puppeteer is the browser you never launch, not the encoder. Launching a fresh headless Chrome for every render costs 657.55ms for the same image on the same machine. Starting our own process from scratch is a separate cost we publish too: 349.28ms to a first image, against Puppeteer's 696.99ms."
             }
           },
           {

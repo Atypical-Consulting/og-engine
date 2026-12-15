@@ -37,7 +37,13 @@ PNG encoding dominates render time. The actual text layout and compositing — t
 | Baseline | **21.57ms** | 128.75ms | **6x** |
 | Long text | **24.83ms** | 132.14ms | **5x** |
 
-Against cold-start Puppeteer (serverless deployments), the speedup is **30x**.
+Against the Puppeteer **cold** column — a fresh Chrome launched for every render — the ratio
+is **30x** (657.55ms ÷ 21.57ms). Read it for what it is: **our warm number against their cold
+one.** It is the figure for a long-lived server that calls `puppeteer.launch()` inside the
+request handler, which is the most common way OG-image endpoints are written. It is **not** a
+serverless figure. On a platform that spawns a fresh process per request we pay our own
+start-up too, and the like-for-like comparison is cold against cold:
+[349.28ms against 696.99ms, or 2.0x](#process-cold-start).
 
 ### Process Cold Start
 
