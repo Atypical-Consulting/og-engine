@@ -73,7 +73,7 @@ OG Engine measures text and renders images using server-side Canvas. No DOM, no 
 | Infrastructure | Chrome binary, Xvfb, sandboxing | **Node.js process** |
 | Concurrency | ~5-10 per instance | **250 concurrent OG / 150 Story on a 2 GB instance; 100 OG / 35 Story at 512MB** ([measured](https://og-engine.com/self-hosting/docker/)) |
 | CJK / Arabic glyphs | Yes (full browser) | **Yes** (Noto Sans JP, SC, KR and Arabic bundled) |
-| Emoji | Yes (system emoji font) | No — no emoji font is bundled, emoji draw as `▯` |
+| Emoji | Yes, from the host's system emoji font | **Yes** — Noto Color Emoji bundled in the image, applied automatically, identical on every host |
 
 ## Quick Start
 
@@ -187,9 +187,10 @@ Check if text fits without generating an image. Ultra-fast.
 ```json
 {
   "fits": true,
-  "title": { "lines": 2, "maxLines": 3, "overflow": false },
+  "format": "og",
+  "title": { "lines": 1, "maxLines": 3, "overflow": false },
   "description": { "lines": 1, "maxLines": 4, "overflow": false },
-  "computeTimeMs": 0.12
+  "computeTimeMs": 0.43
 }
 ```
 
@@ -521,7 +522,7 @@ og-engine/
 | Self-hostable | Yes | Vercel only | Yes | No |
 | No browser needed | Yes | Yes (Satori) | No | N/A |
 | CJK / Arabic glyphs | Yes | Partial | Yes | Yes |
-| Emoji | No | Partial | Yes | Yes |
+| Emoji | Yes | Partial | Yes | Yes |
 | Multiple formats | 6 | 1 | Any | Many |
 | Custom fonts | 53 built-in | Manual setup | Any | Limited |
 | Text validation | Yes | No | No | No |

@@ -226,13 +226,13 @@ curl -X POST https://og-engine.com/render \
   -d '{
     "format": "og",
     "template": "event",
-    "title": "TypeScript Conf 2026",
-    "description": "The premier TypeScript developer conference.",
+    "title": "Frontend Conf 2026",
+    "description": "A two-day conference for product engineers.",
     "variables": {
       "date": "October 3–4, 2026",
       "location": "Seattle, WA",
-      "speaker": "Anders Hejlsberg",
-      "speakerRole": "Creator of TypeScript"
+      "speaker": "Jane Smith",
+      "speakerRole": "Principal Engineer, Example Inc."
     },
     "style": { "accent": "#3b82f6" }
   }' --output event.png
@@ -264,11 +264,11 @@ curl -X POST https://og-engine.com/render \
   -d '{
     "format": "square",
     "template": "testimonial",
-    "title": "OG Engine cut our image generation time from 660ms to 22ms. It was a drop-in replacement.",
+    "title": "Acme cut our checkout latency in half, and the migration took one afternoon.",
     "variables": {
-      "name": "Sarah Chen",
+      "name": "Jane Smith",
       "role": "Head of Engineering",
-      "company": "Vercel"
+      "company": "Example Inc."
     },
     "style": { "accent": "#8b5cf6" }
   }' --output testimonial.png
@@ -379,7 +379,7 @@ curl -X POST https://og-engine.com/render \
       "plan": "Pro",
       "price": "€39",
       "period": "/ month",
-      "features": "50,000 renders/mo\nBatch API\nCDN caching\nPriority support",
+      "features": "50,000 renders/mo\nBatch API\nAll 13 templates\nPriority email support",
       "cta": "Start free trial"
     },
     "style": { "accent": "#38ef7d", "gradient": "void" }
