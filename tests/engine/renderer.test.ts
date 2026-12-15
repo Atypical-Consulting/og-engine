@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { registerFonts } from '../../src/engine/fonts';
 import { type RenderOptions, renderCard } from '../../src/engine/renderer';
+import { clearMeasureCache } from '../../src/engine/text-measure';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -141,6 +142,7 @@ describe('renderCard with timing', () => {
       timing: true,
     });
     expect(result.phases).toBeDefined();
+    expect(result.phases!.imageLoadMs).toBeGreaterThanOrEqual(0);
     expect(result.phases!.textMeasureMs).toBeGreaterThanOrEqual(0);
     expect(result.phases!.canvasDrawMs).toBeGreaterThanOrEqual(0);
     expect(result.phases!.pngEncodeMs).toBeGreaterThanOrEqual(0);
@@ -150,6 +152,35 @@ describe('renderCard with timing', () => {
   it('does not return phases when timing is false or omitted', async () => {
     const result = await renderCard(defaultOptions());
     expect(result.phases).toBeUndefined();
+  });
+
+  // Regression guard: between 2026-04-03 and 2026-10-01 the text-measure phase
+  // bracketed an empty span (the template refactor moved measurement out of it),
+  // so every committed report published "0µs text measure" for months. Assert the
+  // phase is actually attributed to measurement work, not just that it is a number.
+  it('attributes real work to the text-measure phase', async () => {
+    clearMeasureCache();
+    const result = await renderCard({
+      ...defaultOptions({
+        title: 'Server-Side Text Layout Without a Browser Engine, Measured Glyph by Glyph',
+        description: 'Pure JavaScript text measurement replaces Puppeteer. No DOM, no CSSOM, no paint cycle.',
+      }),
+      timing: true,
+    });
+
+    const p = result.phases!;
+    expect(p.textMeasureCalls).toBeGreaterThan(0);
+    expect(p.textMeasureCacheHits).toBe(0);
+    expect(p.textMeasureMs).toBeGreaterThan(0);
+  });
+
+  it('reports additive phases that account for the whole render', async () => {
+    const result = await renderCard({ ...defaultOptions(), timing: true });
+
+    const p = result.phases!;
+    const sum = p.imageLoadMs + p.textMeasureMs + p.canvasDrawMs + p.pngEncodeMs;
+    // Each phase is rounded to the microsecond, so allow a rounding slack only.
+    expect(Math.abs(p.totalMs - sum)).toBeLessThan(0.01);
   });
 });
 

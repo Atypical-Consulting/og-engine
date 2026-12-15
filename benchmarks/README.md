@@ -16,14 +16,45 @@ bun run bench:full
 
 ### OG Engine — Phase Breakdown
 
-Each render is broken into three phases:
+Each render is broken into four phases, which sum to the full pipeline:
 
 | Phase | What it does |
 |-------|-------------|
-| **Text measurement** | `measureLines()` — word-wrap computation |
-| **Canvas draw** | Gradient, grid, glow, text, decorations |
+| **Image load** | Decoding a caller-supplied background image; `0` when none was supplied |
+| **Text measurement** | `measureLines()` / `measureTextWidth()` — word-wrap and glyph widths |
+| **Canvas draw** | Gradient, grid, glow, text, decorations, minus the text-measure time above |
 | **PNG encode** | `canvas.toBuffer('image/png')` |
-| **Full pipeline** | All three combined (= real API response time) |
+| **Full pipeline** | All four combined (= real API response time) |
+
+Templates interleave measuring and drawing, so text measurement cannot be timed by
+bracketing a region of `renderCard`. Instead `src/engine/text-measure.ts` accumulates its
+own elapsed time and call count while a profile is open, and `renderCard` subtracts that
+time back out of the draw phase to keep the phases additive.
+
+Every report carries a **text-measurement provenance** table: calls per render, and how
+many were served from the line cache. A phase reading of `0` with `0` calls means the
+instrumentation is broken; a reading of `0` with a non-zero call count would mean the work
+really is free. Between 2026-04-03 and 2026-10-01 the first case went unnoticed and
+published `0µs text measure` — hence the counters, the `bench:text` harness below, and the
+regression test in `tests/engine/renderer.test.ts`.
+
+The harness clears the line cache before every iteration. Without that, each scenario
+renders identical text 1000 times and text measurement collapses into a map lookup after
+the first render, which is not what real traffic — a different title per page — pays.
+
+### Text Layout On Its Own
+
+`bench:full` is dominated by PNG encoding, which makes it a slow and noisy way to measure
+the one phase that actually replaces the browser engine. `bun run bench:text` measures only
+the word-wrap pass, so a full run finishes in seconds:
+
+```bash
+bun run bench:text   # writes results/YYYY-MM-DD-text-layout.md
+```
+
+It reports `min` alongside `p50`. Layout is pure CPU with no I/O, so on a busy machine the
+minimum is the closest estimate of the uncontended cost while `p50` carries the scheduling
+delay. Check the load average recorded in the report before trusting a `p50`.
 
 ### Puppeteer Baseline
 
@@ -98,7 +129,13 @@ figure is the same one a caller sees. It is what `/guides/batch-rendering/` cite
 - `results/YYYY-MM-DD-report.md` — human-readable report (committed)
 - `results/YYYY-MM-DD-batch.md` — batch throughput report (committed)
 - `results/YYYY-MM-DD-startup.md` — cold start report (committed)
+- `results/YYYY-MM-DD-text-layout.md` — `bench:text` report (committed)
+- `results/YYYY-MM-DD-memory.md` — `bench:memory` report (committed)
 - `results/YYYY-MM-DD-raw.json` — full raw timings (gitignored, for audit)
+
+Every number published on the docs site must be traceable to one of these committed
+reports and to the machine named in it. `docs/site/src/content/docs/benchmarks.mdx`
+publishes every full run side by side for exactly that reason.
 
 ## Running Individual Benchmarks
 

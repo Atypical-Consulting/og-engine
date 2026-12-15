@@ -10,6 +10,12 @@ export interface MachineInfo {
   nodeVersion: string;
   canvasVersion: string;
   puppeteerVersion: string;
+  /**
+   * 1/5/15-minute load average at the start of the run. Recorded because a run
+   * on a contended machine produces numbers that look like a regression; without
+   * this, a report gives no way to tell the two apart afterwards.
+   */
+  loadAverage: string;
   timestamp: string;
 }
 
@@ -49,6 +55,10 @@ export function getMachineInfo(): MachineInfo {
     nodeVersion,
     canvasVersion: getPackageVersion('@napi-rs/canvas'),
     puppeteerVersion: getPackageVersion('puppeteer'),
+    loadAverage: os
+      .loadavg()
+      .map((l) => l.toFixed(2))
+      .join(' / '),
     timestamp: new Date().toISOString(),
   };
 }

@@ -6,6 +6,7 @@ import { getFontByName } from './fonts';
 import { FORMATS, type FormatKey } from './formats';
 import { buildPdf } from './pdf';
 import { getTemplate } from './templates';
+import { beginTextMeasureProfile, endTextMeasureProfile } from './text-measure';
 
 export interface RenderOptions {
   title: string;
@@ -32,10 +33,17 @@ export interface RenderOptions {
 }
 
 export interface RenderPhases {
+  /** Decoding a caller-supplied background image. 0 when none was supplied. */
+  imageLoadMs: number;
+  /** Time inside text measurement: word-wrap plus glyph-width lookups. */
   textMeasureMs: number;
+  /** Compositing onto the Canvas, excluding the text measurement above. */
   canvasDrawMs: number;
   pngEncodeMs: number;
   totalMs: number;
+  /** Text-measurement call counts, so a 0ms reading can be told apart from an unmeasured one. */
+  textMeasureCalls: number;
+  textMeasureCacheHits: number;
 }
 
 export interface RenderResult {
@@ -93,6 +101,9 @@ export async function renderCard(options: RenderOptions): Promise<RenderResult> 
   // glyph. See GLYPH_FALLBACK_CHAIN: registering a font does not make the
   // canvas reach for it, naming it does.
   const fontFamily = fontFamilyStack(fontEntry.family);
+  // Text measurement happens inside the template, interleaved with drawing, so
+  // it is accumulated by the measurement module rather than bracketed here.
+  if (timing) beginTextMeasureProfile();
   const t = timing ? { t0: performance.now(), t1: 0, t2: 0, t3: 0 } : null;
 
   // Load background image if provided
@@ -169,11 +180,18 @@ export async function renderCard(options: RenderOptions): Promise<RenderResult> 
   let phases: RenderPhases | undefined;
   if (t) {
     t.t3 = performance.now();
+    const measure = endTextMeasureProfile();
+    // The template interleaves measuring and drawing, so subtract the measured
+    // time back out to keep the phases additive: load + measure + draw + encode.
+    const drawMs = Math.max(0, t.t2 - t.t1 - measure.ms);
     phases = {
-      textMeasureMs: Number((t.t1 - t.t0).toFixed(3)),
-      canvasDrawMs: Number((t.t2 - t.t1).toFixed(3)),
+      imageLoadMs: Number((t.t1 - t.t0).toFixed(3)),
+      textMeasureMs: Number(measure.ms.toFixed(3)),
+      canvasDrawMs: Number(drawMs.toFixed(3)),
       pngEncodeMs: Number((t.t3 - t.t2).toFixed(3)),
       totalMs: Number((t.t3 - t.t0).toFixed(3)),
+      textMeasureCalls: measure.calls,
+      textMeasureCacheHits: measure.cacheHits,
     };
   }
 

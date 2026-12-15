@@ -40,6 +40,8 @@ export async function writeJsonReport(
               canvasDraw: r.raw.canvasDraw,
               pngEncode: r.raw.pngEncode,
             },
+            textMeasureCallsPerRender: r.measureCallsPerRender,
+            textMeasureCacheHitsPerRender: r.measureCacheHitsPerRender,
             fullPipeline: r.raw.fullPipeline,
           },
           puppeteer: puppeteerResults.find((p) => p.scenarioSlug === r.scenario.slug) ?? null,
@@ -76,6 +78,7 @@ export async function writeMarkdownReport(
   lines.push(`| **Node.js** | ${machine.nodeVersion} |`);
   lines.push(`| **@napi-rs/canvas** | ${machine.canvasVersion} |`);
   lines.push(`| **Puppeteer** | ${machine.puppeteerVersion} |`);
+  lines.push(`| **Load average (1/5/15m)** | ${machine.loadAverage} |`);
   lines.push('');
   lines.push('## Methodology');
   lines.push('');
@@ -88,6 +91,12 @@ export async function writeMarkdownReport(
       `- Cold start: ${startupResults[0].iterations} freshly spawned processes per engine, no warmup discarded — a discarded warmup would warm exactly what is being measured`,
     );
   }
+  lines.push(
+    '- Text Measure is accumulated inside the measurement module (word-wrap + glyph widths); Canvas Draw has that time subtracted back out, so the phases are additive',
+  );
+  lines.push(
+    '- The line cache is cleared before every iteration, so each render pays the full layout cost as it would for a unique title',
+  );
   lines.push('');
 
   lines.push('## OG Engine Results');
@@ -101,6 +110,16 @@ export async function writeMarkdownReport(
     );
   }
 
+  lines.push('');
+  lines.push('### Text-measurement provenance');
+  lines.push('');
+  lines.push('| Scenario | Measure calls / render | Served from cache / render |');
+  lines.push('|---|---|---|');
+  for (const r of ogResults) {
+    lines.push(
+      `| ${r.scenario.name} | ${r.measureCallsPerRender.toFixed(1)} | ${r.measureCacheHitsPerRender.toFixed(1)} |`,
+    );
+  }
   lines.push('');
 
   if (puppeteerResults.length > 0) {
