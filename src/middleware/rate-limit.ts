@@ -1,4 +1,5 @@
 import type { Context, Next } from 'hono';
+import { rateLimitKey } from './client-ip';
 
 interface RateLimitEntry {
   count: number;
@@ -25,7 +26,9 @@ export function rateLimit(opts?: Partial<RateLimitOptions>) {
   const max = opts?.max ?? Number(process.env.RATE_LIMIT_MAX ?? 100);
 
   return async (c: Context, next: Next) => {
-    const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? c.req.header('x-real-ip') ?? 'unknown';
+    // Proxy-attested where we can get it. Keying on a caller-supplied header
+    // lets one client mint a fresh bucket per request — see ./client-ip.ts.
+    const ip = rateLimitKey(c);
 
     const now = Date.now();
     let entry = store.get(ip);
