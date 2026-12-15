@@ -43,16 +43,23 @@ name: Stripe price probe
 #   - no raw Fly log lines (Probe 2 prints only the `[billing]` lines and, for
 #     `[checkout]`, only which env var the line names — that line interpolates
 #     the offending value, which could be anything someone pasted);
-#   - no Stripe `price_...` ids (Probe 3 prints booleans and the already-public
-#     `buy.stripe.com` URLs; a guard aborts the step if a `price_` ever appears
-#     in what it is about to print).
+#   - no Stripe `price_...` ids. Every byte this workflow publishes — run-log
+#     annotation *and* job summary, which is world-readable on the same terms —
+#     is built into a file and passed under a `price_` guard before it is
+#     written. Probe 3's guard aborts, because its bytes are jq field
+#     projections and a hit means someone edited the projection. Probe 2's does
+#     not: its bytes are a prefix filter over verbatim production logs, and
+#     aborting there would veto the one finding it exists to surface, so a hit
+#     withholds the bytes and publishes the count plus the env var names.
 # Everything that *is* printed is already public: the env var names are in
 # fly.toml and src/billing/prices.ts, the amounts are on pricing.mdx, and the
 # two Payment Link URLs are committed in src/utils/checkout-link.ts.
 
+# `workflow_dispatch` only, deliberately. A workflow file evaluates its own
+# `on:` triggers on push, so a `push:` trigger here would let a
+# credential-reading job run before any reviewer could rule on it — which is
+# exactly what happened on run 49474809634 (ATY-401). Keep this manual.
 on:
-  push:
-    branches: ['ci/aty-401-fly-and-link-probe']
   workflow_dispatch:
 
 permissions:
@@ -212,12 +219,51 @@ jobs:
           # part of this workflow maintains.
           unmapped=$(grep -c 'maps to no plan' raw.log || true)
 
+          # ── The `[billing]` guard ──────────────────────────────────────────
+          # `billing.txt` is the only published surface in this workflow that is
+          # a *prefix filter over verbatim production bytes* rather than a jq
+          # field projection. Probe 3's projections enumerate named fields, so a
+          # leak there needs an edit to this file, which a reviewer of this file
+          # would see. What lands here is governed by whatever src/ decides to
+          # print — so the breach path is an edit to an application log line, in
+          # a file that mentions neither CI nor this workflow.
+          #
+          # It therefore gets the same guard, with one deliberate difference: it
+          # does NOT abort. A `[billing]` price line fires only when a
+          # `STRIPE_PRICE_*` is unset, which is the single finding this probe
+          # most needs to surface, and `exit 1` here would also destroy the
+          # `[checkout]` and unmapped-event results in the same step. A hit
+          # degrades to a withheld-notice instead, exactly as `[checkout]` and
+          # `maps to no plan` already do.
+          #
+          # Needle assembled from two literals for the same reason as Probe 3's:
+          # Actions echoes this whole script into the log the ATY-401 criterion
+          # greps, so spelling it out would make the guard match its own source.
+          canary='price''_'
+          billing_withheld=no
+          if [ -s billing.txt ] && grep -q "$canary" billing.txt; then
+            billing_withheld=yes
+            # The env var *names* stay publishable — they are upper-case and
+            # already in fly.toml and src/billing/prices.ts. Which var is unset
+            # is the load-bearing half of the finding; the prose around it is not.
+            grep -oE '[A-Z][A-Z0-9_]{3,}' billing.txt | sort -u | paste -sd' ' - > billing-vars.txt || true
+          fi
+
           {
             echo "### Probe 2 - billing and checkout log lines (\`$FLY_APP\`, $lines lines read)"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ -s billing.txt ]; then
+          if [ "$billing_withheld" = yes ]; then
+            matched=$(wc -l < billing.txt | tr -d ' ')
+            named=$(cat billing-vars.txt)
+            echo "::warning::$matched [billing] line(s) matched and are WITHHELD: they carry the Stripe Price id prefix. Env vars named: ${named:-none}."
+            {
+              echo "**$matched \`[billing]\` line(s) matched and are withheld** — they carry the Stripe Price id prefix, and this log is world-readable. This is not the same as no line: the finding exists."
+              echo
+              echo "Env vars named by the withheld line(s): \`${named:-none}\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ -s billing.txt ]; then
             while IFS= read -r line; do
               echo "::warning::$line"
             done < billing.txt
@@ -251,7 +297,7 @@ jobs:
             echo "No webhook event in the window carried an unmapped Price id. Window-limited, so this is \"no occurrence in $lines lines\", not \"never happened\"." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          rm -f raw.log billing.txt checkout-vars.txt fly-stderr.txt
+          rm -f raw.log billing.txt billing-vars.txt checkout-vars.txt fly-stderr.txt
 
   # ── Probe 3 ─────────────────────────────────────────────────────────────────
   # The one that protects live money. Starter and Pro are buyable right now and
@@ -347,32 +393,17 @@ jobs:
               response.json >> printable.txt
           fi
 
-          # The guard. ATY-401 requires a grep for the Stripe Price id prefix
-          # over this log to count 0, so this makes it a property of the job
-          # rather than a hope. Env var *names* are upper-case
-          # (`STRIPE_PRICE_STARTER`) and already public, so the match is
-          # deliberately case-sensitive on the lower-case id prefix.
-          #
-          # The needle is assembled from two string literals on purpose: Actions
-          # echoes this whole script into the same log the criterion greps, so
-          # spelling it out here would make the guard match itself and report a
-          # leak that is only ever its own source code.
-          canary='price''_'
-          if grep -q "$canary" printable.txt; then
-            echo "::error::Refusing to print: the projection contains a Stripe Price id. Fix the jq projection, not this guard."
-            exit 1
-          fi
-
-          while IFS= read -r line; do
-            case "$line" in
-              PROBLEM*) echo "::warning::$line" ;;
-              *) echo "::notice::$line" ;;
-            esac
-          done < printable.txt
-
           overall=$(jq -r '.ok' response.json)
-          echo "::notice::price config ok=$overall"
 
+          # ── Summary projection ─────────────────────────────────────────────
+          # Built into a file rather than straight into `$GITHUB_STEP_SUMMARY`,
+          # for the same reason as printable.txt and for one more: a job summary
+          # on a public repo is world-readable on exactly the same terms as the
+          # run log. These two jq projections used to be written past the guard,
+          # so the stated property — "a field added to the response later cannot
+          # silently leak" — held for printable.txt and not for the summary,
+          # which is the surface a future field actually gets added to. One
+          # guard, one published surface.
           {
             echo "### Probe 3 - Price config and Payment Link linkage"
             echo
@@ -390,11 +421,10 @@ jobs:
             echo
             echo "Price ids are deliberately omitted: this log is world-readable."
             echo
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > summary.md
 
           if [ "$has_links" = true ]; then
             links_ok=$(jq -r '.paymentLinks.ok' response.json)
-            echo "::notice::payment link linkage ok=$links_ok"
             {
               echo "#### Payment Link to Price linkage (linkage \`ok\` = \`$links_ok\`)"
               echo
@@ -409,19 +439,57 @@ jobs:
               ' response.json
               echo
               echo "\`linkedPriceMatchesConfigured = false\` is the ATY-40 failure mode: the card is charged and nothing is provisioned."
-            } >> "$GITHUB_STEP_SUMMARY"
+            } >> summary.md
           else
-            echo "::warning::The deployed handler has no paymentLinks field yet, so the Payment Link to Price linkage is UNMEASURED. This PR adds it to src/api/admin.ts; it answers once dev deploys."
-            echo "::notice::Stripe key available as a repository Actions secret (ATY-401 fallback path) = $HAS_STRIPE_KEY_IN_ACTIONS"
             {
               echo "#### Payment Link to Price linkage"
               echo
               echo "**Unmeasured.** The deployed \`/admin/stripe-price-check\` has no \`paymentLinks\` field: the handler addition is in this PR and is not on the machine yet. It answers on the first run after \`dev\` deploys."
               echo
               echo "Fallback path (calling Stripe from this job) requires \`STRIPE_SECRET_KEY\` in the repository Actions store. Present: \`$HAS_STRIPE_KEY_IN_ACTIONS\`. If false, that is reported, not fixed — adding a live Stripe key to a public repository's Actions store is not on the table."
-            } >> "$GITHUB_STEP_SUMMARY"
+            } >> summary.md
           fi
+
+          # ── The guard ──────────────────────────────────────────────────────
+          # ATY-401 requires a grep for the Stripe Price id prefix over the
+          # published surfaces to count 0, so this makes it a property of the
+          # job rather than a hope — and it *prevents* rather than detects,
+          # because it runs before anything is written. Env var *names* are
+          # upper-case (`STRIPE_PRICE_STARTER`) and already public, so the match
+          # is deliberately case-sensitive on the lower-case id prefix, and
+          # deliberately broader than the acceptance grep.
+          #
+          # Both files, not just printable.txt: the job summary is world-readable
+          # on the same terms as the run log.
+          #
+          # The needle is assembled from two string literals on purpose: Actions
+          # echoes this whole script into the same log the criterion greps, so
+          # spelling it out here would make the guard match itself and report a
+          # leak that is only ever its own source code.
+          canary='price''_'
+          if grep -q "$canary" printable.txt summary.md; then
+            echo "::error::Refusing to print: a projection contains a Stripe Price id. Fix the jq projection, not this guard."
+            exit 1
+          fi
+
+          # Nothing above this line publishes. Everything below does.
+          while IFS= read -r line; do
+            case "$line" in
+              PROBLEM*) echo "::warning::$line" ;;
+              *) echo "::notice::$line" ;;
+            esac
+          done < printable.txt
+
+          echo "::notice::price config ok=$overall"
+          if [ "$has_links" = true ]; then
+            echo "::notice::payment link linkage ok=$links_ok"
+          else
+            echo "::warning::The deployed handler has no paymentLinks field yet, so the Payment Link to Price linkage is UNMEASURED. This PR adds it to src/api/admin.ts; it answers once dev deploys."
+            echo "::notice::Stripe key available as a repository Actions secret (ATY-401 fallback path) = $HAS_STRIPE_KEY_IN_ACTIONS"
+          fi
+
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
 
           # Deliberately not a gate — see the header. The probe succeeded; what
           # it found is for ATY-401 to route.
-          rm -f response.json printable.txt
+          rm -f response.json printable.txt summary.md
