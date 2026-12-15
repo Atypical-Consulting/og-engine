@@ -764,6 +764,93 @@ describe('GET /admin/stats', () => {
     expect(body.api_keys_active).toBe(1);
   });
 
+  // ATY-396 step 1. These three counters exist because the row classes they
+  // count are invisible to every other counter on this endpoint: a key that
+  // resolves no account is never metered, so it writes no `render_history` row
+  // and moves no `calls_used`. Without this read the only honest answer to "is
+  // anyone holding an unlimited key today" is "we cannot tell".
+  describe('unpriced_api_keys', () => {
+    it('counts an active key whose user_id is NULL', async () => {
+      const orphan = seedUser('unlinked@example.com', 'free', 10);
+      seedUser('linked@example.com', 'free', 10);
+      getDb().prepare('UPDATE api_keys SET user_id = NULL WHERE id = ?').run(orphan.apiKey.id);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 1,
+        active_orphaned_user: 0,
+        active_inactive_user: 0,
+      });
+    });
+
+    it('counts an active key whose users row is gone', async () => {
+      const gone = seedUser('deleted@example.com', 'free', 10);
+      seedUser('present@example.com', 'free', 10);
+      const db = getDb();
+      // The only window in which this state is reachable: `src/db/index.ts`
+      // drops FK enforcement for the ATY-78 legacy rebuild. Reproduced exactly,
+      // because with `PRAGMA foreign_keys=ON` SQLite refuses the DELETE.
+      db.exec('PRAGMA foreign_keys=OFF');
+      db.prepare('DELETE FROM users WHERE id = ?').run(gone.user.id);
+      db.exec('PRAGMA foreign_keys=ON');
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 0,
+        active_orphaned_user: 1,
+        active_inactive_user: 0,
+      });
+    });
+
+    it('counts an active key linked to a soft-deleted account', async () => {
+      const closed = seedUser('closed@example.com', 'free', 10);
+      seedUser('open@example.com', 'free', 10);
+      // `DELETE /dashboard/account` sets `api_keys.active = 0` in the same
+      // handler, which is the only thing closing this class today. Leave the key
+      // active to count what happens if that one flag is ever missed.
+      getDb().prepare('UPDATE users SET active = 0 WHERE id = ?').run(closed.user.id);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 0,
+        active_orphaned_user: 0,
+        active_inactive_user: 1,
+      });
+    });
+
+    it('ignores revoked keys in all three classes', async () => {
+      const unlinked = seedUser('revoked-unlinked@example.com', 'free', 10);
+      const closed = seedUser('revoked-closed@example.com', 'free', 10);
+      const db = getDb();
+      db.prepare('UPDATE api_keys SET user_id = NULL, active = 0 WHERE id = ?').run(unlinked.apiKey.id);
+      db.prepare('UPDATE users SET active = 0 WHERE id = ?').run(closed.user.id);
+      db.prepare('UPDATE api_keys SET active = 0 WHERE id = ?').run(closed.apiKey.id);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 0,
+        active_orphaned_user: 0,
+        active_inactive_user: 0,
+      });
+    });
+
+    it('is all zeros on a healthy database', async () => {
+      seedUser('healthy@example.com', 'free', 10);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 0,
+        active_orphaned_user: 0,
+        active_inactive_user: 0,
+      });
+    });
+  });
+
   it('never mutates data', async () => {
     const user = seedUser('read-only@example.com', 'free', 10);
     seedRender(user.user.id, user.apiKey.id, 5);
