@@ -73,8 +73,7 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 > concurrent `og` renders on a 2 GB machine, 150 `story`**; 1 GB holds 200/75 and 512 MB holds
 > 100/35. The figures are per machine size *and* per output format, and **250 was the ladder's
 > highest rung, not the machine's ceiling** — the probe stopped there, it did not fail there.
-> Source: the ATY-241 concurrency ladder in `scripts/probe-concurrency.sh`, run by
-> `.github/workflows/container-concurrency-probe.yml` against the production image under a real
+> Source: the ATY-241 concurrency ladder, run in CI against the production image under a real
 > cgroup cap with `--cpus 1`. The canonical table is on the
 > [self-hosting page](/self-hosting/docker/); read it there rather than restating it.
 >
