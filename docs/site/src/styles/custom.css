@@ -2425,6 +2425,13 @@ a.sl-link-button.minimal:hover {
   .hr-metric {
     flex: 0 0 45%;
     justify-content: center;
+    /* `white-space: nowrap` above keeps a value and its unit on one line, but in
+       a fixed 45% box it makes any label longer than ~18 characters overflow
+       into the neighbouring chip instead of wrapping. Conditioned labels are
+       longer than bare ones ("vs Puppeteer render", ATY-294), so let the chip
+       wrap at the space between value and label on narrow viewports. */
+    white-space: normal;
+    flex-wrap: wrap;
   }
 }
 

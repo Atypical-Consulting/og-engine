@@ -27,6 +27,12 @@ const DIST_DIR = process.argv[2] ?? join(import.meta.dir, '..', 'dist');
  *            serverless figure; the cold-against-cold ratio is 2.0x, and any copy
  *            that attaches `30x` to the word "serverless" is a defect (ATY-294).
  *   - `6-30` — the range form, spanning warm (6x) to fresh-browser-per-render (30x).
+ *              Both endpoints are the *baseline* scenario, and the only thing
+ *              that varies between them is browser reuse. Two published ratios
+ *              sit outside it — 5x (long-text, warm) and 2.0x (process start) —
+ *              because each changes something else, so the range is only
+ *              truthful while it says which axis it varies along. See
+ *              CONDITION_TOKEN below; this is enforced, not advisory.
  *
  * Change a benchmark, change this list in the same commit. Anything else
  * rendered as "<n>x faster" is a claim nobody can reproduce.
@@ -45,6 +51,30 @@ const MULTIPLIER_CLAIM = /\b(\d+(?:-\d+)?(?:\.\d+)?)\s*x faster\b/g;
 /** How far either side of a bare multiplier we look for the word "faster". */
 const ADJACENCY_WINDOW = 60;
 
+/**
+ * A multiplier is only reproducible if the reader can tell which two numbers
+ * were divided, and `6-30x faster than Puppeteer` names neither. The 6 is our
+ * warm render against a reused browser; the 30 is the same warm render against
+ * a browser relaunched per render. The range varies along exactly one axis —
+ * browser reuse — and saying so is what keeps it honest, because the site also
+ * publishes a 2.0x (cold process against cold process) that sits *below* the
+ * range's own floor. A reader who finds the 2.0x and not the condition has
+ * caught us advertising a minimum we contradict three pages later.
+ *
+ * ATY-294 shipped the unconditioned form on all 43 pages, four of those in
+ * JSON-LD, because it lives in site-wide `astro.config.mjs` head metadata
+ * where a source grep of `src/content/` cannot see it. Hence: every allowed
+ * `<n>x faster` claim must name its browser-reuse condition nearby.
+ */
+const CONDITION_TOKEN = /\b(browser reuse|reused browser|relaunch(?:ed|es)?|fresh browser|warm)\b/i;
+
+/**
+ * Wider than ADJACENCY_WINDOW: the condition is often the operand pair stated
+ * before the ratio ("~130ms warm, ~660ms relaunched per render … 6-30x faster"),
+ * which puts it a full clause away rather than a few words.
+ */
+const CONDITION_WINDOW = 130;
+
 interface Violation {
   file: string;
   rule: string;
@@ -58,6 +88,49 @@ interface Violation {
  */
 function stripTags(html: string): string {
   return html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * `stripTags` deletes attributes along with the tags, so until ATY-294 the
+ * guard was blind to every claim that lives in an attribute rather than in body
+ * text: `<meta name="description">`, `og:*`, `twitter:*` and `alt`. That is the
+ * single highest-value claim surface on the site — the description is the line
+ * Google prints under the homepage result, read by people who never click
+ * through to check it — and it is exactly where the mismatched `30x` pairing
+ * was found, by a human pulling production HTML rather than by this script.
+ *
+ * JSON-LD was never in that blind spot: it sits *between* `<script>` tags, so
+ * `stripTags` keeps the payload. Attributes are the gap, so close it.
+ *
+ * Each value is returned separately and checked on its own, so an adjacency
+ * window can never reach out of one tag and borrow a condition from the next.
+ */
+function attributeClaims(html: string): { label: string; text: string }[] {
+  const claims: { label: string; text: string }[] = [];
+  const metaTag = /<meta\b[^>]*>/gi;
+
+  for (const tag of html.matchAll(metaTag)) {
+    const content = /\scontent="([^"]*)"/i.exec(tag[0]);
+    if (!content) continue;
+    const key = /\s(?:name|property)="([^"]*)"/i.exec(tag[0]);
+    claims.push({ label: `<meta ${key?.[1] ?? '?'}>`, text: decodeEntities(content[1]) });
+  }
+
+  for (const alt of html.matchAll(/<img\b[^>]*\salt="([^"]*)"[^>]*>/gi)) {
+    claims.push({ label: '<img alt>', text: decodeEntities(alt[1]) });
+  }
+
+  return claims.filter((c) => c.text.trim() !== '');
+}
+
+/** Astro escapes `& < > "` in attribute values; the rest is literal UTF-8. */
+function decodeEntities(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 function contextAround(text: string, index: number, length: number): string {
@@ -95,12 +168,28 @@ function checkText(file: string, text: string): Violation[] {
   }
 
   for (const m of text.matchAll(MULTIPLIER_CLAIM)) {
-    if (ALLOWED_MULTIPLIERS.has(m[1])) continue;
+    const index = m.index ?? 0;
+
+    if (!ALLOWED_MULTIPLIERS.has(m[1])) {
+      violations.push({
+        file,
+        rule: `"${m[1]}x faster" is not in benchmarks.mdx (allowed: ${[...ALLOWED_MULTIPLIERS].join(', ')})`,
+        match: m[0],
+        context: contextAround(text, index, m[0].length),
+      });
+      continue;
+    }
+
+    const window = text.slice(
+      Math.max(0, index - CONDITION_WINDOW),
+      index + m[0].length + CONDITION_WINDOW
+    );
+    if (CONDITION_TOKEN.test(window)) continue;
     violations.push({
       file,
-      rule: `"${m[1]}x faster" is not in benchmarks.mdx (allowed: ${[...ALLOWED_MULTIPLIERS].join(', ')})`,
+      rule: `"${m[0]}" states no browser-reuse condition, so the reader cannot tell which two numbers were divided (ATY-294)`,
       match: m[0],
-      context: contextAround(text, m.index ?? 0, m[0].length),
+      context: contextAround(text, index, m[0].length),
     });
   }
 
@@ -185,6 +274,9 @@ async function main(): Promise<void> {
     const rel = relative(DIST_DIR, file);
     const html = await readFile(file, 'utf8');
     violations.push(...checkText(rel, stripTags(html)));
+    for (const claim of attributeClaims(html)) {
+      violations.push(...checkText(`${rel} ${claim.label}`, claim.text));
+    }
 
     if (rel === 'index.html') {
       rootSeen = true;
