@@ -14,7 +14,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'OG Engine',
-      description: 'Generate images in ~22ms — 6-30x faster than Puppeteer. No browser required.',
+      description: 'Generate images in ~22ms — 6-30x faster than Puppeteer depending on browser reuse. No browser required.',
       logo: {
         src: './src/assets/logo.svg',
         alt: 'OG Engine logo',
@@ -42,7 +42,7 @@ export default defineConfig({
         },
         {
           tag: 'meta',
-          attrs: { property: 'og:image:alt', content: 'OG Engine — Generate images in ~22ms, 6-30x faster than Puppeteer' },
+          attrs: { property: 'og:image:alt', content: 'OG Engine — Generate images in ~22ms, 6-30x faster than Puppeteer depending on browser reuse' },
         },
         // Twitter meta
         {
@@ -72,7 +72,7 @@ export default defineConfig({
               '@type': 'WebSite',
               name: 'OG Engine',
               url: 'https://og-engine.com',
-              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms — 6-30x faster than Puppeteer, no browser required.',
+              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms — 6-30x faster than Puppeteer depending on browser reuse, no browser required.',
               potentialAction: {
                 '@type': 'SearchAction',
                 target: 'https://og-engine.com/?q={search_term_string}',
@@ -86,7 +86,7 @@ export default defineConfig({
               applicationCategory: 'DeveloperApplication',
               operatingSystem: 'Any',
               url: 'https://og-engine.com',
-              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms with @napi-rs/canvas — 6-30x faster than Puppeteer, zero browser dependencies.',
+              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms with @napi-rs/canvas — 6-30x faster than Puppeteer depending on browser reuse, zero browser dependencies.',
               offers: [
                 {
                   '@type': 'Offer',
@@ -118,7 +118,7 @@ export default defineConfig({
                 },
               ],
               featureList: [
-                '~22ms render time (6-30x faster than Puppeteer)',
+                '~22ms render time (6-30x faster than Puppeteer, depending on browser reuse)',
                 'Zero browser dependencies',
                 '250 concurrent OG renders on a 2 GB instance, 150 Story (measured)',
                 'CJK and Arabic glyph support with right-to-left Arabic shaping (no emoji glyphs)',

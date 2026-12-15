@@ -150,7 +150,7 @@ curl -X POST https://og-engine.com/render \
   --output cjk.png
 ```
 
-Executed; the Japanese glyphs render correctly, with no font file anywhere in your repo. Arabic does too, right-to-left with correct glyph joining, via `"font": "Noto Sans Arabic"`. Both were confirmed by inspecting the rendered PNGs, not by trusting the 200. **This buys you the glyphs, not the line breaking — see [where Satori wins](#where-satori-wins-cjk-line-breaking) below.** And an unknown font name fails loudly rather than silently:
+Executed; the Japanese glyphs render correctly, with no font file anywhere in your repo. Arabic does too, right-to-left with correct glyph joining, via `"font": "Noto Sans Arabic"`. Both were confirmed by inspecting the rendered PNGs, not by trusting the 200. **This buys you the glyphs and the line breaking — see [Latin line breaking](#where-og-engine-is-still-weaker-latin-line-breaking) below for the one case that still does not wrap.** And an unknown font name fails loudly rather than silently:
 
 ```json
 {"error":"invalid_request","message":"Font must be one of: Inter, Roboto, Open Sans, Lato, Montserrat, Poppins, Outfit, Sora, Space Grotesk, DM Sans, ..."}
@@ -183,7 +183,7 @@ OG Engine sidesteps this by not accepting CSS at all. You send structured fields
 | **Fonts** | You load each one as a Buffer; TTF/OTF/WOFF, no WOFF2 | 53 families server-side, by name |
 | **Missing-glyph behaviour** | Silent tofu | Unknown font name → `400` with the valid list |
 | **CJK / Arabic glyphs** | Works once you ship the right font | Works by naming the font, nothing to ship |
-| **CJK line breaking** | **Wraps — breaks between characters** | Whitespace-based; a space-free title never wraps |
+| **CJK line breaking** | Wraps — breaks between characters | Wraps — ICU word boundaries plus kinsoku shori, with syllable breaking for space-free Korean |
 | **Emoji** | `graphemeImages` escape hatch | **Not supported** — renders as `▯` |
 | **Licence / cost** | MPL-2.0, free, no vendor | 500/month free, then €10 / €39 / €99; or self-host |
 | **Network call** | None | One, unless you self-host |
@@ -216,24 +216,24 @@ Two caveats that matter. First, the first `resvg` call in a fresh process took 1
 
 All Satori behavioural claims on this page — the SVG return type, the font requirement, the `display: grid` rejection, the silent tofu, the CSS exclusions — were reproduced locally rather than taken from documentation alone. The quoted sentences come from [Satori's README](https://github.com/vercel/satori).
 
-## Where Satori wins: CJK line breaking
+## Where OG Engine is still weaker: Latin line breaking
 
-Shipping a font per script is a real cost. It also buys Satori something OG Engine v0.2.0 gets wrong, and this is the one case where the font plumbing pays for itself outright.
+CJK line breaking used to be the one case where shipping a font per script paid for itself outright. As of v0.3.0 it is not.
 
-Japanese and Chinese are normally written without spaces. OG Engine breaks lines on whitespace, so a space-free title is a single unbreakable token. Same string, same 1032px content width, same Noto Sans JP file at 48px, laid out through `satori@0.33.5` and through OG Engine's own `measureLines`:
+Japanese and Chinese are normally written without spaces. OG Engine segments space-free scripts with the ICU word segmenter built into the runtime and applies kinsoku shori, so lines break at real word boundaries and never open with closing punctuation or close with an opening bracket. Korean needs a second tier, because ICU ships no Hangul word dictionary — a space-free Hangul run segments as exactly one word however long it is — so a space-free Korean title is broken between syllables instead. Verified against production on 15 December 2026, `POST /validate` with `format: "og"` and `maxTitleLines: 3`:
 
-| | Satori | OG Engine v0.2.0 |
+| Title | Script | `lines` |
 |---|---|---|
-| Lines for a 28-character Japanese title | 2 | 1 |
-| Widest line | 858.2px | 1336.8px |
-| Fits the 1032px content box | Yes | No — overruns by 305px |
-| What `/validate` reports | n/a | `"fits": true` |
+| 48-character Japanese sentence | Japanese | 2 |
+| 44-character Korean, no spaces at all | Hangul, space-free | 2 |
+| 72-character Thai sentence | Thai | 3 |
+| 59-character Latin word, one token | Latin | 1 |
 
-Satori breaks between characters rather than at word boundaries, which is not what a Japanese typesetter would choose, but it wraps — and wrapping is the part that decides whether the card is usable at all.
+Satori breaks between characters rather than at word boundaries, which is not what a Japanese typesetter would choose; OG Engine breaks at word boundaries. Both wrap, so line breaking no longer decides this comparison the way it did.
 
-Two honest qualifications. Explicit `\n` in the title is honoured by OG Engine, so you can break CJK yourself where you control the text. And scripts that do delimit words with spaces wrap correctly: a 74-character Arabic title validates at three lines, verified against production on 14 December 2026.
+The last row is the limitation that remains, and it is Latin-only. OG Engine never breaks inside a Latin token at any length — no hyphenation, no full UAX #14 — so a 59-character Latin word comes back as `lines: 1` and overruns its box. Satori implements its own layout engine and we did not test it on a single unbroken Latin word; if your titles can contain one, measure it rather than taking either side's word for it.
 
-**If you render CJK titles you do not author by hand, this row should decide it on its own. Stay on Satori.**
+Two qualifications in OG Engine's favour. Explicit `\n` in the title is honoured, so you can break anything yourself where you control the text. And scripts that do delimit words with spaces wrap correctly: a 74-character Arabic title validates at three lines, verified against production on 15 December 2026.
 
 ## Your next step
 
@@ -245,7 +245,7 @@ curl -X POST https://og-engine.com/auth/register \
   -d '{"email":"you@example.com"}'
 ```
 
-500 renders a month, no card, no trial clock. Then run the curl at the top of this page against a title from your actual content — ideally an awkward length — and see whether a template fits. If your titles are CJK, read [where Satori wins](#where-satori-wins-cjk-line-breaking) first and check the rendered PNG rather than `/validate`.
+500 renders a month, no card, no trial clock. Then run the curl at the top of this page against a title from your actual content — ideally an awkward length — and see whether a template fits. `/validate` segments text with exactly the same code path as the renderer, so you can trust its line count for Japanese, Chinese, Korean and Thai as well as for Latin; the one title it will still call `"fits": true` while the text overruns is a single unbroken Latin word, as in [Latin line breaking](#where-og-engine-is-still-weaker-latin-line-breaking) above.
 
 If it does, you delete two dependencies and your font files. If it does not, keep Satori; you are using it for the right reason. And if you want the API without the vendor, the [Docker image](https://og-engine.com/self-hosting/docker/) is open source with no per-render cost.
 

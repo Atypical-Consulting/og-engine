@@ -16,10 +16,35 @@
 - **Batch endpoint:** Pro+ (operational convenience, not a core feature)
 - **Custom JSON templates:** Scale only
 
-`FEATURE_GATES` in `src/middleware/auth.ts` also declares **CDN caching** as Pro+, but no
-route calls `planGate('cdn')` — the gate is declared and unwired, so nothing currently
-enforces it. Tracked in ATY-195. Do not describe CDN caching as an enforced gate until
-that issue lands.
+**Amended (2026-12-15, ATY-367):** this decision previously noted that `FEATURE_GATES`
+also declared **CDN caching** as Pro+ but that no route called `planGate('cdn')`, and
+tracked wiring it in ATY-195. The ruling on ATY-367 went the other way: cut the claim,
+do not build the feature. The `cdn` key is gone from `FEATURE_GATES`, so the two entries
+listed above are the only keys left in it.
+
+**Declared is not the same as enforced.** A key in `FEATURE_GATES` gates nothing until
+`planGate()` is wired *after* the `authMiddleware()` that populates the plan — the gate
+reads `c.get('user')`, so a gate that runs earlier reads `undefined` and falls through.
+Both remaining keys are enforced as of 2026-12-15:
+
+- **batch** — `src/index.ts` registers `authMiddleware(), planGate('batch')` on
+  `/render/batch`, in that order.
+- **custom_templates** — enforced only since og-engine#126 (ATY-252), merged to `dev` as
+  `4a8efd8`. Before it, a path-wide `planGate('custom_templates')` ran ahead of the
+  per-route `authMiddleware()` in `src/api/templates.ts`, so a Free key created a
+  template successfully. The gate now sits immediately after auth on each `/templates`
+  handler and inside the `custom:` branch of `/render`.
+
+The `cdn` key and the pre-ATY-252 `custom_templates` wiring were the same failure twice:
+a gate that reads as enforced in this file and in the pricing copy, and refuses nothing
+at runtime. Before describing any gate as enforced, check the middleware order at its
+call site.
+
+Response caching is **not gated**
+— `src/engine/image-cache.ts` is an in-process LRU consulted by `POST /render` on every
+plan, including Free, and it publishes its result as the `X-Cache: hit|miss` response
+header. OG Engine does not run a CDN in front of the API. Do not reintroduce a `cdn`
+gate, and do not describe CDN caching as a paid feature anywhere.
 
 Two different things are called "format" in the API, and **neither is gated**:
 
@@ -79,3 +104,15 @@ The pricing page — not this file — is the authority on what we sell.
 
 **Decision:** 402 Payment Required
 **Rationale:** Semantically correct — the user needs to pay to access this feature. 403 Forbidden implies permanent prohibition. 402 clearly communicates "upgrade to unlock." Update user stories to match.
+
+## Decision 9: Rate-Limit Identity, and What the Published Bound Actually Guarantees
+
+**Decision:** The rate limiter keys on a **proxy-attested** client address only. In production a caller-supplied `X-Forwarded-For` / `X-Real-IP` is never a bucket key; outside production it still is, so local development and the test suite stay per-IP and deterministic. `TRUST_FORWARDED_FOR=true|false` overrides in either direction.
+
+**Rationale:** Fly's proxy *appends* the real client address to any `X-Forwarded-For` the caller already sent, so the first comma-separated entry — the one the limiter used to key on — was caller-chosen. Measured in production on 2026-10-02: two invented addresses from one real client each received their own full 20-request bucket on `/auth/register`, and the first decremented independently on replay. The limit was real and trivially bypassable. `Fly-Client-IP` is written by the proxy on every inbound request, so it is the only address a security control may key on. When no attested header is present in production, every such caller shares one `unattested` bucket: that throttles a little real traffic in an unexpected topology, where trusting the caller's header throttles nothing at all.
+
+**Residual, stated so the docs do not over-promise:** the counter store is a module-level `Map` in `src/middleware/rate-limit.ts` — in-process and non-persistent. With `auto_stop_machines = "stop"` in `fly.toml`, the published bounds ("20 per hour per IP" on `/auth/register` and `/auth/send-link`, "100 per minute per IP" on the render endpoints and `/validate`) are in fact **per IP per machine lifetime**. A deploy, a scale event or a crash zeroes every bucket, and `min_machines_running = 1` is a floor rather than a ceiling — a second machine carries its own independent buckets and doubles the effective allowance per key, silently. A shared store (Redis or the SQLite volume) is the fix and is deliberately not in the ATY-132 change. Until it lands, treat the per-window numbers as a *bound per machine*, not a global guarantee.
+
+**How to tell which state production is actually in:** `GET /health` echoes the limiter's own verdict as `clientIp: { key, source }`. Three outcomes matter and two of them are indistinguishable from bucket arithmetic alone — a proxy that overwrites a forged `Fly-Client-IP`, and a proxy that attests nothing at all, both produce a single monotonically decrementing bucket while calling for opposite remedies (ship it, versus `TRUST_FORWARDED_FOR=true` to restore per-caller isolation immediately). So: `source: "attested"` with a `key` that does not contain any value the caller sent is the healthy state; a `key` that *does* contain a caller-sent value means the attested header is forwardable and the bypass merely moved headers; `source: "unattested"` means every caller on that machine shares one bucket. `/health` carries no rate limiter, so reading it cannot contaminate a bucket, and the one-shot unattested warning is owned by `rateLimitKey()` rather than `resolveClientIp()`, so reading it cannot consume that signal either. The disclosure is the caller's own address back to them, as any `ifconfig.me` returns, plus one enum.
+
+**Also out of scope here:** per-IP keying bounds volume *per source*, not the mail we send on an anonymous caller's behalf. A caller spread across 50 addresses still puts 1,000 magic-link emails per hour into inboxes that did not ask for them, which is a sending-domain reputation risk rather than an abuse-of-quota one. The control for that is a global ceiling on outbound transactional mail with an alert, independent of caller identity.

@@ -1,9 +1,10 @@
 import { Hono } from 'hono';
-import { type ApiKeyRecord, findCustomTemplate } from '../db';
+import { type ApiKeyRecord, findCustomTemplate, type UserRecord } from '../db';
 import type { CustomTemplateDefinition } from '../engine/custom-template';
 import { getCachedImage, hashRequest, setCachedImage } from '../engine/image-cache';
 import { loadRemoteImages } from '../engine/image-loader';
 import { renderCard } from '../engine/renderer';
+import { canAccessFeature, planRequiredResponse } from '../middleware/auth';
 import { setRenderAudit } from '../middleware/render-audit';
 import { renderSchema } from '../schemas/request';
 
@@ -117,20 +118,17 @@ renderRoute.post('/render', async (c) => {
   // Fetch named remote images (in parallel)
   const namedImages = Object.keys(data.images).length > 0 ? await loadRemoteImages(data.images) : {};
 
-  // Check image cache (only for JSON requests without background image or named images)
-  if (!bgImageBuffer && Object.keys(data.images).length === 0) {
-    const cacheKey = hashRequest(data);
-    const cached = getCachedImage(cacheKey);
-    if (cached) {
-      return new Response(new Uint8Array(cached.buffer), {
-        status: 200,
-        headers: { ...cached.headers, 'X-Cache': 'hit' },
-      });
-    }
-  }
-
-  // Resolve custom template if template starts with "custom:"
+  // Resolve custom template if template starts with "custom:".
+  //
+  // This runs *before* the image-cache lookup on purpose (ATY-252). The cache
+  // key is derived from the request body, which carries no identity, so a
+  // cached `custom:<name>` render sitting in front of this block would be
+  // handed straight back to any caller who sends the same body — on any plan,
+  // owning that template or not. Resolving first means the auth check, the
+  // Scale gate and the ownership lookup all run on every custom render,
+  // whether or not the bytes are already in the cache.
   let customTemplateDefinition: CustomTemplateDefinition | undefined;
+  let cacheOwner: string | null = null;
   if (data.template.startsWith('custom:')) {
     const apiKeyRecord = c.get('apiKey' as never) as ApiKeyRecord | undefined;
     if (!apiKeyRecord) {
@@ -143,6 +141,19 @@ renderRoute.post('/render', async (c) => {
         401,
       );
     }
+    // Scale-only, same gate as the /templates CRUD routes (ATY-252). This has
+    // to be checked here rather than by planGate middleware because `custom:`
+    // is one value of one field on an otherwise ungated endpoint.
+    //
+    // Order matters: refuse before the lookup, so a non-Scale caller gets
+    // plan_required and cannot use the 404/402 difference to probe which
+    // template names exist. Missing-user mirrors planGate's own behaviour
+    // (no plan known, no gate) deliberately — the two must not drift.
+    const user = c.get('user' as never) as UserRecord | undefined;
+    if (user && !canAccessFeature(user.plan, 'custom_templates')) {
+      return planRequiredResponse(c, user.plan, 'custom_templates');
+    }
+
     const customName = data.template.slice(7); // strip "custom:"
     const tmpl = findCustomTemplate(apiKeyRecord.id, customName);
     if (!tmpl) {
@@ -156,6 +167,23 @@ renderRoute.post('/render', async (c) => {
       );
     }
     customTemplateDefinition = JSON.parse(tmpl.definition);
+    cacheOwner = apiKeyRecord.id;
+  }
+
+  // Cacheable only for JSON requests without a background image or named
+  // images. A `custom:` render keys on the owning API key as well: two tenants
+  // can both call a template `hero`, and those are not the same image.
+  const cacheable = !bgImageBuffer && Object.keys(data.images).length === 0;
+  const cacheKey = cacheable ? hashRequest(cacheOwner ? { ...data, owner: cacheOwner } : data) : '';
+
+  if (cacheable) {
+    const cached = getCachedImage(cacheKey);
+    if (cached) {
+      return new Response(new Uint8Array(cached.buffer), {
+        status: 200,
+        headers: { ...cached.headers, 'X-Cache': 'hit' },
+      });
+    }
   }
 
   const t0 = performance.now();
@@ -194,9 +222,7 @@ renderRoute.post('/render', async (c) => {
     'X-Cache': 'miss',
   };
 
-  // Cache the rendered image (only for JSON requests without background image or named images)
-  if (!bgImageBuffer && Object.keys(data.images).length === 0) {
-    const cacheKey = hashRequest(data);
+  if (cacheable) {
     setCachedImage(cacheKey, { buffer: result.buffer, contentType: result.contentType, headers });
   }
 

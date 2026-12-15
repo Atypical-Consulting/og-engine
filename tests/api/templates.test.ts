@@ -1,8 +1,7 @@
 import { Hono } from 'hono';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { templatesRoute } from '../../src/api/templates';
-import { closeDb, createApiKey, createUser } from '../../src/db';
-import { authMiddleware } from '../../src/middleware/auth';
+import { closeDb, createApiKey, createUser, updatePlan } from '../../src/db';
 
 beforeEach(() => {
   closeDb();
@@ -14,25 +13,38 @@ afterAll(() => {
   delete process.env.DATABASE_URL;
 });
 
+/**
+ * Mounted exactly as src/index.ts does: no path-level middleware. Both
+ * authMiddleware() and planGate('custom_templates') live on the handlers inside
+ * templatesRoute, in that order (ATY-252).
+ */
 function createApp() {
   const app = new Hono();
-  app.use('/templates', authMiddleware());
-  app.use('/templates/*', authMiddleware());
   app.route('/', templatesRoute);
   return app;
 }
 
+/**
+ * These routes are Scale-only, so every CRUD case here needs a Scale key. The
+ * refusal side of the gate is covered in tests/middleware/auth.test.ts.
+ */
+function scaleKey(email: string): string {
+  const user = createUser(email);
+  const record = createApiKey(user.id);
+  updatePlan(user.id, 'scale');
+  return record.key;
+}
+
 describe('POST /templates', () => {
   it('creates a custom template', async () => {
-    const user = createUser('tmpl@example.com');
-    const record = createApiKey(user.id);
+    const key = scaleKey('tmpl@example.com');
     const app = createApp();
 
     const res = await app.request('/templates', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${record.key}`,
+        Authorization: `Bearer ${key}`,
       },
       body: JSON.stringify({
         name: 'my-card',
@@ -50,10 +62,9 @@ describe('POST /templates', () => {
   });
 
   it('updates existing template on duplicate name', async () => {
-    const user = createUser('tmpl2@example.com');
-    const record = createApiKey(user.id);
+    const key = scaleKey('tmpl2@example.com');
     const app = createApp();
-    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${record.key}` };
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
 
     await app.request('/templates', {
       method: 'POST',
@@ -90,13 +101,12 @@ describe('POST /templates', () => {
   });
 
   it('returns 400 for invalid layer type', async () => {
-    const user = createUser('bad@example.com');
-    const record = createApiKey(user.id);
+    const key = scaleKey('bad@example.com');
     const app = createApp();
 
     const res = await app.request('/templates', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${record.key}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
       body: JSON.stringify({ name: 'bad', layers: [{ type: 'invalid' }] }),
     });
     expect(res.status).toBe(400);
@@ -105,10 +115,9 @@ describe('POST /templates', () => {
 
 describe('GET /templates', () => {
   it('lists created templates', async () => {
-    const user = createUser('list@example.com');
-    const record = createApiKey(user.id);
+    const key = scaleKey('list@example.com');
     const app = createApp();
-    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${record.key}` };
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
 
     await app.request('/templates', {
       method: 'POST',

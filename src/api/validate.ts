@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { autoFitCard } from '../engine/autofit';
+import { fontFamilyStack } from '../engine/font-catalog';
 import { getFontByName } from '../engine/fonts';
 import { FORMATS } from '../engine/formats';
 import { measureLines } from '../engine/text-measure';
@@ -82,7 +83,9 @@ validateRoute.post('/validate', async (c) => {
 
   const fmt = FORMATS[data.format];
   const fontEntry = getFontByName(data.font);
-  const ff = fontEntry.family;
+  // Must match the renderer's stack exactly: /validate's whole promise is
+  // that a `fits: true` here means it fits there.
+  const ff = fontFamilyStack(fontEntry.family);
   const s = Math.max(fmt.w, fmt.h) / 1200;
   const px = Math.round(64 * s);
   const cW = fmt.w - px * 2;

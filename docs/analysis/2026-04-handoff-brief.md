@@ -31,7 +31,7 @@
 We built a working browser-based prototype that demonstrates:
 
 - **Canvas-based text measurement** (Pretext's core principle) computes exact line breaks, heights, and overflow for any text — including CJK, Arabic, emoji — without DOM
-- **~22ms renders** vs Puppeteer (~130ms warm, ~660ms cold) = **6-30x speedup** ([benchmarked](/benchmarks/))
+- **~22ms renders** vs Puppeteer (~130ms warm browser, ~660ms relaunched per render) = **6-30x speedup depending on browser reuse** ([benchmarked](/benchmarks/))
 - **Multi-format output** (OG 1200×630, Twitter, Square, LinkedIn, Story)
 - **Google Fonts integration** with dynamic loading
 - **Background image compositing** with overlay controls
@@ -57,7 +57,7 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 ### Why it wins
 | | Puppeteer | OG Engine |
 |---|---|---|
-| Render time | ~130ms (warm) / ~660ms (cold) | ~22ms ([benchmarked](/benchmarks/)) |
+| Render time | ~130ms (warm browser) / ~660ms (relaunched per render) | ~22ms ([benchmarked](/benchmarks/)) |
 | Memory per render | ~200-500MB | ~10MB |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | Node.js process |
 | Concurrency | ~5-10 per instance | ~500+ per instance |
@@ -73,9 +73,9 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 > concurrent `og` renders on a 2 GB machine, 150 `story`**; 1 GB holds 200/75 and 512 MB holds
 > 100/35. The figures are per machine size *and* per output format, and **250 was the ladder's
 > highest rung, not the machine's ceiling** — the probe stopped there, it did not fail there.
-> Source: the ATY-241 concurrency ladder in `scripts/probe-concurrency.sh`, run by
-> `.github/workflows/container-concurrency-probe.yml` against the production image under a real
-> cgroup cap with `--cpus 1`. The canonical table is on the
+> Source: the ATY-241 concurrency ladder, run in CI against the production image under a real
+> cgroup cap with `--cpus 1`. The harness is not in the tree yet, so there is no path to
+> cite. The canonical table is on the
 > [self-hosting page](/self-hosting/docker/); read it there rather than restating it.
 >
 > **Memory per render — `~10MB` is wrong in both directions.** Measured: **~4.3 MB for `og`,
