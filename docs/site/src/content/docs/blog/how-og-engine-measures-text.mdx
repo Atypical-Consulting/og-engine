@@ -212,7 +212,7 @@ Being specific about the boundary is more useful than a feature list:
 
 - **It is not an implementation of UAX #14.** The Unicode Line Breaking Algorithm is not implemented here. What exists is ICU word segmentation, two kinsoku character sets, and a grapheme-cluster fallback. That covers the title and description cases this product renders; it is not a general line-breaking library.
 - **It does not implement the bidirectional algorithm.** OG Engine contains no UAX #9 code. The string is handed to the Canvas text renderer as-is, and Skia does the shaping and the right-to-left glyph ordering. It works — `مرحبا بالعالم` comes out connected and correctly ordered, with embedded Latin digits in the right place — but the credit belongs to Skia, not to anything in this repo.
-- **It does not draw emoji.** Segmentation treats a ZWJ sequence as one cluster, but none of the 53 pre-loaded font families is an emoji face, so the glyph renders as tofu (`▯`) at the correct width. See [Multilingual OG Images](/blog/multilingual-og-images/) for the detail.
+- **It does not pick emoji artwork.** Segmentation treats a ZWJ sequence as one cluster, and a bundled colour emoji font in the fallback chain draws that cluster as one glyph. What is absent is choice: the artwork is whatever that font ships, and there is no `graphemeImages`-style hook to substitute your own. See [Multilingual OG Images](/blog/multilingual-og-images/) for the detail.
 
 ## The result
 
