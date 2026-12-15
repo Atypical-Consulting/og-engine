@@ -222,13 +222,13 @@ for i in $(seq 1 "$EVENT_RENDERS"); do
   n="$(render "{
     \"format\": \"og\",
     \"template\": \"event\",
-    \"title\": \"TypeScript Conf 2026 — probe $i\",
-    \"description\": \"The premier TypeScript developer conference.\",
+    \"title\": \"Frontend Conf 2026 — probe $i\",
+    \"description\": \"A two-day conference for product engineers.\",
     \"variables\": {
       \"date\": \"October 3–4, 2026\",
       \"location\": \"Seattle, WA\",
-      \"speaker\": \"Anders Hejlsberg\",
-      \"speakerRole\": \"Creator of TypeScript\"
+      \"speaker\": \"Jane Smith\",
+      \"speakerRole\": \"Principal Engineer, Example Inc.\"
     },
     \"style\": { \"accent\": \"#3b82f6\" }
   }")"

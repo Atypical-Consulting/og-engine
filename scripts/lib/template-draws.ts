@@ -14,9 +14,9 @@
  * new glyph is covered without anyone remembering to update a constant.
  */
 
-import { type SKRSContext2D, createCanvas } from '@napi-rs/canvas';
+import { createCanvas, type SKRSContext2D } from '@napi-rs/canvas';
 import { FORMATS } from '../../src/engine/formats';
-import { TEMPLATE_NAMES, getTemplate } from '../../src/engine/templates';
+import { getTemplate, TEMPLATE_NAMES } from '../../src/engine/templates';
 
 export { TEMPLATE_NAMES };
 

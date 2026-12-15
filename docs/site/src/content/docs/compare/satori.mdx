@@ -1,6 +1,6 @@
 ---
 title: A Satori Alternative That Skips the SVG Step and the Font Plumbing
-description: "Satori's layout engine is fast — 1.54ms measured. The cost is everything around it: rasterising the SVG, loading every font as a Buffer, and silent tofu for CJK. Measured side by side on the same machine."
+description: "Satori's layout engine is fast — 1.54ms measured. The cost is everything around it: rasterising the SVG to PNG, and loading every font you will ever need as a Buffer. Measured side by side on the same machine."
 ---
 
 If you are running [Satori](https://github.com/vercel/satori) directly — not through `@vercel/og`, but calling `satori()` yourself and rasterising the result — you already decided you do not want a headless browser. This page does not re-argue that. It is about the two costs that come after that decision: you own the SVG-to-PNG step, and you own every font file.
@@ -22,7 +22,7 @@ Four real advantages, and the first two are decisive for a lot of projects:
 - **It is free and open source, MPL-2.0, and runs in-process.** No API key, no network call, no per-render cost, no vendor. OG Engine is free to 500 renders a month and then it is a paid product (or a Docker image you host yourself).
 - **Its layout engine is genuinely fast.** 1.54ms P50 to lay out and emit SVG, measured below. That is roughly 20× faster than OG Engine's entire HTTP render for the layout step alone.
 - **Arbitrary layouts.** You hand it a JSX or object tree with flexbox and it renders whatever you composed. OG Engine gives you 13 fixed templates and a style object. If your design does not fit one of them, Satori is strictly more expressive and there is no workaround on the OG Engine side.
-- **It has an emoji escape hatch.** Satori's `graphemeImages` option maps graphemes to image sources. OG Engine has nothing equivalent — see below.
+- **It lets you choose the emoji artwork.** Satori's `graphemeImages` option maps graphemes to image sources, so you decide exactly which image a given grapheme draws — your own set, your own style. OG Engine draws every emoji from one bundled font and gives you no say in the artwork — see below.
 
 If you need a layout OG Engine does not have, or you cannot add a network dependency, stop here. Satori is the right tool and this page will not change that.
 
@@ -150,7 +150,7 @@ curl -X POST https://og-engine.com/render \
   --output cjk.png
 ```
 
-Executed; the Japanese renders correctly. Arabic does too, right-to-left with correct glyph joining, via `"font": "Noto Sans Arabic"`. Both were confirmed by inspecting the rendered PNGs, not by trusting the 200. And an unknown font name fails loudly rather than silently:
+Executed; the Japanese glyphs render correctly, with no font file anywhere in your repo. Arabic does too, right-to-left with correct glyph joining, via `"font": "Noto Sans Arabic"`. Both were confirmed by inspecting the rendered PNGs, not by trusting the 200. **This buys you the glyphs and the line breaking — see [Latin line breaking](#where-og-engine-is-still-weaker-latin-line-breaking) below for the one case that still does not wrap.** And an unknown font name fails loudly rather than silently:
 
 ```json
 {"error":"invalid_request","message":"Font must be one of: Inter, Roboto, Open Sans, Lato, Montserrat, Poppins, Outfit, Sora, Space Grotesk, DM Sans, ..."}
@@ -182,18 +182,21 @@ OG Engine sidesteps this by not accepting CSS at all. You send structured fields
 | **Layout** | Arbitrary flex trees | 13 templates + style object |
 | **Fonts** | You load each one as a Buffer; TTF/OTF/WOFF, no WOFF2 | 53 families server-side, by name |
 | **Missing-glyph behaviour** | Silent tofu | Unknown font name → `400` with the valid list |
-| **CJK / Arabic** | Works once you ship the right font | Works by naming the font |
-| **Emoji** | `graphemeImages` escape hatch | **Not supported** — renders as `▯` |
+| **CJK / Arabic glyphs** | Works once you ship the right font | Works by naming the font, nothing to ship |
+| **CJK line breaking** | Wraps — breaks between characters | Wraps — ICU word boundaries plus kinsoku shori, with syllable breaking for space-free Korean |
+| **Emoji** | `graphemeImages`, artwork of your choosing | **Automatic** — full-colour emoji from a bundled font in every render's fallback chain, nothing to configure |
 | **Licence / cost** | MPL-2.0, free, no vendor | 500/month free, then €10 / €39 / €99; or self-host |
 | **Network call** | None | One, unless you self-host |
 | **Layout time (P50)** | **1.54ms** | — |
 | **Full pipeline (P50)** | **133.77ms** | **33.40ms** |
 
-## Emoji: neither of these is good, and Satori is less bad
+## Emoji: both draw them now; only Satori lets you pick the artwork
 
-OG Engine renders emoji as `▯`. Verified on v0.2.0 — `"Ship it 🚀 without a browser"` draws the rocket as an empty box, because none of the 53 bundled families carries emoji glyphs, and there is no option to supply one.
+OG Engine ships an emoji font in the image and appends it to the fallback chain of every render, so `"Ship it 🚀 without a browser"` draws the rocket from `Noto Color Emoji`, in full colour, with nothing to configure. It is deliberately not a selectable family: `"font": "Noto Color Emoji"` still returns `400`, because the point is that you never have to ask for it.
 
-Satori with only a Latin font loaded does exactly the same thing. The difference is that Satori has a documented way out: `graphemeImages` maps graphemes to image sources, which is how `@vercel/og` renders emoji. OG Engine has no equivalent. **If emoji appear in your titles, Satori is the better tool today and this page cannot honestly argue otherwise.**
+ZWJ sequences and flag pairs compose into a single glyph. Measured inside the production image: `👨‍👩‍👧‍👦` — seven codepoints joined by three zero-width joiners — draws as **one** glyph whose advance is a quarter of its parts' combined width, and `🇫🇷` draws as one tricolour, not two regional-indicator letters. `❤️` renders too, even though its variation selector U+FE0F appears in no bundled font's character map. The one exception we found is artwork, not layout: this font draws the multi-person family as a monochrome silhouette.
+
+Satori with only a Latin font loaded still draws tofu — you supply the emoji artwork yourself through `graphemeImages`, which maps graphemes to image sources and is how `@vercel/og` does it. That is more work and more control. **If you need specific emoji artwork — your own set, a brand style, or a coloured family glyph — Satori is still the better tool, and this page will not pretend otherwise.**
 
 ## How these numbers were produced
 
@@ -215,6 +218,25 @@ Two caveats that matter. First, the first `resvg` call in a fresh process took 1
 
 All Satori behavioural claims on this page — the SVG return type, the font requirement, the `display: grid` rejection, the silent tofu, the CSS exclusions — were reproduced locally rather than taken from documentation alone. The quoted sentences come from [Satori's README](https://github.com/vercel/satori).
 
+## Where OG Engine is still weaker: Latin line breaking
+
+CJK line breaking used to be the one case where shipping a font per script paid for itself outright. As of v0.3.0 it is not.
+
+Japanese and Chinese are normally written without spaces. OG Engine segments space-free scripts with the ICU word segmenter built into the runtime and applies kinsoku shori, so lines break at real word boundaries and never open with closing punctuation or close with an opening bracket. Korean needs a second tier, because ICU ships no Hangul word dictionary — a space-free Hangul run segments as exactly one word however long it is — so a space-free Korean title is broken between syllables instead. Verified against production on 15 December 2026, `POST /validate` with `format: "og"` and `maxTitleLines: 3`:
+
+| Title | Script | `lines` |
+|---|---|---|
+| 48-character Japanese sentence | Japanese | 2 |
+| 44-character Korean, no spaces at all | Hangul, space-free | 2 |
+| 72-character Thai sentence | Thai | 3 |
+| 59-character Latin word, one token | Latin | 1 |
+
+Satori breaks between characters rather than at word boundaries, which is not what a Japanese typesetter would choose; OG Engine breaks at word boundaries. Both wrap, so line breaking no longer decides this comparison the way it did.
+
+The last row is the limitation that remains, and it is Latin-only. OG Engine never breaks inside a Latin token at any length — no hyphenation, no full UAX #14 — so a 59-character Latin word comes back as `lines: 1` and overruns its box. Satori implements its own layout engine and we did not test it on a single unbroken Latin word; if your titles can contain one, measure it rather than taking either side's word for it.
+
+Two qualifications in OG Engine's favour. Explicit `\n` in the title is honoured, so you can break anything yourself where you control the text. And scripts that do delimit words with spaces wrap correctly: a 74-character Arabic title validates at three lines, verified against production on 15 December 2026.
+
 ## Your next step
 
 Render the same card both ways and compare the files. Get a free key:
@@ -225,7 +247,7 @@ curl -X POST https://og-engine.com/auth/register \
   -d '{"email":"you@example.com"}'
 ```
 
-500 renders a month, no card, no trial clock. Then run the curl at the top of this page against a title in your actual content — ideally one with CJK or an awkward length — and see whether a template fits.
+500 renders a month, no card, no trial clock. Then run the curl at the top of this page against a title from your actual content — ideally an awkward length — and see whether a template fits. `/validate` segments text with exactly the same code path as the renderer, so you can trust its line count for Japanese, Chinese, Korean and Thai as well as for Latin; the one title it will still call `"fits": true` while the text overruns is a single unbroken Latin word, as in [Latin line breaking](#where-og-engine-is-still-weaker-latin-line-breaking) above.
 
 If it does, you delete two dependencies and your font files. If it does not, keep Satori; you are using it for the right reason. And if you want the API without the vendor, the [Docker image](https://og-engine.com/self-hosting/docker/) is open source with no per-render cost.
 

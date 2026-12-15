@@ -1,9 +1,10 @@
-import { writeFile, mkdir } from 'fs/promises';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-import type { ScenarioResult } from './run';
-import type { PuppeteerResult } from './puppeteer-baseline';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { MachineInfo } from './machine-info';
+import type { PuppeteerResult } from './puppeteer-baseline';
+import type { ScenarioResult } from './run';
+import { type StartupResult, startupNotes, startupTable } from './startup';
 import { formatMs } from './stats';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -17,6 +18,7 @@ export async function writeJsonReport(
   machine: MachineInfo,
   ogResults: ScenarioResult[],
   puppeteerResults: PuppeteerResult[],
+  startupResults: StartupResult[] = [],
 ): Promise<string> {
   await mkdir(RESULTS_DIR, { recursive: true });
 
@@ -25,7 +27,9 @@ export async function writeJsonReport(
     methodology: {
       ogEngine: { iterations: 1000, warmup: 50 },
       puppeteer: { warmIterations: 50, coldIterations: 10, warmup: 5 },
+      startup: { iterationsPerEngine: startupResults[0]?.iterations ?? 0, warmup: 0 },
     },
+    startup: startupResults,
     scenarios: Object.fromEntries(
       ogResults.map((r) => [
         r.scenario.slug,
@@ -53,6 +57,7 @@ export async function writeMarkdownReport(
   machine: MachineInfo,
   ogResults: ScenarioResult[],
   puppeteerResults: PuppeteerResult[],
+  startupResults: StartupResult[] = [],
 ): Promise<string> {
   await mkdir(RESULTS_DIR, { recursive: true });
 
@@ -78,11 +83,18 @@ export async function writeMarkdownReport(
   lines.push('- Puppeteer warm: 50 iterations, browser reused, 5 warmup');
   lines.push('- Puppeteer cold: 10 iterations, fresh browser per render');
   lines.push('- All times in milliseconds');
+  if (startupResults.length > 0) {
+    lines.push(
+      `- Cold start: ${startupResults[0].iterations} freshly spawned processes per engine, no warmup discarded — a discarded warmup would warm exactly what is being measured`,
+    );
+  }
   lines.push('');
 
   lines.push('## OG Engine Results');
   lines.push('');
-  lines.push('| Scenario | Text Measure (P50) | Canvas Draw (P50) | PNG Encode (P50) | Full Pipeline (P50) | Full Pipeline (P95) |');
+  lines.push(
+    '| Scenario | Text Measure (P50) | Canvas Draw (P50) | PNG Encode (P50) | Full Pipeline (P50) | Full Pipeline (P95) |',
+  );
   lines.push('|---|---|---|---|---|---|');
 
   for (const r of ogResults) {
@@ -122,6 +134,22 @@ export async function writeMarkdownReport(
       }
     }
 
+    lines.push('');
+  }
+
+  if (startupResults.length > 0) {
+    lines.push('## Cold Start');
+    lines.push('');
+    lines.push(
+      'Time from process spawn to an image in hand, in a process that did not exist when the',
+      'clock started. This is a different measurement from the Puppeteer cold figure above,',
+      'which launches a browser from inside a process that has been running for minutes with',
+      'Puppeteer already imported.',
+    );
+    lines.push('');
+    lines.push(...startupTable(startupResults));
+    lines.push('');
+    lines.push(...startupNotes(startupResults));
     lines.push('');
   }
 

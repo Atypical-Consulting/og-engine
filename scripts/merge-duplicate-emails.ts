@@ -80,9 +80,7 @@ function loadGroups(): UserRow[][] {
 
   return keys.map(
     ({ k }) =>
-      d
-        .prepare('SELECT * FROM users WHERE lower(trim(email)) = ? ORDER BY created_at ASC')
-        .all(k) as UserRow[],
+      d.prepare('SELECT * FROM users WHERE lower(trim(email)) = ? ORDER BY created_at ASC').all(k) as UserRow[],
   );
 }
 
@@ -103,7 +101,9 @@ function report(groups: UserRow[][]): void {
     const survivor = group[0];
     const best = bestEntitlement(group);
     const paying = group.filter((u) => u.stripe_subscription_id).length;
-    console.log(`\n  ${mask(survivor.email.toLowerCase().trim())} — ${group.length} rows, ${paying} with a subscription`);
+    console.log(
+      `\n  ${mask(survivor.email.toLowerCase().trim())} — ${group.length} rows, ${paying} with a subscription`,
+    );
     for (const u of group) {
       const marks = [u.id === survivor.id ? 'survivor' : 'merge', u.id === best.id ? 'entitlement' : null]
         .filter(Boolean)
@@ -112,7 +112,9 @@ function report(groups: UserRow[][]): void {
         `    ${u.plan.padEnd(7)} sub=${(u.stripe_subscription_id ?? '-').padEnd(20)} used=${String(u.calls_used).padEnd(7)} created=${u.created_at}  (${marks})`,
       );
     }
-    console.log(`    → merged account keeps plan '${best.plan}' and subscription '${best.stripe_subscription_id ?? '-'}'`);
+    console.log(
+      `    → merged account keeps plan '${best.plan}' and subscription '${best.stripe_subscription_id ?? '-'}'`,
+    );
   }
 }
 
@@ -173,7 +175,9 @@ function apply(groups: UserRow[][]): void {
     // Rows that were never duplicated but still hold a non-canonical address.
     const users = d.prepare('UPDATE users SET email = lower(trim(email)) WHERE email <> lower(trim(email))').run();
     const keys = d.prepare('UPDATE api_keys SET email = lower(trim(email)) WHERE email <> lower(trim(email))').run();
-    const links = d.prepare('UPDATE magic_links SET email = lower(trim(email)) WHERE email <> lower(trim(email))').run();
+    const links = d
+      .prepare('UPDATE magic_links SET email = lower(trim(email)) WHERE email <> lower(trim(email))')
+      .run();
 
     d.exec('COMMIT');
 
@@ -235,4 +239,4 @@ if (import.meta.main) {
   main();
 }
 
-export { bestEntitlement, loadGroups, apply as mergeDuplicateEmails };
+export { apply as mergeDuplicateEmails, bestEntitlement, loadGroups };

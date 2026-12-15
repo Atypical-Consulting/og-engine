@@ -56,13 +56,26 @@ jobs:
       - name: Build the production image
         run: docker build -t og-engine:probe .
 
-      - name: Record which commit and fonts are inside the image
+      - name: Record which commit, fonts and canvas version are inside the image
         run: |
           set -euo pipefail
           mkdir -p out
           echo "probed ref : ${{ inputs.ref || github.ref }}" | tee out/container-report.txt
           echo "probed sha : $(git rev-parse HEAD)" | tee -a out/container-report.txt
           docker run --rm og-engine:probe sh -c 'ls fonts | wc -l; du -sh fonts' \
+            | tee -a out/container-report.txt
+
+          # Every glyph verdict in this job is a measurement OF @napi-rs/canvas,
+          # so the version it was taken against is part of the measurement, not
+          # background context. Printed from the package actually installed in the
+          # image, next to what the lockfile asked for — because a probe once read
+          # green on 1.2.1 while `dev` had been pinned back to 1.0.11 and nothing
+          # in the log said so (ATY-240). The two lines disagreeing is itself the
+          # finding.
+          echo "lockfile asks for : $(grep -m1 -o '@napi-rs/canvas@[0-9.]*' bun.lock)" \
+            | tee -a out/container-report.txt
+          docker run --rm og-engine:probe \
+            bun -e 'console.log("installed in image: @napi-rs/canvas " + require("@napi-rs/canvas/package.json").version)' \
             | tee -a out/container-report.txt
 
       # Glyph coverage over the font files that are actually in the image, plus
@@ -128,13 +141,13 @@ jobs:
             -d '{
               "format": "og",
               "template": "event",
-              "title": "TypeScript Conf 2026",
-              "description": "The premier TypeScript developer conference.",
+              "title": "Frontend Conf 2026",
+              "description": "A two-day conference for product engineers.",
               "variables": {
                 "date": "October 3–4, 2026",
                 "location": "Seattle, WA",
-                "speaker": "Anders Hejlsberg",
-                "speakerRole": "Creator of TypeScript"
+                "speaker": "Jane Smith",
+                "speakerRole": "Principal Engineer, Example Inc."
               },
               "style": { "accent": "#3b82f6" }
             }' --output out/container-event-gallery.png

@@ -32,7 +32,8 @@ import { createCanvas } from '@napi-rs/canvas';
 import { fontFamilyStack } from '../src/engine/font-catalog';
 import { getFontByName, registerFonts } from '../src/engine/fonts';
 import { renderSchema } from '../src/schemas/request';
-import { TEMPLATE_NAMES, drawnCodepoints } from './lib/template-draws';
+import { canvasVersionLine } from './lib/canvas-version';
+import { drawnCodepoints, TEMPLATE_NAMES } from './lib/template-draws';
 
 const FONTS_DIR = join(import.meta.dir, '..', 'fonts');
 
@@ -83,7 +84,9 @@ async function main() {
 
   console.log(`\ndefault family : ${bare}`);
   console.log(`shipped stack  : ${stack}`);
-  console.log(`templates      : ${TEMPLATE_NAMES.length}\n`);
+  console.log(`templates      : ${TEMPLATE_NAMES.length}`);
+  console.log(canvasVersionLine());
+  console.log('');
 
   // Cache per (font, codepoint): the 13-template sweep repeats the same pairs
   // hundreds of times and each render is a 400x400 rasterization.

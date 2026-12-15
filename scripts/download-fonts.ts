@@ -17,7 +17,7 @@
  * out of ~230 requests used to abort the entire image build.
  */
 
-import { mkdir, writeFile, stat } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CURATED_FONTS, FALLBACK_FONTS } from '../src/engine/font-catalog';
 import { fetchWithRetry } from './lib/fetch-retry';

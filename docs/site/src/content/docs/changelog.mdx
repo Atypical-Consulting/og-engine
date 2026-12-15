@@ -14,7 +14,7 @@ All notable changes to OG Engine are documented here. OG Engine follows [Semanti
 ### API Endpoints
 
 - **`POST /render`** — Generate a single image from a JSON payload. Returns binary PNG, WebP or PDF — every output format is available on every plan, including Free. Typical render time: ~22ms ([benchmarked](/benchmarks/)).
-- **`POST /validate`** — Check whether title and description text fits a layout without generating an image. **Free, unlimited, no authentication required.** Use it in CI, forms, or content pipelines.
+- **`POST /validate`** — Check whether title and description text fits a layout without generating an image. **Free, never metered against your render quota, no authentication required.** Rate limited to 100 requests per minute per IP, like the render endpoints. Use it in CI, forms, or content pipelines.
 - **`POST /render/batch`** — Render up to 100 images in a single API call. Returns a ZIP archive. *Available on Pro and Scale plans — ideal for SaaS platforms generating images during deployment.*
 - **`GET /health`** — Returns service status, API version, and lists of available fonts, formats, and templates.
 - **`POST /auth/register`** — Get an API key with just your email. No credit card. Instant access.
@@ -43,7 +43,11 @@ Five canonical format presets covering every major platform:
 
 ### Fonts
 
-Eight pre-loaded font families — including CJK and Arabic support:
+Eight pre-loaded font families, including CJK and Arabic coverage. Coverage is
+selected, not automatic: the engine draws with the family named in `style.font` and
+does not fall back across the rest of the catalogue, so non-Latin text needs the
+matching Noto family named explicitly — see
+[Non-Latin scripts](/guides/customizing-styles/#non-latin-scripts-you-have-to-name-the-family).
 
 - **Outfit** — Modern geometric sans-serif (default). Best for tech and SaaS.
 - **Inter** — Neutral, screen-optimized. Best for data-heavy content.
@@ -52,7 +56,7 @@ Eight pre-loaded font families — including CJK and Arabic support:
 - **Space Grotesk** — Techy sans-serif. Best for developer tools.
 - **JetBrains Mono** — Monospaced. Best for code-related content.
 - **Noto Sans JP** — Full Japanese CJK support. *For products serving Japanese users.*
-- **Noto Sans AR** — Full Arabic support with bidirectional text. *For products serving Arabic users.*
+- **Noto Sans Arabic** — Full Arabic coverage with bidirectional text. *For products serving Arabic users.* The API name is `Noto Sans Arabic`; `Noto Sans AR` is rejected with a `400`.
 
 ### TypeScript SDK
 
