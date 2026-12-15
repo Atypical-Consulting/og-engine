@@ -24,12 +24,12 @@ const DIST_DIR = process.argv[2] ?? join(import.meta.dir, '..', 'dist');
  *   - `30` — "Against the Puppeteer **cold** column — a fresh Chrome launched for
  *            every render — the ratio is **30x** (657.55ms / 21.57ms)." (benchmarks.mdx:40)
  *            This one is OUR WARM render against THEIR COLD one. It is not a
- *            serverless figure; the cold-against-cold ratio is 2.0x, and any copy
+ *            serverless figure; the cold-against-cold ratio is 3.9x, and any copy
  *            that attaches `30x` to the word "serverless" is a defect (ATY-294).
  *   - `6-30` — the range form, spanning warm (6x) to fresh-browser-per-render (30x).
  *              Both endpoints are the *baseline* scenario, and the only thing
  *              that varies between them is browser reuse. Two published ratios
- *              sit outside it — 5x (long-text, warm) and 2.0x (process start) —
+ *              sit outside it — 5x (long-text, warm) and 3.9x (process start) —
  *              because each changes something else, so the range is only
  *              truthful while it says which axis it varies along. See
  *              CONDITION_TOKEN below; this is enforced, not advisory.
@@ -57,8 +57,8 @@ const ADJACENCY_WINDOW = 60;
  * warm render against a reused browser; the 30 is the same warm render against
  * a browser relaunched per render. The range varies along exactly one axis —
  * browser reuse — and saying so is what keeps it honest, because the site also
- * publishes a 2.0x (cold process against cold process) that sits *below* the
- * range's own floor. A reader who finds the 2.0x and not the condition has
+ * publishes a 3.9x (cold process against cold process) that sits *below* the
+ * range's own floor. A reader who finds the 3.9x and not the condition has
  * caught us advertising a minimum we contradict three pages later.
  *
  * ATY-294 shipped the unconditioned form on all 43 pages, four of those in

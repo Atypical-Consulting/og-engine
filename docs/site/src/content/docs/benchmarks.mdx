@@ -7,9 +7,39 @@ Every performance number on this site comes from a reproducible benchmark you ca
 
 ## Latest Results
 
-> Measured on Apple M2, 24 GB RAM, macOS. Your numbers will vary by hardware. Run `bun run bench:full` to measure on your own machine.
+Two machines, published side by side, because a single machine's numbers tell you nothing
+about your own. Every figure below is traceable to a committed report in
+[`benchmarks/results/`](https://github.com/Atypical-Consulting/og-engine/tree/dev/benchmarks/results)
+and to the machine named in it.
+
+| Report | Machine | `@napi-rs/canvas` | Baseline full pipeline (P50) |
+|---|---|---|---|
+| `2026-12-15-report.md` | Apple M1 Max, 10 cores, 64 GB | 1.0.11 | **30.39ms** |
+| `2026-04-03-report.md` | Apple M2, 8 cores, 24 GB | 0.1.97 | **21.57ms** |
+
+The M2 is the faster machine here, by roughly 30%, on a workload that is almost entirely
+single-threaded PNG compression — so core count and RAM do not help and generation does.
+Treat **22–32ms** as the range for an OG-format card on current Apple silicon rather than
+treating either endpoint as *the* number.
+
+> **A note on reproducing these.** `@napi-rs/canvas` is pinned to `1.0.11` in `package.json`.
+> Versions 1.0.12 and later carry a 4.4x PNG encode regression (37ms → 163ms on the machine
+> above), and since PNG encode is ~99% of render time, unpinning it makes every number on
+> this page wrong by roughly 5x. If you measure ~160ms per render, check your resolved
+> version first.
 
 ### OG Engine — Phase Breakdown
+
+Measured on **Apple M1 Max, 64 GB, macOS**, `@napi-rs/canvas` 1.0.11 — `2026-12-15-report.md`.
+
+| Scenario | Text Measure (P50) | Canvas Draw (P50) | PNG Encode (P50) | Full Pipeline (P50) | Full Pipeline (P95) |
+|---|---|---|---|---|---|
+| Baseline (og, 1 line, Outfit) | 115µs | 96µs | 30.18ms | **30.39ms** | 32.37ms |
+| Long text (og, overflow, Outfit) | 871µs | 122µs | 32.95ms | **34.00ms** | 35.99ms |
+| Story format (1080x1920, Outfit) | 2.83ms | 300µs | 76.74ms | **80.06ms** | 84.28ms |
+| CJK (og, Noto Sans JP) | 429µs | 133µs | 32.87ms | **33.49ms** | 35.49ms |
+
+And on **Apple M2, 24 GB, macOS**, `@napi-rs/canvas` 0.1.97 — `2026-04-03-report.md`.
 
 | Scenario | Text Measure (P50) | Canvas Draw (P50) | PNG Encode (P50) | Full Pipeline (P50) | Full Pipeline (P95) |
 |---|---|---|---|---|---|
@@ -18,24 +48,53 @@ Every performance number on this site comes from a reproducible benchmark you ca
 | Story format (1080x1920, Outfit) | 426µs | 98µs | 59.37ms | **59.96ms** | 65.02ms |
 | CJK (og, Noto Sans JP) | 126µs | 79µs | 24.12ms | **24.34ms** | 26.92ms |
 
-PNG encoding dominates render time. The actual text layout and compositing — the part that replaces Puppeteer's browser engine — takes **under 0.5ms** for all scenarios.
+**PNG encoding is 99% of render time.** Everything this project exists to do instead of
+launching a browser — measuring text, breaking lines, compositing — is the remaining 1%.
+
+<sub>**Why the M2 run's `Text Measure` column is not comparable to the M1 Max one, and why
+there is no October run here.** The phase used to be timed by a bracket in `renderCard` that
+commit `1b80f16` emptied on 2026-04-03 — it moved measurement into the template functions and
+left the bracket around an optional background-image load that no scenario supplies. The
+`2026-10-01-report.md` run therefore published a flat zero for text measure in every scenario, and is
+retained in the repo with an errata rather than published here. It is fixed: measurement now
+self-reports its own elapsed time and call count, and every report from 2026-12-15 onward
+carries the per-scenario measurement call count so a genuine zero can be told apart from an
+unmeasured one. The M2 column above predates the break by hours and is a real measurement, but
+it was taken without clearing the line cache between iterations, so it is not measuring the
+same thing as the M1 Max column, which clears it every iteration. Only the M1 Max column
+reflects the full word-wrap cost of a title the cache has never seen.</sub>
 
 ### Puppeteer Baseline
 
-| Scenario | Warm P50 | Warm P95 | Cold P50 | Cold P95 |
-|---|---|---|---|---|
-| Baseline (og, 1 line, Outfit) | **128.75ms** | 165.98ms | 657.55ms | 837.24ms |
-| Long text (og, overflow, Outfit) | **132.14ms** | 153.42ms | 634.03ms | 788.19ms |
+| Scenario | Machine | Warm P50 | Warm P95 | Cold P50 | Cold P95 |
+|---|---|---|---|---|---|
+| Baseline (og, 1 line, Outfit) | M1 Max, Puppeteer 25.19.0 | **226.57ms** | 259.52ms | 730.42ms | 792.35ms |
+| Long text (og, overflow, Outfit) | M1 Max, Puppeteer 25.19.0 | **219.36ms** | 276.76ms | 700.81ms | 828.48ms |
+| Baseline (og, 1 line, Outfit) | M2, Puppeteer 24.40.0 | **128.75ms** | 165.98ms | 657.55ms | 837.24ms |
+| Long text (og, overflow, Outfit) | M2, Puppeteer 24.40.0 | **132.14ms** | 153.42ms | 634.03ms | 788.19ms |
+
+Puppeteer's warm figure got substantially slower between these two runs — 128.75ms to
+226.57ms — across both a machine change and a Puppeteer major-version change, and we have not
+isolated which. **Read the comparison below off the M2 row, not the M1 Max one.** The newer
+run would flatter us, and a ratio that improves because the baseline regressed is not a
+ratio worth quoting.
 
 **Warm** = browser reused between renders (best case for Puppeteer, typical for long-running servers).
 **Cold** = fresh browser launch per render (realistic for serverless / Lambda / edge functions).
 
 ### Speedup Comparison
 
+Both columns from the same machine and the same run — the Apple M2, `2026-04-03-report.md`.
+
 | Scenario | OG Engine (P50) | Puppeteer Warm (P50) | Speedup |
 |---|---|---|---|
 | Baseline | **21.57ms** | 128.75ms | **6x** |
 | Long text | **24.83ms** | 132.14ms | **5x** |
+
+The M1 Max run gives 30.39ms against 226.57ms, which is a larger multiple. We are not
+quoting it, for the reason given above: Puppeteer's warm baseline regressed between the two
+runs and we have not isolated why. A ratio is only worth publishing when both sides were
+measured the same way.
 
 Against the Puppeteer **cold** column — a fresh Chrome launched for every render — the ratio
 is **30x** (657.55ms ÷ 21.57ms). Read it for what it is: **our warm number against their cold
@@ -43,7 +102,7 @@ one.** It is the figure for a long-lived server that calls `puppeteer.launch()` 
 request handler, which is the most common way OG-image endpoints are written. It is **not** a
 serverless figure. On a platform that spawns a fresh process per request we pay our own
 start-up too, and the like-for-like comparison is cold against cold:
-[349.28ms against 696.99ms, or 2.0x](#process-cold-start).
+[175.00ms against 677.04ms, or 3.9x](#process-cold-start).
 
 ### Process Cold Start
 
@@ -52,19 +111,29 @@ started. This is a different measurement from the Puppeteer "cold" column above,
 launches a browser from inside a process that has been running for minutes with Puppeteer
 already imported. A serverless invocation or a scaled-up container pays for the process too.
 
+Measured on **Apple M1 Max**, `@napi-rs/canvas` 1.0.11 — `2026-12-15-report.md`.
+
 | Engine | Spawn → runtime ready | Module load | Launch / font registration | First render | Unattributed | Spawn → first image (P50) | P95 |
 |---|---|---|---|---|---|---|---|
-| OG Engine | 5.32ms | 120.71ms | 45.67ms | 171.65ms | 5.33ms | **349.28ms** | 360.43ms |
-| Puppeteer | 5.49ms | 35.10ms | 456.00ms | 195.12ms | 7.66ms | **696.99ms** | 1,215.77ms |
+| OG Engine | 4.78ms | 124.60ms | 8.29ms | 33.49ms | 4.84ms | **175.00ms** | 300.63ms |
+| Puppeteer | 5.14ms | 34.96ms | 451.19ms | 179.48ms | 10.07ms | **677.04ms** | 787.55ms |
 
-Puppeteer takes **2.0x** longer than OG Engine to reach a first image at P50, and **3.4x** at
+Puppeteer takes **3.9x** longer than OG Engine to reach a first image at P50, and **2.6x** at
 P95. Each row is an independent median, so the rows do not sum to the total column exactly;
 **Unattributed** is the per-iteration remainder after boot and all phases are subtracted,
 published so that a broken decomposition is visible rather than hidden.
 
+<sub>**This table changed on 2026-12-15 and the earlier figures were wrong.** The previous run,
+`2026-12-14-startup.md`, measured OG Engine at 349.28ms against the same Puppeteer figure, less than half the gap. It ran
+`@napi-rs/canvas` 1.2.1, which carries the 4.4x PNG encode regression described above, so its
+`First render` column read 171.65ms where this one reads 33.49ms. Puppeteer's total barely
+moved between the two runs (696.99ms to 677.04ms) because Chrome does its own encoding and
+never touches that dependency — which is both why the ratio moved and why we are confident the
+dependency is the cause. `2026-12-14-startup.md` is retained in the repo; it is superseded here.</sub>
+
 Two things worth reading off this table rather than past it:
 
-- **First render is not the 21.57ms steady-state figure.** The first render in a fresh
+- **First render is not the steady-state figure.** The first render in a fresh
   process pays for JIT compilation and for faulting in glyphs. That is where most of OG
   Engine's cold start goes.
 - **It is a lower bound on the API server's start-up, not an estimate of it.** The probe
@@ -75,15 +144,29 @@ Two things worth reading off this table rather than past it:
 
 ## Where the Time Goes
 
-| Phase | What it does | Typical time |
-|-------|-------------|-------------|
-| **Text measurement** | Word-wrap computation for title + description | ~0.1ms |
-| **Canvas draw** | Gradient, grid, glow, text, decorations composited onto Canvas | ~0.05ms |
-| **PNG encode** | Canvas buffer encoded to PNG binary | ~21ms |
-| **Full pipeline** | All three (= API response time) | ~22ms |
+For an OG-format card on the M1 Max run. The range column is the spread across all four
+scenarios, because the Story format is a 1080x1920 canvas with far more text and it is the
+honest upper bound, not an outlier to hide.
+
+| Phase | What it does | OG card | Across all scenarios |
+|-------|-------------|---------|---------------------|
+| **Text measurement** | Word-wrap plus the glyph-width queries made while drawing | 0.115ms | 0.115–2.83ms |
+| **Canvas draw** | Gradient, grid, glow, text, decorations composited onto Canvas | 0.096ms | 0.096–0.300ms |
+| **PNG encode** | Canvas buffer encoded to PNG binary | 30.18ms | 30.18–76.74ms |
+| **Full pipeline** | All three (= API response time) | 30.39ms | 30.39–80.06ms |
+
+<sub>**Two different things get called "text measurement" and it is worth separating them.**
+The row above is the total time inside *every* measurement entry point during a render —
+word-wrap plus the per-string width queries templates make while drawing, 4 calls per OG card
+and 11 per Story card. Word-wrap *on its own*, with no drawing, is measured separately by
+`bun run bench:text` and committed as `2026-12-15-text-layout.md`: **42µs** for the OG
+baseline and 264–286µs for the other three scenarios. So line-breaking — the part that
+actually replaces the browser engine — stays well under a third of a millisecond even for a
+Story-format card; the larger figure in the table is dominated by width queries during
+compositing, which is draw work by any reasonable reading.</sub>
 
 The speed advantage over Puppeteer comes from architecture, not just raw encoding speed:
-- **No browser launch** — 349.28ms to a first image from a cold process, against Puppeteer's 696.99ms ([measured](#process-cold-start)). Not zero: module load and font registration are real costs, and the first render is slower than the steady-state one.
+- **No browser launch** — 175.00ms to a first image from a cold process, against Puppeteer's 677.04ms ([measured](#process-cold-start)). Not zero: module load and font registration are real costs, and the first render is slower than the steady-state one.
 - **No DOM/CSS** — text layout computed mathematically, not via Blink
 - **No Xvfb** — no headless display server required
 - **~4.3MB (OG) / ~11.3MB (Story) vs 200-500MB** — per-render memory footprint
@@ -97,9 +180,8 @@ The speed advantage over Puppeteer comes from architecture, not just raw encodin
 so per-image cost does not fall as the batch grows. Batch saves the per-image HTTP round
 trip, not the render.
 
-> Measured on Apple M1 Max, 64 GB RAM, macOS — **not** the Apple M2 used for the tables
-> above, so the per-image figure here is slower than the 21.57ms baseline. Run
-> `bun run bench:batch` to measure on your own machine.
+> Measured on Apple M1 Max, 64 GB RAM, macOS, `@napi-rs/canvas` 1.0.3 —
+> `2026-12-14-batch.md`. Run `bun run bench:batch` to measure on your own machine.
 
 | Items | Server time (P50) | Server time (P95) | Per image (P50) |
 |---|---|---|---|
@@ -111,6 +193,13 @@ trip, not the render.
 Server time is the `X-Render-Time-Ms` response header, which the route measures across all
 renders plus the ZIP build. `items` is capped at 50 per request; 51 or more returns
 `400 invalid_request`, so there is no figure above 50.
+
+The per-image figure holds at 33.27–33.34ms from 1 item to 50 — flat to 0.07ms across a 50x
+range in batch size. That bounds the fixed per-batch ZIP overhead at **under 0.1ms**: if it
+were material, the 1-item row would carry all of it and be the *highest* per-image figure
+rather than the lowest. So this column is render cost, and it is directly comparable to the
+30.39ms single-render baseline above — same machine class, same scenario, one canvas patch
+version apart.
 
 ## Methodology
 
