@@ -1,6 +1,6 @@
 ---
 title: Why We Built OG Engine
-description: Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with 10MB — 6-30x faster. Here's why and how.
+description: Headless Chrome costs ~130ms warm, ~660ms relaunched per render, and 200MB per OG image. We render the same card in ~22ms with 10MB — 6-30x faster.
 head:
   - tag: script
     attrs:
@@ -10,7 +10,7 @@ head:
         "@context": "https://schema.org",
         "@type": "Article",
         "headline": "Why We Built OG Engine",
-        "description": "Headless Chrome costs ~130ms (warm) and 200MB per OG image. We built OG Engine with Pretext to render the same images in ~22ms with 10MB — 6-30x faster.",
+        "description": "Headless Chrome costs ~130ms warm, ~660ms relaunched per render, and 200MB per OG image. We render the same card in ~22ms with 10MB — 6-30x faster.",
         "author": {
           "@type": "Organization",
           "name": "OG Engine",
@@ -43,38 +43,38 @@ To generate a 1200x630 PNG with some text on a gradient, the typical stack:
 4. **Screenshots the viewport** and encodes to PNG
 5. **Kills the browser** (or pools it, adding connection management complexity)
 
-This takes ~130ms per image (warm browser) or ~660ms (cold start). At 50,000 images/month, you need multiple instances, crash recovery, Xvfb for headless rendering, and Chrome security sandboxing. Infrastructure cost alone runs $40–100/month before you write a line of application code.
+This takes ~130ms per image (warm browser) or ~660ms (relaunched per render). At 50,000 images/month, you need multiple instances, crash recovery, Xvfb for headless rendering, and Chrome security sandboxing. Infrastructure cost alone runs $40–100/month before you write a line of application code.
 
 For rendering text on a background — which is 95% of OG image use cases — this is like driving a semi truck to pick up a letter from the mailbox.
 
-## What Pretext Changes
+## What Replaces the Browser
 
-[Pretext](https://github.com/chenglou/pretext) is a JavaScript text measurement engine built by Cheng Lou. It handles:
+Almost nothing, it turns out. Measuring text server-side needs two primitives that already ship with the runtime:
 
-- **Unicode segmentation** — correctly identifies grapheme clusters, word boundaries, and line break opportunities
-- **Bidirectional text** — Arabic, Hebrew, and mixed-direction content
-- **CJK line breaking** — Chinese, Japanese, Korean text wrapping rules
-- **Emoji handling** — multi-codepoint emoji sequences treated as single glyphs
+- **`measureText`** from a server-side Canvas 2D context (`@napi-rs/canvas`, backed by Skia) — glyph widths for a given font string
+- **`Intl.Segmenter`** — ICU word boundaries for scripts that do not use spaces, and grapheme clusters for everything else
 
-Pretext computes exact text layout — line breaks, heights, overflow — without a browser. The measurement step that takes Chrome 200ms+ takes Pretext under 0.1ms.
+On top of those sit a greedy line-fitting loop and two sets of kinsoku (Japanese line-break prohibition) characters. That is the whole layout engine: 252 lines in [`src/engine/text-measure.ts`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/text-measure.ts) and [`src/engine/line-break.ts`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/line-break.ts). No browser, no DOM, no layout tree.
+
+Measured on an Apple M1 Max, a full cold layout of a 10-word English title takes 0.031 ms; a 40-character Japanese/Latin title takes 0.062 ms, because it takes the ICU segmentation path instead of a whitespace split. Results are cached on `(text, font, maxWidth)`, so a repeat is a map lookup. The [deep-dive](/blog/how-og-engine-measures-text/) has the runnable version.
 
 ## The Architecture
 
-OG Engine combines Pretext with server-side Canvas rendering:
+OG Engine pairs that measurement step with server-side Canvas rendering:
 
-1. **Pretext measures text** — computes line breaks, line count, total height (< 0.1ms)
+1. **Measure the text** — line breaks, line count, total height (0.03–0.07 ms)
 2. **Canvas draws the image** — gradient, grid pattern, accent bar, text, decorations (~0.05ms)
 3. **PNG encode** — Canvas to binary (~21ms)
 
-Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates; text layout + canvas draw take under 1ms. No browser, no DOM, no Xvfb. A single Node.js process handles 500+ concurrent renders.
+Total: **~22ms per image** ([benchmarked](/benchmarks/)). PNG encoding dominates; text layout + canvas draw take under 1ms. No browser, no DOM, no Xvfb. A single Node.js process handles 250 concurrent OG renders on a 2 GB machine, or 150 Story renders — [measured per machine size and format](/self-hosting/docker/), and 250 is the highest rung we tested rather than the machine's ceiling.
 
 ## The Numbers
 
 | | Puppeteer | OG Engine |
 |---|---|---|
-| Render | ~130ms (warm) / ~660ms (cold) | ~22ms |
-| Memory | ~200–500MB | ~10MB |
-| Concurrency | 5–10/instance | 500+/instance |
+| Render | ~130ms (warm browser) / ~660ms (relaunched per render) | ~22ms |
+| Memory | ~200–500MB | ~4.3MB (OG) / ~11.3MB (Story) per concurrent render, on a ~90MB idle floor |
+| Concurrency | 5–10/instance | 250 concurrent OG / 150 Story on a 2 GB instance; 100 OG / 35 Story at 512MB |
 | Infrastructure | Chrome + Xvfb | Node.js |
 
 There is no cold-start row because it is the dimension where we win least. We do measure it

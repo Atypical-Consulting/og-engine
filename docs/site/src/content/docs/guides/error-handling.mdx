@@ -11,22 +11,28 @@ All errors return a JSON body with the following shape:
 
 ```json
 {
-  "error": "invalid_font",
-  "message": "Font 'Comic Sans' is not available. See /health for the list of supported fonts.",
+  "error": "invalid_request",
+  "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR",
   "details": {
-    "field": "style.font",
-    "provided": "Comic Sans",
-    "available": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans AR"]
+    "fields": [
+      {
+        "field": "style.font",
+        "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR"
+      }
+    ]
   },
-  "docs": "https://og-engine.com/api-reference/errors#invalid_font"
+  "docs": "https://og-engine.com/api-reference/errors#invalid_request"
 }
 ```
+
+The `…` is a documentation truncation. The real `message` names all **53**
+registered families.
 
 | Field | Type | Description |
 |---|---|---|
 | `error` | string | Machine-readable error code |
-| `message` | string | Human-readable description |
-| `details` | object | Additional context (field name, allowed values, etc.) — may be absent |
+| `message` | string | Human-readable description — the first failing field's message |
+| `details.fields` | array | One `{ field, message }` entry per failing field on schema validation errors; `field` is the dotted path (e.g. `style.font`) |
 | `docs` | string | Direct link to the relevant docs section |
 
 ## Error Code Reference
@@ -35,14 +41,15 @@ All errors return a JSON body with the following shape:
 |---|---|---|
 | 400 | `invalid_request` | The request body is malformed JSON or has an unexpected structure |
 | 400 | `missing_field` | A required field (`format`, `title`) is absent |
-| 400 | `invalid_font` | The `style.font` value is not one of the supported fonts |
+| 400 | `invalid_request` | The `style.font` value is not one of the supported fonts — path reported in `details.fields` |
 | 400 | `invalid_format` | The `format` value is not one of `og`, `twitter`, `square`, `linkedin`, `story` |
 | 400 | `invalid_file` | The uploaded background image is corrupt, unsupported format, or exceeds 5MB |
 | 401 | `unauthorized` | The `Authorization` header is missing |
 | 401 | `unauthorized` | The API key is invalid or does not exist |
 | 401 | `unauthorized` | The API key has been revoked |
 | 402 | `plan_required` | The requested feature (batch rendering, custom templates) requires a higher plan |
-| 429 | `rate_limited` | Your plan's monthly render quota has been exceeded |
+| 429 | `quota_exceeded` | Your plan's monthly render quota has been exceeded |
+| 429 | `rate_limit_exceeded` | Too many requests from your IP inside the rate-limit window |
 | 500 | `server_error` | An unexpected internal error occurred on the server |
 
 ### invalid_request (400)
@@ -70,20 +77,30 @@ Returned when a required field is absent. The `details.field` property tells you
 }
 ```
 
-### invalid_font (400)
+### Unsupported font (400)
+
+A rejected `style.font` is a schema validation failure, so it returns
+`invalid_request` with the path in `details.fields` — there is no `invalid_font`
+code. Verbatim response when `style.font` is `Noto Sans AR` rather than `Noto Sans Arabic`, font list abbreviated:
 
 ```json
 {
-  "error": "invalid_font",
-  "message": "Font 'Roboto' is not available.",
+  "error": "invalid_request",
+  "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR",
   "details": {
-    "field": "style.font",
-    "provided": "Roboto",
-    "available": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans AR"]
+    "fields": [
+      {
+        "field": "style.font",
+        "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR"
+      }
+    ]
   },
-  "docs": "https://og-engine.com/api-reference/errors#invalid_font"
+  "docs": "https://og-engine.com/api-reference/errors#invalid_request"
 }
 ```
+
+The Arabic family is named `Noto Sans Arabic`. `Noto Sans AR` is not a valid
+value and is rejected with a `400`.
 
 ### invalid_format (400)
 
@@ -139,19 +156,35 @@ Returned when a background image upload is rejected.
 }
 ```
 
-### rate_limited (429)
+### quota_exceeded (429)
+
+Your plan's monthly render quota is spent. `details.periodStart` is when the current period **began**; the payload does not carry a reset timestamp.
 
 ```json
 {
-  "error": "rate_limited",
-  "message": "Monthly render quota exceeded. Resets at next billing cycle.",
+  "error": "quota_exceeded",
+  "message": "Monthly render quota exceeded. Upgrade your plan or wait for reset.",
   "details": {
     "limit": 500,
     "used": 500,
-    "resetAt": "2026-05-15T00:00:00Z",
+    "plan": "free",
+    "periodStart": "2026-12-01T00:05:12.004Z",
     "upgradeUrl": "https://og-engine.com/pricing"
   },
-  "docs": "https://og-engine.com/api-reference/errors#rate_limited"
+  "docs": "https://og-engine.com/api-reference/errors#quota_exceeded"
+}
+```
+
+### rate_limit_exceeded (429)
+
+A short-window per-IP request limit, independent of your monthly quota. Back off for `retryAfterMs` and retry — unlike `quota_exceeded`, this one does clear on its own.
+
+```json
+{
+  "error": "rate_limit_exceeded",
+  "message": "Too many requests. Limit: 100 per 60s.",
+  "retryAfterMs": 41238,
+  "docs": "https://og-engine.com/api-reference/errors#rate_limit_exceeded"
 }
 ```
 

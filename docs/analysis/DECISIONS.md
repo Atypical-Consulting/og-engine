@@ -16,10 +16,35 @@
 - **Batch endpoint:** Pro+ (operational convenience, not a core feature)
 - **Custom JSON templates:** Scale only
 
-`FEATURE_GATES` in `src/middleware/auth.ts` also declares **CDN caching** as Pro+, but no
-route calls `planGate('cdn')` — the gate is declared and unwired, so nothing currently
-enforces it. Tracked in ATY-195. Do not describe CDN caching as an enforced gate until
-that issue lands.
+**Amended (2026-12-15, ATY-367):** this decision previously noted that `FEATURE_GATES`
+also declared **CDN caching** as Pro+ but that no route called `planGate('cdn')`, and
+tracked wiring it in ATY-195. The ruling on ATY-367 went the other way: cut the claim,
+do not build the feature. The `cdn` key is gone from `FEATURE_GATES`, so the two entries
+listed above are the only keys left in it.
+
+**Declared is not the same as enforced.** A key in `FEATURE_GATES` gates nothing until
+`planGate()` is wired *after* the `authMiddleware()` that populates the plan — the gate
+reads `c.get('user')`, so a gate that runs earlier reads `undefined` and falls through.
+Both remaining keys are enforced as of 2026-12-15:
+
+- **batch** — `src/index.ts` registers `authMiddleware(), planGate('batch')` on
+  `/render/batch`, in that order.
+- **custom_templates** — enforced only since og-engine#126 (ATY-252), merged to `dev` as
+  `4a8efd8`. Before it, a path-wide `planGate('custom_templates')` ran ahead of the
+  per-route `authMiddleware()` in `src/api/templates.ts`, so a Free key created a
+  template successfully. The gate now sits immediately after auth on each `/templates`
+  handler and inside the `custom:` branch of `/render`.
+
+The `cdn` key and the pre-ATY-252 `custom_templates` wiring were the same failure twice:
+a gate that reads as enforced in this file and in the pricing copy, and refuses nothing
+at runtime. Before describing any gate as enforced, check the middleware order at its
+call site.
+
+Response caching is **not gated**
+— `src/engine/image-cache.ts` is an in-process LRU consulted by `POST /render` on every
+plan, including Free, and it publishes its result as the `X-Cache: hit|miss` response
+header. OG Engine does not run a CDN in front of the API. Do not reintroduce a `cdn`
+gate, and do not describe CDN caching as a paid feature anywhere.
 
 Two different things are called "format" in the API, and **neither is gated**:
 

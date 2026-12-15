@@ -39,9 +39,17 @@ const METERED_PATHS = ['/render', '/render/batch', '/render/from-url', '/trigger
 /**
  * Routes that are authenticated but consume nothing. The gate must be on none
  * of them — a user at quota still has to read their usage, reach the billing
- * portal, and manage their triggers and templates.
+ * portal, and manage their triggers.
+ *
+ * /templates is absent on purpose: ATY-252 moved both authMiddleware() and
+ * planGate('custom_templates') into per-route mounts inside src/api/templates.ts,
+ * so there is no path-wide mount here to audit. That invariant is pinned
+ * separately below, so template CRUD cannot regain a quota gate unnoticed.
  */
-const UNMETERED_AUTHED_PATHS = ['/usage', '/triggers', '/triggers/*', '/billing/*', '/templates', '/templates/*'];
+const UNMETERED_AUTHED_PATHS = ['/usage', '/triggers', '/triggers/*', '/billing/*'];
+
+/** Template CRUD is authenticated per-route, and renders nothing either way. */
+const TEMPLATES_ROUTE_SOURCE = readFileSync(join(__dirname, '..', '..', 'src', 'api', 'templates.ts'), 'utf8');
 
 describe('quotaGate mount placement in src/index.ts', () => {
   it('finds the mounts it claims to audit', () => {
@@ -56,6 +64,17 @@ describe('quotaGate mount placement in src/index.ts', () => {
     for (const chain of mountsFor(path)) {
       expect(chain, `quotaGate() must not be mounted on ${path} — see ATY-298`).not.toContain('quotaGate');
     }
+  });
+
+  it('does not quota-gate template CRUD, which is mounted per-route', () => {
+    // ATY-252 owns the per-route mount; this only pins that whichever way it is
+    // mounted, template CRUD never consumes quota. Both halves must hold: no
+    // path-wide mount in src/index.ts, and no gate on the per-route chains.
+    expect(mountsFor('/templates'), 'ATY-252: /templates must stay per-route, not path-wide').toHaveLength(0);
+    expect(mountsFor('/templates/*'), 'ATY-252: /templates/* must stay per-route, not path-wide').toHaveLength(0);
+    expect(TEMPLATES_ROUTE_SOURCE, 'quotaGate() must not be mounted on template CRUD — see ATY-298').not.toContain(
+      'quotaGate',
+    );
   });
 
   it.each(METERED_PATHS)('quota-gates %s', (path) => {

@@ -37,7 +37,13 @@ PNG encoding dominates render time. The actual text layout and compositing — t
 | Baseline | **21.57ms** | 128.75ms | **6x** |
 | Long text | **24.83ms** | 132.14ms | **5x** |
 
-Against cold-start Puppeteer (serverless deployments), the speedup is **30x**.
+Against the Puppeteer **cold** column — a fresh Chrome launched for every render — the ratio
+is **30x** (657.55ms ÷ 21.57ms). Read it for what it is: **our warm number against their cold
+one.** It is the figure for a long-lived server that calls `puppeteer.launch()` inside the
+request handler, which is the most common way OG-image endpoints are written. It is **not** a
+serverless figure. On a platform that spawns a fresh process per request we pay our own
+start-up too, and the like-for-like comparison is cold against cold:
+[349.28ms against 696.99ms, or 2.0x](#process-cold-start).
 
 ### Process Cold Start
 
@@ -80,8 +86,10 @@ The speed advantage over Puppeteer comes from architecture, not just raw encodin
 - **No browser launch** — 349.28ms to a first image from a cold process, against Puppeteer's 696.99ms ([measured](#process-cold-start)). Not zero: module load and font registration are real costs, and the first render is slower than the steady-state one.
 - **No DOM/CSS** — text layout computed mathematically, not via Blink
 - **No Xvfb** — no headless display server required
-- **10MB vs 200-500MB** — per-render memory footprint
-- **500+ concurrent renders** — single Node.js process vs 5-10 Chrome instances
+- **~4.3MB (OG) / ~11.3MB (Story) vs 200-500MB** — per-render memory footprint
+- **250 concurrent OG renders on a 2 GB machine, 150 Story** — one Node.js process, versus one Chrome process per parallel render
+
+<sub>**Capacity source:** the concurrency ladder in `scripts/probe-concurrency.sh`, run by `.github/workflows/container-concurrency-probe.yml`. It runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Confirmed on `ubuntu-latest` (linux/amd64) against `dev` `620e6c3`. **250 was the ladder's own highest rung for `og`, not the machine's ceiling** — a 2 GB machine served it fully and we do not know where it actually stops. Smaller machines hold less: 512 MB holds 100 concurrent `og` or 35 concurrent `story`. The per-machine-size table and the arithmetic for a size we did not measure are on the [self-hosting page](/self-hosting/docker/). The `200-500 MB` Puppeteer figure is not ours and we have not measured Puppeteer's concurrency ceiling on comparable hardware, so neither of those two bullets is a multiple we are claiming.</sub>
 
 ## Batch Throughput
 
@@ -138,4 +146,4 @@ it also needs no Chrome.
 
 ## Source
 
-The benchmark code is in the [`benchmarks/`](https://github.com/phmatray/og-engine/tree/main/benchmarks) directory.
+The benchmark code is in the [`benchmarks/`](https://github.com/Atypical-Consulting/og-engine/tree/dev/benchmarks) directory.

@@ -163,10 +163,11 @@ To prevent truncation, use `/validate` before rendering to check fit, and adjust
 |---|---|---|
 | 400 | `missing_field` | `format` or `title` not provided |
 | 400 | `invalid_format` | `format` is not one of the allowed values |
-| 400 | `invalid_font` | `style.font` is not a supported font |
+| 400 | `invalid_request` | `style.font` is not a supported font — path reported in `details.fields` |
 | 400 | `invalid_file` | Background image is too large or corrupt |
 | 401 | `unauthorized` | Missing or invalid API key |
-| 429 | `rate_limited` | Monthly quota exceeded |
+| 429 | `quota_exceeded` | Monthly render quota exceeded |
+| 429 | `rate_limit_exceeded` | Per-IP request window exhausted (100 per minute) |
 | 500 | `server_error` | Internal error |
 
 ## Try It Live

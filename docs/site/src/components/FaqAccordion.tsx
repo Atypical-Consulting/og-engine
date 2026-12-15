@@ -8,11 +8,11 @@ interface FaqItem {
 const FAQS: FaqItem[] = [
   {
     question: 'How is this so fast?',
-    answer: 'OG Engine measures text with Canvas metrics and draws straight to a bitmap, server-side — there is no browser in the path. No browser startup, no DOM layout, no paint cycle. Text layout takes about 0.1ms. A full render is 21.57ms median on an Apple M2, and PNG encoding is ~21ms of that — so the win over Puppeteer is the browser you never launch, not the encoder. Cold-start headless Chrome takes 657ms for the same image.',
+    answer: 'OG Engine measures text with Canvas metrics and draws straight to a bitmap, server-side — there is no browser in the path. No browser startup, no DOM layout, no paint cycle. Text layout takes about 0.1ms. A full render is 21.57ms median on an Apple M2, and PNG encoding is ~21ms of that — so the win over Puppeteer is the browser you never launch, not the encoder. Launching a fresh headless Chrome for every render costs 657.55ms for the same image on the same machine. Starting our own process from scratch is a separate cost we publish too: 349.28ms to a first image, against Puppeteer’s 696.99ms.',
   },
   {
     question: 'Does it handle non-Latin scripts?',
-    answer: 'CJK and Arabic glyphs render correctly from the bundled Noto Sans JP, SC, KR and Arabic fonts, including right-to-left Arabic shaping. Two limits apply today: no emoji font is bundled, so emoji render as a missing-glyph box, and line breaking splits on whitespace, so a Japanese or Chinese title longer than one line will not wrap.',
+    answer: 'CJK and Arabic glyphs render correctly from the bundled Noto Sans JP, SC, KR and Arabic fonts, including right-to-left Arabic shaping. Japanese, Chinese, Thai, Lao, Khmer and Burmese titles wrap on real word boundaries: OG Engine segments them with the ICU word segmenter built into the runtime and applies kinsoku shori, so a line never opens with closing punctuation. Korean wraps as well, by a different route: ICU ships no Hangul word dictionary, so a space-free Korean title is broken between syllables instead. One limit applies today: no emoji font is bundled, so emoji render as a missing-glyph box.',
   },
   {
     question: 'Can I validate text without generating an image?',

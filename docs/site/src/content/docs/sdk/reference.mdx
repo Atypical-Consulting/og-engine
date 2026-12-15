@@ -275,7 +275,7 @@ try {
   const image = await og.render({ format: 'og', title: 'Hello' })
 } catch (err) {
   if (err instanceof OGEngineError) {
-    console.error(err.code)      // e.g. 'rate_limited'
+    console.error(err.code)      // e.g. 'quota_exceeded'
     console.error(err.message)   // human-readable message
     console.error(err.status)    // HTTP status code
     console.error(err.details)   // extra context object or null
