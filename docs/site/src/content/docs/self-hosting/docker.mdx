@@ -141,7 +141,7 @@ Two things make these figures the optimistic end of the range, not the pessimist
 
 A rung that serves N/N proves the machine holds N at once. It does not prove it holds N indefinitely — this is a burst measurement, not a soak.
 
-<sub>**Source:** the concurrency ladder in `scripts/probe-concurrency.sh`, run by `.github/workflows/container-concurrency-probe.yml`. It runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1` matching `[[vm]] cpus`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Every request carries a unique title so the image cache cannot answer it without rendering. Confirmed on `ubuntu-latest` (linux/amd64 — the OS *and* architecture Fly's `shared-cpu-1x` runs) against `dev` `620e6c3`.</sub>
+<sub>**Source:** a concurrency ladder run in CI. The probe harness is not published in this repository yet, so the method is stated here in full rather than cited by path: it runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1` matching `[[vm]] cpus`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Every request carries a unique title so the image cache cannot answer it without rendering. Confirmed on `ubuntu-latest` (linux/amd64 — the OS *and* architecture Fly's `shared-cpu-1x` runs) against `dev` `620e6c3`.</sub>
 
 ### fly.toml
 

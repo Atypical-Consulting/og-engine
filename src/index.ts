@@ -53,20 +53,34 @@ app.use(
   }),
 );
 
-// Rate limiting on render endpoints
-app.use('/render', rateLimit());
-app.use('/render/batch', rateLimit());
-app.use('/render/from-url', rateLimit());
-app.use('/validate', rateLimit());
+// Rate limiting on render endpoints. These four deliberately share the
+// 'public' bucket: the documented quota is one 100/minute budget per IP across
+// the public render+validate surface, not 100 per route.
+app.use('/render', rateLimit({ namespace: 'public' }));
+app.use('/render/batch', rateLimit({ namespace: 'public' }));
+app.use('/render/from-url', rateLimit({ namespace: 'public' }));
+app.use('/validate', rateLimit({ namespace: 'public' }));
 
-// Rate limiting on the unauthenticated auth endpoints. Keyed per IP (the
-// middleware reads x-forwarded-for / x-real-ip), deliberately loose at 20/hour:
-// signups can share a corporate NAT, so this bounds abuse without throttling
-// the activation path. /auth/send-link needs it too — its own limit is
-// per-email (3 per 10 min, src/auth/magic-link.ts) and so does not bound an
-// attacker walking a list of addresses.
-app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20 }));
-app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20 }));
+// Rate limiting on the unauthenticated auth endpoints. Keyed per IP — on a
+// proxy-attested header in production, falling back to x-forwarded-for /
+// x-real-ip only outside it (see src/middleware/client-ip.ts) — and
+// deliberately loose at 20/hour: signups can share a corporate NAT, so this
+// bounds abuse without throttling the activation path. /auth/send-link needs
+// it too — its own limit is per-email (3 per 10 min, src/auth/magic-link.ts)
+// and so does not bound an attacker walking a list of addresses.
+//
+// The 'auth' namespace keeps these two on one shared 20/hour signup budget and
+// — the point of ATY-220 — keeps them out of the 'public' bucket. Sharing a
+// bucket across different windows let one free /validate call re-window the
+// hour-long auth cap down to 60 seconds.
+//
+// Both halves are load-bearing and neither substitutes for the other: the
+// attested key decides *whose* bucket this is, the namespace decides *which*
+// bucket. Drop the namespace and a /validate call re-windows the signup cap;
+// drop the attestation and the caller picks a fresh bucket per request. See
+// tests/middleware/rate-limit.test.ts, 'attested key and namespace together'.
+app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20, namespace: 'auth' }));
+app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20, namespace: 'auth' }));
 
 // Auth middleware — conditionally applied based on AUTH_ENABLED env var
 // This allows running without a database in development

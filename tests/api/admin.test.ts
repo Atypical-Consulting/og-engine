@@ -355,6 +355,60 @@ describe('POST /admin/payment-links/:plan', () => {
       expect(stripeLinks.created[0].params).not.toHaveProperty('customer_creation');
     });
 
+    // Paid for on Actions run 49517591102 (`req_D1y0FIfzrwEahq`), the sixth
+    // live refusal. Stripe: "You cannot pass `tax_id_collection[required]` when
+    // `tax_id_collection[enabled]: true` is not set."
+    //
+    // `proLink()` above sets `{ enabled: true, required: 'if_supported' }`,
+    // which is why every test passed while every live dispatch failed — the
+    // *real* Pro link has collection off, and Stripe still reports
+    // `required: 'never'` on it. `'never'` is a truthy string, so the old
+    // truthiness guard sent it alongside `enabled: false`. Same class as
+    // `customer_creation`: a field Stripe reports but will not accept back.
+    it('does not send tax_id_collection.required when collection is off — Stripe refuses the pair', async () => {
+      stripeLinks.list = [{ ...proLink(), tax_id_collection: { enabled: false, required: 'never' } }];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(201);
+      expect(stripeLinks.created[0].params.tax_id_collection).toEqual({ enabled: false });
+    });
+
+    // The other half: when collection is genuinely on, `required` is both
+    // sendable and meaningful, so it must still travel. A fix that dropped it
+    // unconditionally would make Scale invoice differently from Pro, which is
+    // the whole reason the mirror exists.
+    it('still sends tax_id_collection.required when collection is on', async () => {
+      stripeLinks.list = [{ ...proLink(), tax_id_collection: { enabled: true, required: 'if_supported' } }];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0].params.tax_id_collection).toEqual({ enabled: true, required: 'if_supported' });
+    });
+
+    // Dropping `required` on a disabled link must not read as drift, or the
+    // create job's "any warning is a hard stop" gate fails on a no-op.
+    // `readLinkSettings` folds both shapes to `'disabled'`; this holds it there.
+    it('counts no drift when a disabled tax_id_collection differs only in its required mode', async () => {
+      const handmade = {
+        ...proLink(),
+        id: 'plink_scale_handmade',
+        url: 'https://buy.stripe.com/plink_scale_handmade',
+        line_items: { data: [{ price: { id: 'price_scale' } }] },
+        tax_id_collection: { enabled: false, required: 'if_supported' },
+      };
+      stripeLinks.list = [{ ...proLink(), tax_id_collection: { enabled: false, required: 'never' } }, handmade];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      const body = await res.json();
+      expect(body.settings.taxIdCollection).toBe('disabled');
+      expect(body.warnings).toEqual([]);
+    });
+
     // The same field, from the other side: it is still worth *reporting*, and
     // it must never appear as drift, because the create job hard-stops on any
     // warning and no operator could close this one.

@@ -23,7 +23,7 @@ head:
             "name": "Does unused OG Engine quota roll over?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. Quotas reset to zero each billing cycle (paid plans) or on the 1st of each month (Free plan)."
+              "text": "No. Quotas reset to zero on your subscription's billing anniversary (paid plans) or on the 1st of each month at 00:05 UTC (Free plan)."
             }
           },
           {
@@ -178,7 +178,7 @@ All plans share the same engine — same speed, same quality, same fonts, same f
 
 These are two separate limits.
 
-**Monthly quota** — how many renders your plan includes. Paid plan quotas reset each billing cycle (the anniversary of your signup date). Free plan quotas reset on the 1st of each month at 00:00 UTC.
+**Monthly quota** — how many renders your plan includes. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary — the day your paid plan started, which is not always the day you created your account. Free plan quotas reset on the 1st of each month at 00:05 UTC.
 
 **Request rate limit** — how fast you may call the API. `/render`, `/render/batch`, `/render/from-url` and `/validate` are limited to **100 requests per 60 seconds per IP address**. This applies on every plan, including paid plans, and it is independent of your remaining monthly quota.
 
@@ -206,7 +206,7 @@ Yes. You immediately get the higher quota and new features. Billing is prorated 
 
 ### Does unused quota roll over?
 
-No. Quotas reset to zero each billing cycle (paid plans) or on the 1st of each month (Free plan).
+No. Quotas reset to zero on your subscription's billing anniversary (paid plans) or on the 1st of each month at 00:05 UTC (Free plan).
 
 ### What happens when I exceed my quota?
 
