@@ -199,9 +199,12 @@ describe('POST /admin/payment-links/:plan', () => {
     // the id STRIPE_PRICE_SCALE already names.
     expect(stripeLinks.created).toHaveLength(1);
     expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
-    expect(stripeLinks.created[0].options).toMatchObject({
-      idempotencyKey: 'og-engine:payment-link:scale:price_scale',
-    });
+    // Plan and price are readable in the key on purpose — it is the thing an
+    // operator reads in a Stripe request log. The tail is a digest of the body;
+    // see the retry test below for why it is there.
+    expect(stripeLinks.created[0]?.options?.idempotencyKey).toMatch(
+      /^og-engine:payment-link:scale:price_scale:[0-9a-f]{16}$/,
+    );
   });
 
   it('reuses an existing active link on the same price instead of making a second one', async () => {
@@ -354,15 +357,44 @@ describe('POST /admin/payment-links/:plan', () => {
       expect(body.warnings).toEqual([]);
     });
 
-    it('keys the create call on the reference link, so a later reference is not refused as a reused key', async () => {
+    // This one is paid for twice. Actions 49492792312 sent `customer_creation`
+    // and Stripe refused it; the field was removed; Actions 49499260799 then hit
+    // `StripeIdempotencyError`, because plan, price and reference link were all
+    // unchanged and so was the key — while the body was not. Keying on the body
+    // is the only version of this that survives a change to
+    // `settingsCreateParams`, which is what both live failures were.
+    it('changes the idempotency key when the create body changes, so a failed create can be retried', async () => {
       stripeLinks.list = [proLink()];
+      const first = await createApp();
+      await postPaymentLink(first, 'scale', 'test_admin_secret');
+      const mirroredKey = stripeLinks.created[0]?.options?.idempotencyKey;
+      expect(mirroredKey).toMatch(/^og-engine:payment-link:scale:price_scale:[0-9a-f]{16}$/);
 
-      const app = await createApp();
-      await postPaymentLink(app, 'scale', 'test_admin_secret');
+      // Same plan, same price, same reference link id — only the settings the
+      // reference carries differ, which is what a code change looks like here.
+      stripeLinks.created.length = 0;
+      stripeLinks.list = [{ ...proLink(), allow_promotion_codes: false }];
+      const second = await createApp();
+      await postPaymentLink(second, 'scale', 'test_admin_secret');
 
-      expect(stripeLinks.created[0].options).toMatchObject({
-        idempotencyKey: 'og-engine:payment-link:scale:price_scale:plink_pro_live',
-      });
+      expect(stripeLinks.created[0]?.options?.idempotencyKey).not.toBe(mirroredKey);
+      expect(stripeLinks.created[0]?.options?.idempotencyKey).toMatch(
+        /^og-engine:payment-link:scale:price_scale:[0-9a-f]{16}$/,
+      );
+    });
+
+    it('keeps the key stable for an identical body, so a retry still cannot make a second link', async () => {
+      stripeLinks.list = [proLink()];
+      const first = await createApp();
+      await postPaymentLink(first, 'scale', 'test_admin_secret');
+      const firstKey = stripeLinks.created[0]?.options?.idempotencyKey;
+
+      stripeLinks.created.length = 0;
+      stripeLinks.list = [proLink()];
+      const second = await createApp();
+      await postPaymentLink(second, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0]?.options?.idempotencyKey).toBe(firstKey);
     });
 
     it('says so loudly when there is no tier to copy from, instead of quietly shipping Stripe defaults', async () => {

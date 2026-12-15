@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import Stripe from 'stripe';
 import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS, type PaidPlan } from '../billing/prices';
@@ -460,6 +461,34 @@ function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentL
 }
 
 /**
+ * A short, stable digest of a create body, for the idempotency key.
+ *
+ * Key ordering is normalised recursively because `settingsCreateParams` builds
+ * its object with conditional spreads: the same settings can arrive in a
+ * different property order between two calls, and an order-sensitive digest
+ * would then invent a difference Stripe does not see. Array order is preserved
+ * — `line_items` order is meaningful.
+ */
+function paramsFingerprint(params: unknown): string {
+  const canonical = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonical);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .filter(([, v]) => v !== undefined)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, v]) => [k, canonical(v)]),
+      );
+    }
+    return value;
+  };
+  return createHash('sha256')
+    .update(JSON.stringify(canonical(params)))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/**
  * Same checkout URL ignoring host case, trailing slash and any query we append
  * for attribution.
  *
@@ -631,16 +660,29 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
       }
     }
 
-    const link = await stripe.paymentLinks.create(
-      { ...(reference ? settingsCreateParams(reference.link) : {}), line_items: [{ price: priceId, quantity: 1 }] },
-      // Scoped to the price *and* the reference link, not just the plan.
-      // Repointing a tier at a new Price must be allowed to create a new link,
-      // and Stripe rejects a reused key whose params changed — which is exactly
-      // what happens when a reference link appears between two calls.
-      {
-        idempotencyKey: `og-engine:payment-link:${plan}:${priceId}${reference ? `:${reference.link.id}` : ''}`,
-      },
-    );
+    const createParams: Stripe.PaymentLinkCreateParams = {
+      ...(reference ? settingsCreateParams(reference.link) : {}),
+      line_items: [{ price: priceId, quantity: 1 }],
+    };
+
+    const link = await stripe.paymentLinks.create(createParams, {
+      // Keyed on the request body itself, because that is the thing Stripe
+      // actually constrains: a reused key whose params changed is rejected with
+      // `StripeIdempotencyError`, and the whole call fails.
+      //
+      // Naming the reference link was not enough. A *code* change to
+      // `settingsCreateParams` changes the params while plan, price and
+      // reference link all stay the same — which is exactly what happened here:
+      // the first live dispatch sent `customer_creation` and was refused by
+      // Stripe, the field was removed, and the retry hit a 24h-cached key with
+      // a different body. Two live dispatches, neither of which created a link.
+      // Fingerprinting the body makes the key vary precisely when Stripe cares
+      // and never otherwise, so retrying a failed create is always safe.
+      //
+      // Creating two links for one tier is still prevented, by the
+      // existing-active-link scan above rather than by this key.
+      idempotencyKey: `og-engine:payment-link:${plan}:${priceId}:${paramsFingerprint(createParams)}`,
+    });
 
     return c.json(
       {
