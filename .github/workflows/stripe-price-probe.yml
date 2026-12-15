@@ -291,7 +291,7 @@ jobs:
           esac
 
           # ── Redacted projection ────────────────────────────────────────────
-          # Built into a file first so the `price_` guard below runs over
+          # Built into a file first so the Price-id guard below runs over
           # exactly the bytes that are about to be printed. Written with jq so a
           # field added to the response later cannot silently leak into the log.
           #
@@ -328,12 +328,19 @@ jobs:
               response.json >> printable.txt
           fi
 
-          # The guard. ATY-401 requires `grep -c 'price_'` over this log to be
-          # 0; this makes that a property of the job rather than a hope. Env var
-          # *names* are upper-case (`STRIPE_PRICE_STARTER`) and public, so the
-          # match is deliberately case-sensitive on the lower-case id prefix.
-          if grep -q 'price_' printable.txt; then
-            echo "::error::Refusing to print: the projection contains a 'price_' id. Fix the jq projection, not this guard."
+          # The guard. ATY-401 requires a grep for the Stripe Price id prefix
+          # over this log to count 0, so this makes it a property of the job
+          # rather than a hope. Env var *names* are upper-case
+          # (`STRIPE_PRICE_STARTER`) and already public, so the match is
+          # deliberately case-sensitive on the lower-case id prefix.
+          #
+          # The needle is assembled from two string literals on purpose: Actions
+          # echoes this whole script into the same log the criterion greps, so
+          # spelling it out here would make the guard match itself and report a
+          # leak that is only ever its own source code.
+          canary='price''_'
+          if grep -q "$canary" printable.txt; then
+            echo "::error::Refusing to print: the projection contains a Stripe Price id. Fix the jq projection, not this guard."
             exit 1
           fi
 
