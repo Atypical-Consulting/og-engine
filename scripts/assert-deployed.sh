@@ -4,16 +4,18 @@
 #
 #   scripts/assert-deployed.sh <artifact-sha> [<fix-file>...]
 #
-# Implements the "Deployed-claim verification rule (v2)" (document on ATY-308).
-# Hand-typing those five commands got the artifact wrong twice in one night, so
-# this is the command.
+# Implements the "Deployed-claim verification rule (v3)" (document on ATY-308).
+# Hand-typing those steps got the artifact wrong twice in one night and the
+# fix-file pairing wrong once more, so this is the command. v3 prohibits
+# hand-running them.
 #
 # The artifact is a pull request's merge_commit_sha — the hash on the target
 # branch. Never a branch head, never a hash quoted in a card or a comment.
 #
 # Exit codes
 #   0  deployed  — artifact is reachable from the deployed ref and from the
-#                  target branch, and every named fix file is still topped by it
+#                  target branch, every named fix file is in the artifact's own
+#                  diff, and nothing has touched those files since
 #   1  not deployed — one of those assertions failed
 #   2  cannot verify — /health unreachable, sha unknown locally, stale clone.
 #                  Never reported as a failure: the claim is unproven, not false.
@@ -105,13 +107,24 @@ else
   fi
 fi
 
-# --- step 4: nothing has touched the fix's own files since -------------------
+# --- step 4: the artifact's own diff actually contains the fix's files -------
+# Asked as "git log -1 <A> -- <file>", this is the wrong question: it answers
+# "did this path exist anywhere in A's history", which is true for every file in
+# the tree. A docs merge paired with the funnel fix's file passed, quoting the
+# funnel fix's own hash as the evidence. Ask A's own diff instead.
+#
+# -m --first-parent is load-bearing, not decoration: without it diff-tree emits
+# nothing for a merge commit, so a merge-commit landing false-FAILs. With it,
+# the merge is diffed against its first parent, which is what "what did this
+# landing bring onto the target branch" means.
+#
+# --- step 5: nothing has touched those files since ---------------------------
 # Asked as "is the artifact the top entry of git log <R> -- <file>", this is
 # wrong for a merge-commit landing: history simplification drops the merge and
 # the path is topped by the branch commit it carried. Asked as a range instead,
 # it holds for squash and merge landings alike, and it is the same claim.
 for file in ${FIX_FILES+"${FIX_FILES[@]}"}; do
-  own="$(git log --format='%h %s' -1 "$ARTIFACT" -- "$file")"
+  own="$(git diff-tree --no-commit-id --name-only -r -m --first-parent "$ARTIFACT" -- "$file")"
   if [ -z "$own" ]; then
     printf 'FAIL  %s: the artifact does not touch this path — wrong fix-file argument.\n' "$file"
     printf '      Name a file the fix itself created or rewrote.\n'
@@ -122,7 +135,9 @@ for file in ${FIX_FILES+"${FIX_FILES[@]}"}; do
   since=()
   while IFS= read -r line; do since+=("$line"); done < <(git log --format='%h %s' "$ARTIFACT..$DEPLOYED_FULL" -- "$file")
   if [ "${#since[@]}" -eq 0 ]; then
-    printf 'PASS  %s: last touched by %s, nothing since\n' "$file" "$own"
+    # Never quote the last-touching commit here. It can belong to someone else,
+    # and a borrowed hash is what made the false PASS read as well-evidenced.
+    printf 'PASS  %s: written by the artifact, nothing since\n' "$file"
   else
     printf 'FAIL  %s: %d commit(s) touched it on the deployed ref that the artifact\n' \
       "$file" "${#since[@]}"
@@ -132,7 +147,7 @@ for file in ${FIX_FILES+"${FIX_FILES[@]}"}; do
   fi
 done
 
-# --- step 5: anyone citing this hash? read the hits, never fail on them ------
+# --- step 6: anyone citing this hash? read the hits, never fail on them ------
 mentions=()
 while IFS= read -r line; do mentions+=("$line"); done < <(git log --format='%h %s' --grep="$ARTIFACT_SHORT" "$DEPLOYED_FULL")
 if [ "${#mentions[@]}" -gt 0 ]; then
