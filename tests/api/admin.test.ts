@@ -19,6 +19,10 @@ const stripePrices = vi.hoisted(() => {
     code?: string;
     /** Set without `code` on a parameter rejection — the shape the live run returned. */
     param?: string;
+    /** The fallback the route reports when Stripe sends no `code` at all. */
+    type?: string;
+    /** Stripe's `req_…` handle; the route echoes it so the call can be looked up. */
+    requestId?: string;
   }
   return {
     StripeError,
@@ -499,6 +503,94 @@ describe('POST /admin/payment-links/:plan', () => {
     const body = await res.json();
     expect(body.param).toBe('customer_creation');
     expect(JSON.stringify(body)).not.toContain('1234');
+  });
+
+  // Actions run 49504283727 is why the three tests below exist. It came back
+  // `StripeInvalidRequestError` with no `code` and no `param`, which is the one
+  // shape the `param` echo above cannot diagnose — and it cost the whole
+  // authorisation, because the terms were one dispatch and the first Stripe-side
+  // failure ends it. The response is the only channel: this app has no log
+  // anyone on this team can read, and the next dispatch needs a fresh sign-off.
+  describe('a refused create has to diagnose itself', () => {
+    function proLink() {
+      return {
+        id: 'plink_pro_live',
+        url: PRO_LINK,
+        line_items: { data: [{ price: { id: 'price_pro' } }] },
+        allow_promotion_codes: true,
+        automatic_tax: { enabled: true, liability: null },
+        billing_address_collection: 'required',
+        customer_creation: 'always',
+        phone_number_collection: { enabled: false },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+        after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+      };
+    }
+
+    /** The shape run 49504283727 actually returned: a type, and nothing else. */
+    function anonymousInvalidRequest() {
+      const err = new stripePrices.StripeError('Stripe said something it will not say again on sk_live_1234');
+      err.type = 'StripeInvalidRequestError';
+      err.requestId = 'req_abc123';
+      return err;
+    }
+
+    it('reports the body it sent, so the failed field is readable without another dispatch', async () => {
+      stripeLinks.list = [proLink()];
+      stripeLinks.createRejectsWith = anonymousInvalidRequest();
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(502);
+      const body = await res.json();
+      // Every field `settingsCreateParams` can produce, named in the response.
+      // This is the list a reviewer diffs against Stripe's schema.
+      expect(body.sentBody).toEqual({
+        allow_promotion_codes: true,
+        automatic_tax: { enabled: true },
+        billing_address_collection: 'required',
+        phone_number_collection: { enabled: false },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+        after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        line_items: [{ price: '<redacted>', quantity: 1 }],
+      });
+      // The handle that resolves the call in Stripe's own request log.
+      expect(body.requestId).toBe('req_abc123');
+      expect(body.message).toContain('StripeInvalidRequestError');
+      expect(JSON.stringify(body)).not.toContain('1234');
+    });
+
+    // The create job prints this body into a public Actions log, so the price id
+    // must not be in it under any redaction bug. A live id is long; the fixture
+    // ids in this file are not, which is why this test uses a realistic one.
+    it('never publishes a live-looking price id, redacted inside line_items', async () => {
+      process.env.STRIPE_PRICE_SCALE = 'price_1QrealLiveLookingId';
+      stripePrices.retrieve = async (id) => livePrice(id, 9900);
+      stripeLinks.createRejectsWith = anonymousInvalidRequest();
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      const text = await res.text();
+      expect(text).not.toContain('price_1QrealLiveLookingId');
+      expect(JSON.parse(text).sentBody).toEqual({ line_items: [{ price: '<redacted>', quantity: 1 }] });
+    });
+
+    // Knowing the create was never reached is itself the diagnosis: the failure
+    // was in the existing-link scan, and no live Stripe write was attempted.
+    it('reports a null body when the failure happened before a create body existed', async () => {
+      stripeLinks.listError = () => {
+        throw anonymousInvalidRequest();
+      };
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(502);
+      expect((await res.json()).sentBody).toBeNull();
+      expect(stripeLinks.created).toHaveLength(0);
+    });
   });
 });
 

@@ -489,6 +489,31 @@ function paramsFingerprint(params: unknown): string {
 }
 
 /**
+ * The create body as it is safe to publish, for a refused create.
+ *
+ * This route may only fire once per authorisation, there is no readable
+ * server-side log for this app, and `StripeInvalidRequestError` arrives with no
+ * `code` and no `param` often enough that naming the error is not a diagnosis
+ * (Actions run 49504283727). The body that was sent is the diagnosis, so it has
+ * to ride back in the response.
+ *
+ * Redaction is a deny-list on purpose. An allow-list would drop exactly the
+ * unexpected field that caused the rejection, which is the one thing worth
+ * knowing. The tripwire below is what makes the deny-list safe: this body is
+ * printed into a public Actions log, so if any price id survives, the whole body
+ * is withheld rather than published. It is the same check the create job already
+ * runs over its own transcript.
+ */
+function redactedCreateBody(params: Stripe.PaymentLinkCreateParams): Record<string, unknown> | string {
+  const { line_items, ...rest } = params;
+  const body: Record<string, unknown> = {
+    ...rest,
+    line_items: (line_items ?? []).map(({ price: _price, ...item }) => ({ ...item, price: '<redacted>' })),
+  };
+  return /price_[A-Za-z0-9]{8,}/.test(JSON.stringify(body)) ? '<withheld: a price id survived redaction>' : body;
+}
+
+/**
  * Same checkout URL ignoring host case, trailing slash and any query we append
  * for attribution.
  *
@@ -629,6 +654,11 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
 
   const stripe = new Stripe(stripeSecretKey);
 
+  // Hoisted out of the try so the catch can report the body that was actually
+  // sent. Null means the call never got as far as building one, which tells the
+  // operator the failure was in the list/scan rather than in the create.
+  let createParams: Stripe.PaymentLinkCreateParams | null = null;
+
   try {
     const existing = await stripe.paymentLinks.list({ active: true, limit: 100, expand: ['data.line_items'] });
 
@@ -660,7 +690,7 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
       }
     }
 
-    const createParams: Stripe.PaymentLinkCreateParams = {
+    createParams = {
       ...(reference ? settingsCreateParams(reference.link) : {}),
       line_items: [{ price: priceId, quantity: 1 }],
     };
@@ -714,18 +744,30 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
     // parameter name from Stripe's own schema (`customer_creation`), carries no
     // key material and no customer data, and turns the next failure into a
     // one-line diagnosis instead of a second run.
+    //
+    // `requestId` and the redacted body are echoed for the same reason, learned
+    // the hard way on Actions run 49504283727: that run came back
+    // `StripeInvalidRequestError` with no `code` and no `param`, so `param`
+    // alone was not the one-line diagnosis it was meant to be. `requestId` is an
+    // opaque `req_…` handle that resolves the exact call in Stripe's request
+    // log, and `sentBody` is the body itself minus the price id. Neither carries
+    // key material, and between them the next dispatch is no longer the only way
+    // to learn what was wrong with the last one.
     const stripeErr = err instanceof Stripe.errors.StripeError ? err : null;
     const reason = stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed';
     const param = stripeErr?.param;
+    const requestId = stripeErr?.requestId;
     console.error(
       `[admin] could not create the ${plan} Payment Link for price ${priceId} ` +
-        `(${reason}${param ? ` on param ${param}` : ''}).`,
+        `(${reason}${param ? ` on param ${param}` : ''}${requestId ? `, request ${requestId}` : ''}).`,
     );
     return c.json(
       {
         error: 'stripe_error',
         message: `Stripe refused the request (${reason}${param ? ` — parameter "${param}"` : ''}).`,
         ...(param ? { param } : {}),
+        ...(requestId ? { requestId } : {}),
+        sentBody: createParams ? redactedCreateBody(createParams) : null,
       },
       502,
     );
