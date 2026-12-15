@@ -489,6 +489,31 @@ function paramsFingerprint(params: unknown): string {
 }
 
 /**
+ * Stripe's own wording with every object id and key-shaped token masked.
+ *
+ * An invalid-request message quotes the values it objected to — `No such
+ * price: 'price_…'` is the common one — and the caller of this route is a
+ * world-readable Actions log on a public repo. ATY-402 requires
+ * `grep -cE 'price_[A-Za-z0-9]{8,}'` over every published log to be `0`, so the
+ * prefix goes with the id rather than being left behind as `price_«…»`.
+ *
+ * Masking is by explicit prefix, not by a generic `word_word` shape: Stripe
+ * writes parameter names the same way (`tax_id_collection`,
+ * `automatic_tax[enabled]`), and a shape-based rule would redact the half of
+ * the message that is the actual diagnosis.
+ */
+function redactStripeIds(message: string): string {
+  return (
+    message
+      // Key-shaped tokens first, and greedily: Stripe pre-masks a quoted key as
+      // `sk_live_***************1234`, so a `[A-Za-z0-9]` run would stop at the
+      // asterisks and leave the last four digits of a live key in the response.
+      .replace(/\b(?:sk|rk|pk)_(?:live|test)_\S+|\bwhsec_\S+/g, '«redacted»')
+      .replace(/\b(?:price|prod|plink|acct|cus|sub|seti|pi|in)_[A-Za-z0-9]{6,}\b/g, '«redacted»')
+  );
+}
+
+/**
  * Same checkout URL ignoring host case, trailing slash and any query we append
  * for attribution.
  *
@@ -714,18 +739,32 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
     // parameter name from Stripe's own schema (`customer_creation`), carries no
     // key material and no customer data, and turns the next failure into a
     // one-line diagnosis instead of a second run.
+    //
+    // On an invalid-request rejection the redacted message is echoed too, and
+    // that is the second widening this route has needed. The live run at
+    // `09:07Z` (Actions run 49504283727) came back `StripeInvalidRequestError`
+    // with no `code` and no `param` at all, so neither of the two fields above
+    // named anything: a whole authorised dispatch bought the word "invalid".
+    // Stripe puts the diagnosis in `message` for exactly this error type, and
+    // `message` is safe to echo *here* and nowhere else — the key-quoting
+    // hazard the rule above exists for is `StripeAuthenticationError`, which
+    // still gets code-only treatment.
     const stripeErr = err instanceof Stripe.errors.StripeError ? err : null;
     const reason = stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed';
     const param = stripeErr?.param;
+    const detail = stripeErr?.type === 'StripeInvalidRequestError' ? redactStripeIds(stripeErr.message) : undefined;
     console.error(
       `[admin] could not create the ${plan} Payment Link for price ${priceId} ` +
-        `(${reason}${param ? ` on param ${param}` : ''}).`,
+        `(${reason}${param ? ` on param ${param}` : ''}${detail ? `: ${detail}` : ''}).`,
     );
     return c.json(
       {
         error: 'stripe_error',
-        message: `Stripe refused the request (${reason}${param ? ` — parameter "${param}"` : ''}).`,
+        message:
+          `Stripe refused the request (${reason}${param ? ` — parameter "${param}"` : ''}).` +
+          (detail ? ` Stripe said: ${detail}` : ''),
         ...(param ? { param } : {}),
+        ...(detail ? { detail } : {}),
       },
       502,
     );

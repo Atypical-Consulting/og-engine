@@ -19,6 +19,8 @@ const stripePrices = vi.hoisted(() => {
     code?: string;
     /** Set without `code` on a parameter rejection — the shape the live run returned. */
     param?: string;
+    /** `StripeInvalidRequestError` on a rejected create; what decides whether the message may be echoed. */
+    type?: string;
   }
   return {
     StripeError,
@@ -499,6 +501,63 @@ describe('POST /admin/payment-links/:plan', () => {
     const body = await res.json();
     expect(body.param).toBe('customer_creation');
     expect(JSON.stringify(body)).not.toContain('1234');
+  });
+
+  // Actions run 49504283727 came back `StripeInvalidRequestError` with neither a
+  // `code` nor a `param`, so both widenings above named nothing and an
+  // authorised live dispatch bought the word "invalid". Stripe puts the
+  // diagnosis in `message` for this error type and nowhere else.
+  it('echoes the message on an invalid-request rejection, where Stripe puts the diagnosis', async () => {
+    const err = new stripePrices.StripeError(
+      'You cannot combine automatic tax with a price whose product has no tax code.',
+    );
+    err.type = 'StripeInvalidRequestError';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.detail).toBe('You cannot combine automatic tax with a price whose product has no tax code.');
+    expect(body.message).toContain('automatic tax');
+  });
+
+  // The echo above feeds a world-readable Actions log on a public repo, and an
+  // invalid-request message quotes the value it objected to. ATY-402 requires
+  // zero `price_` ids in any published log.
+  it('masks object ids and key-shaped tokens in the echoed message', async () => {
+    const err = new stripePrices.StripeError(
+      "No such price: 'price_1QScaleAbCdEf' — key sk_live_***************1234, product prod_RScale99",
+    );
+    err.type = 'StripeInvalidRequestError';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    const body = await res.text();
+    expect(body).toContain('No such price');
+    expect(body).not.toMatch(/price_[A-Za-z0-9]{8,}/);
+    expect(body).not.toContain('prod_RScale99');
+    expect(body).not.toContain('1234');
+  });
+
+  // The rule the echo is carved out of: an authentication error quotes the key
+  // back, so that one keeps code-only treatment however loud it is.
+  it('still refuses to echo an authentication message, which is what the rule is for', async () => {
+    const err = new stripePrices.StripeError('Invalid API Key provided: sk_live_***************9876');
+    err.type = 'StripeAuthenticationError';
+    err.code = 'api_key_expired';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    const body = await res.text();
+    expect(body).toContain('api_key_expired');
+    expect(body).not.toContain('Invalid API Key');
+    expect(body).not.toContain('9876');
   });
 });
 
