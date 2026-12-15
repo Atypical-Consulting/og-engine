@@ -76,6 +76,9 @@ let warnedUnattested = false;
  *  1. A proxy-attested header (`Fly-Client-IP`, `CF-Connecting-IP`).
  *  2. `X-Forwarded-For` / `X-Real-IP`, only when forwarded headers are trusted.
  *  3. A single shared key, so an unattested caller cannot mint buckets.
+ *
+ * Deliberately side-effect free, so a diagnostic reader — `/health` echoes this
+ * verdict — cannot consume the one-shot warning that `rateLimitKey()` owns.
  */
 export function resolveClientIp(c: Context): ClientIpResolution {
   for (const header of ATTESTED_IP_HEADERS) {
@@ -91,9 +94,22 @@ export function resolveClientIp(c: Context): ClientIpResolution {
     return { key: UNKNOWN_KEY, source: 'forwarded' };
   }
 
+  return { key: UNATTESTED_KEY, source: 'unattested' };
+}
+
+/**
+ * The bucket key for `rateLimit()`.
+ *
+ * Owns the unattested warning, rather than `resolveClientIp()`, because only a
+ * request that actually consumed a bucket is evidence of the condition. A
+ * `/health` read resolves the same verdict without burning the one shot.
+ */
+export function rateLimitKey(c: Context): string {
+  const { key, source } = resolveClientIp(c);
+
   // Loud once, not per request: in production this means Fly stopped attesting
   // and everyone is now sharing one bucket, which is worth noticing early.
-  if (!warnedUnattested) {
+  if (source === 'unattested' && !warnedUnattested) {
     warnedUnattested = true;
     console.warn(
       '[rate-limit] no proxy-attested client IP on a production request — ' +
@@ -102,12 +118,7 @@ export function resolveClientIp(c: Context): ClientIpResolution {
     );
   }
 
-  return { key: UNATTESTED_KEY, source: 'unattested' };
-}
-
-/** The bucket key for `rateLimit()`. */
-export function rateLimitKey(c: Context): string {
-  return resolveClientIp(c).key;
+  return key;
 }
 
 /** Test-only: lets a suite assert the warning fires exactly once. */

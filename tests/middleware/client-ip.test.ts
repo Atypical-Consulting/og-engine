@@ -1,6 +1,12 @@
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resetUnattestedWarning, resolveClientIp, UNATTESTED_KEY, UNKNOWN_KEY } from '../../src/middleware/client-ip';
+import {
+  rateLimitKey,
+  resetUnattestedWarning,
+  resolveClientIp,
+  UNATTESTED_KEY,
+  UNKNOWN_KEY,
+} from '../../src/middleware/client-ip';
 
 const ORIGINAL_NODE_ENV = process.env.NODE_ENV;
 const ORIGINAL_TRUST = process.env.TRUST_FORWARDED_FOR;
@@ -16,6 +22,20 @@ async function resolve(headers: Record<string, string>) {
 
   await app.request('/probe', { headers });
   if (!seen) throw new Error('handler did not run');
+  return seen;
+}
+
+/** Runs rateLimitKey() against one real request and returns the bucket key. */
+async function key(headers: Record<string, string>) {
+  const app = new Hono();
+  let seen: string | undefined;
+  app.get('/probe', (c) => {
+    seen = rateLimitKey(c);
+    return c.text('ok');
+  });
+
+  await app.request('/probe', { headers });
+  if (seen === undefined) throw new Error('handler did not run');
   return seen;
 }
 
@@ -113,14 +133,38 @@ describe('resolveClientIp', () => {
     expect(resolved).toEqual({ key: UNATTESTED_KEY, source: 'unattested' });
   });
 
+  it('does not warn on its own — a /health read must not consume the one shot', async () => {
+    process.env.NODE_ENV = 'production';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // What GET /health does: resolve the verdict without touching a bucket.
+    expect(await resolve({})).toEqual({ key: UNATTESTED_KEY, source: 'unattested' });
+    expect(warn).not.toHaveBeenCalled();
+
+    // The warning is still available to the first request that spends a bucket.
+    await key({});
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('rateLimitKey', () => {
   it('warns once, not per request, when production has no attested header', async () => {
     process.env.NODE_ENV = 'production';
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    await resolve({ 'x-forwarded-for': '203.0.113.9' });
-    await resolve({ 'x-forwarded-for': '203.0.113.10' });
+    await key({ 'x-forwarded-for': '203.0.113.9' });
+    await key({ 'x-forwarded-for': '203.0.113.10' });
 
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0]?.[0]).toContain('no proxy-attested client IP');
+  });
+
+  it('does not warn when the proxy attests the address', async () => {
+    process.env.NODE_ENV = 'production';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect(await key({ 'fly-client-ip': '198.51.100.11' })).toBe('198.51.100.11');
+
+    expect(warn).not.toHaveBeenCalled();
   });
 });
