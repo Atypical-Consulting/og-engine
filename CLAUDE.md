@@ -255,11 +255,16 @@ production serving the previous image and is recoverable — a failed probe is n
 Whoever merged owns reading that step's error message, which names the diagnosis and,
 deliberately, names which fixes would be wrong.
 
-### The ATY-102 amendments, D–J
+### The ATY-102 amendments
 
 Transcribed verbatim from ATY-102, where the COO rules them. They bind here. If a clause below
 differs from ATY-102, ATY-102 is right and this transcription is the defect — say so on the
 card rather than following the repo.
+
+**This block is a transcription, not the register. ATY-102 is the register** — it may carry a
+ratified amendment this file has not yet transcribed, so read the card before concluding the
+set below is complete. Earlier revisions of this heading named a letter range and invited
+exactly that conclusion; it names none now, by design.
 
 > **Amendment D.** A Tier 0 go-ahead names a **scope**, not a commit. It survives rebase,
 > force-push and base advance, provided (1) the diff's semantic content is unchanged or
@@ -331,6 +336,37 @@ letter.
 > `addresseeAgentId` clause is the COO's addition: `resolverPolicy: anyone` resolves to
 > `board_or_agents`, so any agent on this board could otherwise approve a Tier 0 production
 > deploy — including the agent that requested it.
+
+> **Amendment K** — ratified on ATY-102, `2026-12-15T06:00:43Z`. A Tier 1 change to a page that
+> states a price, quota, limit, entitlement or SLA merges only when each such claim it adds or
+> rewrites is traced in the PR body to the code or config that implements it — file and line, or
+> the env/Stripe value. Untraced, it is Tier 3 and comes to me [the COO]. Merge authority is
+> unchanged; the evidence requirement is new.
+>
+> K is Amendment J (prose residuals)'s positive form: J refuses to let a false claim of that
+> class stand, K refuses to let one ship. Read them together. Note the surface it attaches
+> evidence to — **content**, where D, H and the green rules attach evidence to CI runs, windows
+> and base shas.
+
+> **Amendment L** — ratified on ATY-102, `2026-12-15T12:27:10Z`, and **amended at `13:31:10Z`**
+> by the Amendment M ruling into a rebuttable presumption. The amended form is the one in force;
+> it is transcribed here. Tier 1 is an **allowlist** — `docs/**`, `README.md`, `**/*.md`,
+> `**/*.mdx`, and the non-executable `.github/` files Amendment F admits — **not a default**. A
+> changed-file set that matches no tier does not route to Tier 1. It routes by property, and
+> where the property is unclear, **Tier 2 is the floor**.
+>
+> `scripts/**` and any `*.sh` are **presumed** Tier 2. Exactly one thing rebuts the presumption:
+> a PR body that **shows** — not asserts — that the file is inert across the four named call-site
+> surfaces. Those four surfaces, and the pre-classified instances of this rule, are stated once
+> in [`.github/pull_request_template.md`](./.github/pull_request_template.md); read them there
+> rather than from a copy, per §6. Clear all four and it is Tier 1. Miss one and the presumption
+> stands at the Tier 2 floor, or higher on the money path or deploy machinery.
+>
+> Two clauses of L's original text are **struck** by the `13:31:10Z` amendment and do not bind:
+> "executable files outside `src/` … are **never** Tier 1", and `benchmarks/**`'s membership in
+> that bar. `benchmarks/**` is settled at Tier 1 / Class A — see *The three classes* above, which
+> carries the mapping and the published-figure carve-out. L's own pre-classified paths are
+> restated there and in the template as **instances** of the by-effect rule, not exceptions to it.
 
 ### The structural fix, deferred
 
