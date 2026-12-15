@@ -68,9 +68,9 @@ bun run start        # plain server
 bun run test         # vitest run
 bun run test:watch
 bun run type-check   # tsc --noEmit
-bun run lint         # biome check src/ tests/
-bun run lint:fix     # biome check --write src/ tests/
-bun run format       # biome format --write src/ tests/
+bun run lint         # biome check src/ tests/ sdk/ scripts/ benchmarks/
+bun run lint:fix     # biome check --write src/ tests/ sdk/ scripts/ benchmarks/
+bun run format       # biome format --write src/ tests/ sdk/ scripts/ benchmarks/
 bun run bench        # benchmarks/run.ts
 bun run fonts:download
 ```
@@ -78,8 +78,22 @@ bun run fonts:download
 `lefthook` runs `lint` and `type-check` on pre-commit, in parallel. Don't bypass it; if you
 must, put the reason in the commit message.
 
-Formatting is Biome's, configured in `biome.json`: 2-space indent, **120-column lines**,
+Formatting is Biome's, configured in `biome.jsonc`: 2-space indent, **120-column lines**,
 single quotes, organised imports. Run `bun run lint:fix` rather than hand-formatting.
+
+**What the two check commands read (ATY-348).** `lint` and `type-check` are the two
+commands the `check` CI job runs, so "CI fully green" means exactly what they cover:
+
+| Path | `bun run lint` | `bun run type-check` |
+|---|---|---|
+| `src/`, `tests/` | yes | yes |
+| `scripts/`, `sdk/`, `benchmarks/` | yes | yes (`*.ts`) |
+| `*.md`, `src/data/*.json`, `src/static/*.min.js`, `**/dist/**` | no (ignored) | n/a |
+| `scripts/*.sh` | **no — no tool in this repo reads shell** | n/a |
+
+Both commands have **two** gates: the CLI paths in `package.json` *and* `files.includes`
+in `biome.jsonc` / `include` in `tsconfig.json`. Widening one without the other is inert.
+The proof a path is actually read is Biome's `Checked N files` count, not the exit code.
 
 Run the **smallest** set of tests that proves your change. The suite is large; do not run it
 all by default.
