@@ -940,6 +940,7 @@ export interface FunnelStats {
   output_format_attribution: OutputFormatAttribution;
   webp_users_by_plan: WebpUsageRow[];
   split_identity_emails: SplitIdentityEmailCount;
+  unpriced_api_keys: UnpricedApiKeyCount;
   generated_at: string;
 }
 
@@ -984,6 +985,60 @@ export function countSplitIdentityEmails(): SplitIdentityEmailCount {
   };
 }
 
+export interface UnpricedApiKeyCount {
+  /** Active keys with `user_id IS NULL` — the row class `src/db/migrate.ts` exists to drain. */
+  active_unlinked: number;
+  /** Active keys linked to a `users.id` that no longer exists, so `findUserById` returns null. */
+  active_orphaned_user: number;
+  /** Active keys linked to a soft-deleted (`users.active = 0`) account. */
+  active_inactive_user: number;
+}
+
+/**
+ * How many active API keys authenticate without resolving an account we can price.
+ *
+ * `authMiddleware()` admits a key on `api_keys.active` alone and only then looks
+ * the account up, so `c.get('user')` can be undefined on an authenticated
+ * request. Every downstream control — the quota check, `planGate`, the `/render`
+ * `custom:` branch and `usageTracking` — is written `if (user && …)`, so each one
+ * no-ops rather than refusing. A key in any of these three classes is therefore
+ * unlimited, unmetered and fully entitled, and because it is unmetered it leaves
+ * no trace in `render_history` either. That is the one thing a funnel read can
+ * tell us that the funnel itself cannot: these keys are invisible everywhere
+ * else by construction.
+ *
+ * The three classes are separated because they have different causes and
+ * different fixes. `active_unlinked` is pre-ATY-78 residue — `createApiKey` takes
+ * a non-optional `userId` and throws when it does not resolve, so no current code
+ * path emits one. `active_orphaned_user` needs a `users` row to have been deleted
+ * while `PRAGMA foreign_keys` was off; nothing in `src/` issues `DELETE FROM
+ * users`. `active_inactive_user` is the soft-delete class, held closed today only
+ * because `DELETE /dashboard/account` sets `api_keys.active = 0` in the same
+ * handler — one flag, no second line of defence.
+ *
+ * Counts only — no key material, no email, no id — so this is safe to expose on
+ * the admin funnel endpoint, on the same terms as
+ * {@link countSplitIdentityEmails}.
+ */
+export function countUnpricedApiKeys(): UnpricedApiKeyCount {
+  const d = getDb();
+
+  // One pass. The LEFT JOIN cannot match a NULL `user_id`, so `active_unlinked`
+  // is exactly `active = 1 AND user_id IS NULL` and the three branches are
+  // disjoint by construction.
+  return d
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN k.user_id IS NULL THEN 1 ELSE 0 END), 0) AS active_unlinked,
+         COALESCE(SUM(CASE WHEN k.user_id IS NOT NULL AND u.id IS NULL THEN 1 ELSE 0 END), 0) AS active_orphaned_user,
+         COALESCE(SUM(CASE WHEN u.id IS NOT NULL AND u.active = 0 THEN 1 ELSE 0 END), 0) AS active_inactive_user
+       FROM api_keys k
+       LEFT JOIN users u ON u.id = k.user_id
+       WHERE k.active = 1`,
+    )
+    .get() as UnpricedApiKeyCount;
+}
+
 /**
  * Aggregate funnel counters for the whole instance. Read-only.
  *
@@ -992,6 +1047,10 @@ export function countSplitIdentityEmails(): SplitIdentityEmailCount {
  *
  * `activated_*` counts users whose *first* render landed in the window (the
  * activation event); `active_users_*` counts users with any render in it.
+ *
+ * `unpriced_api_keys` is the one counter here that is not a growth number: see
+ * {@link countUnpricedApiKeys} for why an authenticated request can have no
+ * resolvable plan, and why that class is invisible to every other counter.
  *
  * `renders_by_output_format` recovers the output format (png/webp/pdf) from
  * `request_payload`, which is the only place it survives. Read it together with
@@ -1193,6 +1252,7 @@ export function getFunnelStats(): FunnelStats {
     },
     webp_users_by_plan: webpUsers,
     split_identity_emails: countSplitIdentityEmails(),
+    unpriced_api_keys: countUnpricedApiKeys(),
     generated_at: new Date().toISOString(),
   };
 }
