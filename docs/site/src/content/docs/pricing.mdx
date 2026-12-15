@@ -214,7 +214,7 @@ Render requests return `429` with error code `quota_exceeded`. `/validate` stays
 
 ### Can I downgrade?
 
-Yes. Downgrades apply at the start of the next billing cycle. You keep current features until then.
+Yes. Switch plans anytime from the Stripe customer portal (`GET /billing/portal`). A downgrade is not deferred: once the change takes effect your monthly quota becomes the new plan's limit, and batch rendering stops if you drop below Pro. Renders you already made this period still count against the lower limit, so if you are already past it, render requests return `429` with error code `quota_exceeded` until your counter resets at the start of your next billing cycle. Check `GET /usage` before you switch.
 
 ### Do batch items count individually?
 

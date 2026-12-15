@@ -754,7 +754,7 @@ Page ends with: "For managed hosting with zero ops, see [Pricing](/pricing)."
 - **Can I upgrade mid-cycle?** Yes. Upgrade is immediate, counter resets, new limit applies.
 - **Is unused quota rolled over?** No. Quota resets each billing cycle.
 - **What counts as a render?** Each call to POST /render = 1 render. Each item in a batch = 1 render. Validate calls are free and unlimited.
-- **Can I downgrade?** Yes. Downgrade takes effect at the next billing cycle.
+- **Can I downgrade?** Yes, from the Stripe customer portal (`GET /billing/portal`). Downgrade is not deferred: once the change takes effect `calls_limit` becomes the new plan's limit, and batch rendering stops below Pro. `calls_used` is not reset, so a user already above the lower limit gets `429 quota_exceeded` until the counter resets at the start of the next billing cycle.
 
 ---
 
