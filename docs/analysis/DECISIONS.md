@@ -16,10 +16,15 @@
 - **Batch endpoint:** Pro+ (operational convenience, not a core feature)
 - **Custom JSON templates:** Scale only
 
-`FEATURE_GATES` in `src/middleware/auth.ts` also declares **CDN caching** as Pro+, but no
-route calls `planGate('cdn')` — the gate is declared and unwired, so nothing currently
-enforces it. Tracked in ATY-195. Do not describe CDN caching as an enforced gate until
-that issue lands.
+**Amended (2026-12-15, ATY-367):** this decision previously noted that `FEATURE_GATES`
+also declared **CDN caching** as Pro+ but that no route called `planGate('cdn')`, and
+tracked wiring it in ATY-195. The ruling on ATY-367 went the other way: cut the claim,
+do not build the feature. The `cdn` key is gone from `FEATURE_GATES`, so the two entries
+listed above are now the only plan gates in the code. Response caching is **not gated**
+— `src/engine/image-cache.ts` is an in-process LRU consulted by `POST /render` on every
+plan, including Free, and it publishes its result as the `X-Cache: hit|miss` response
+header. OG Engine does not run a CDN in front of the API. Do not reintroduce a `cdn`
+gate, and do not describe CDN caching as a paid feature anywhere.
 
 Two different things are called "format" in the API, and **neither is gated**:
 
