@@ -212,7 +212,7 @@ Your `generateMetadata` does not change at all — it still points at `/api/og`.
 - **You cannot draw arbitrary layouts.** 13 templates and a style object. If your design does not fit one, `@vercel/og`'s JSX is strictly more expressive.
 - **It costs money past 500 renders/month.** See [pricing](https://og-engine.com/pricing/).
 
-Arabic, Cyrillic and Greek are fine, and need no font from you: Noto Sans Arabic renders right-to-left with correct glyph joining, and because Arabic delimits words with spaces it wraps normally — a 74-character Arabic title validates at three lines. Measured against production on 14 December 2026, and by rendering and inspecting the output.
+Arabic, Cyrillic and Greek are fine, and need no font from you: Noto Sans Arabic renders right-to-left with correct glyph joining, and it wraps on real word boundaries — a 74-character Arabic title validates at three lines. Measured against production on 15 December 2026, and by rendering and inspecting the output.
 
 ## Check your text fits before you render
 
