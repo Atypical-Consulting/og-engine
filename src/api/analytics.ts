@@ -1,10 +1,12 @@
 /**
  * Read-only funnel reporting for the docs site.
  *
- * Protected with the same ADMIN_CRON_SECRET bearer token as the other /admin
- * routes — no new secret, no new dependency, no new recurring cost. Output is
- * aggregate only: these endpoints never return a visitor hash, an email or a
- * single user's row.
+ * Gated by the same bearer tokens as the other read-only /admin routes — no new
+ * secret, no new dependency, no new recurring cost. Both routes accept the
+ * read-only ADMIN_STATS_TOKEN and still accept ADMIN_CRON_SECRET, so handing
+ * someone the funnel numbers never hands them the destructive quota reset.
+ * Output is aggregate only: these endpoints never return a visitor hash, an
+ * email or a single user's row.
  */
 
 import type { Context } from 'hono';
@@ -16,22 +18,20 @@ import {
   NETWORK_ATTRIBUTION_WINDOW_MINUTES,
   SESSION_TIMEOUT_MINUTES,
 } from '../db/analytics';
+import { requireAdminBearer } from '../middleware/admin-auth';
 
 export const analyticsRoute = new Hono();
 
 const MAX_WINDOW_DAYS = 365;
 
-/** Returns a 401/500 Response when the caller is not the admin, else null. */
+/**
+ * Returns a 401/500 Response when the caller is not the admin, else null.
+ *
+ * ADMIN_STATS_TOKEN comes first so the narrow credential is the documented one;
+ * ADMIN_CRON_SECRET stays accepted so the existing caller keeps working.
+ */
 function denyUnlessAdmin(c: Context): Response | null {
-  const cronSecret = process.env.ADMIN_CRON_SECRET;
-  if (!cronSecret) {
-    return c.json({ error: 'server_error', message: 'Admin cron secret not configured.' }, 500);
-  }
-  const auth = c.req.header('Authorization');
-  if (!auth?.startsWith('Bearer ') || auth.slice(7) !== cronSecret) {
-    return c.json({ error: 'unauthorized', message: 'Invalid admin secret.' }, 401);
-  }
-  return null;
+  return requireAdminBearer(c, ['ADMIN_STATS_TOKEN', 'ADMIN_CRON_SECRET']);
 }
 
 function windowDays(c: Context): number {

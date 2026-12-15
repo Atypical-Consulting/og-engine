@@ -1,4 +1,3 @@
-import type { Context } from 'hono';
 import { Hono } from 'hono';
 import Stripe from 'stripe';
 import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS } from '../billing/prices';
@@ -11,34 +10,9 @@ import {
   purgeExpiredSessions,
   resetFreeQuotas,
 } from '../db';
+import { requireAdminBearer } from '../middleware/admin-auth';
 
 export const adminRoute = new Hono();
-
-/**
- * Bearer gate for an admin route, scoped to the credentials that route accepts.
- *
- * Each route names its own env vars so holding one admin token never carries the
- * authority of another: `/admin/stats` is read-only and takes a stats-only token,
- * while `/admin/reset-free-quotas` mutates quotas and purges sessions and takes the
- * cron secret alone.
- *
- * Returns `null` when the caller is authorised, otherwise the response to send.
- */
-function requireAdminBearer(c: Context, acceptedEnvVars: string[]): Response | null {
-  // An unset or empty-string env var must never authenticate a caller.
-  const accepted = acceptedEnvVars.map((name) => process.env[name]).filter((value) => !!value);
-  if (accepted.length === 0) {
-    return c.json({ error: 'server_error', message: 'Admin cron secret not configured.' }, 500);
-  }
-
-  const auth = c.req.header('Authorization');
-  const presented = auth?.startsWith('Bearer ') ? auth.slice(7) : null;
-  if (!presented || !accepted.includes(presented)) {
-    return c.json({ error: 'unauthorized', message: 'Invalid admin secret.' }, 401);
-  }
-
-  return null;
-}
 
 /**
  * Logs a loud startup error when the monthly quota cron cannot authenticate.
