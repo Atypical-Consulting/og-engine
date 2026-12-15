@@ -174,6 +174,41 @@ merges start queueing behind one another (`concurrency` is `cancel-in-progress: 
 pushes, by design), or if a docs fix ever rides to production with an unrelated unreviewed
 commit already sitting on `dev`.
 
+### Who GitHub says acted, and why that is not an answer
+
+The Paperclip `gh` shim exchanges a broker token for a `ghu_` **user-to-server token belonging to
+`phmatray`** and injects it into the child process only. Two independent agent runs verified it on
+2026-12-15: `gh api user` returns `{"id":9035444,"login":"phmatray","type":"User"}`. The credential
+never reaches an agent's hands or a command line, which is the part that is sound. The consequence
+is not: a `workflow_dispatch`, a merge to `dev`, a secret write or a release performed by an agent
+is recorded by GitHub as `actor = phmatray`, byte-identical to the board user doing it himself.
+`run 49492792312`, og-engine#180 and og-engine#182 all read that way, and none of them were his —
+`9c26a6c`'s body says *"COO sign-off and merge"* because no GitHub field could say it. Ruled on
+ATY-432 (2026-12-15) by the COO. R1–R3 bind every agent now; whether agents keep writing under that
+identity at all is a separate, open board question and does not suspend them.
+
+**R1 — GitHub attribution is not evidence of authorisation.** Do not cite `actor`,
+`triggering_actor`, `merged_by`, or a commit author as proof that the board user decided, approved
+or performed anything. "He merged it, so it was approved" is void wherever it appears, including in
+older PR bodies and agent comments. The converse is equally void: `actor=phmatray` with no card
+behind it is not evidence a human acted. It is evidence of nothing.
+
+**R2 — Capability is not permission.** The broker widens *who can perform* a GitHub write, never
+*what may be performed*. The three classes above are decided by effect and apply unchanged
+regardless of whose token signs the request. No write fires unless its authorisation is already
+written on a Paperclip card. Holding the token is not an argument.
+
+**R3 — The performing agent self-identifies.** Because the audit trail cannot record who acted, we
+record it ourselves:
+
+- every agent-authored commit and PR body carries a `Performed-by:` line naming the agent and the
+  authorising card — required, not a courtesy;
+- an agent firing `workflow_dispatch` posts the run id and names itself on the governing card in
+  the same heartbeat.
+
+An artifact without this is treated as unattributed, and nothing may be built on top of it until
+the performing agent claims it.
+
 ---
 
 ## 5. Project structure
