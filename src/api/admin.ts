@@ -420,6 +420,17 @@ function readLinkSettings(link: Stripe.PaymentLink): LinkSettings {
  * setting, and silently copying Pro's trial onto Scale would change what we
  * sell. Tax, promotion codes, address and tax-id collection are the opposite:
  * they must match or the tiers invoice differently.
+ *
+ * Also excludes `customer_creation`, for a harder reason: Stripe rejects it.
+ * It "can only be set in `payment` and `setup` mode", and a link whose line
+ * item is a recurring price runs in `subscription` mode. Stripe still *reports*
+ * `customer_creation: 'always'` on such a link, so reading it off the Pro link
+ * and sending it back is a guaranteed `StripeInvalidRequestError` — which is
+ * what production returned on the first live run (Actions run 49492792312,
+ * `502 stripe_error`). The SDK types do not encode the mode restriction, so
+ * `tsc` passed and the fake Stripe in the tests accepted it; only the real API
+ * says no. Nothing reachable from this route sells a one-off price, so there is
+ * no mode in which copying this field would be correct.
  */
 function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentLinkCreateParams> {
   const params: Partial<Stripe.PaymentLinkCreateParams> = {};
@@ -427,7 +438,6 @@ function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentL
   if (typeof link.allow_promotion_codes === 'boolean') params.allow_promotion_codes = link.allow_promotion_codes;
   if (link.automatic_tax) params.automatic_tax = { enabled: link.automatic_tax.enabled };
   if (link.billing_address_collection) params.billing_address_collection = link.billing_address_collection;
-  if (link.customer_creation) params.customer_creation = link.customer_creation;
   if (link.phone_number_collection) params.phone_number_collection = { enabled: link.phone_number_collection.enabled };
   if (link.tax_id_collection) {
     params.tax_id_collection = {
@@ -496,14 +506,29 @@ function findReferenceLink(
   return null;
 }
 
+/**
+ * The settings a drift report may name.
+ *
+ * `customerCreation` is reported in `settings` but deliberately not compared:
+ * it is not settable on a subscription-mode link (see {@link settingsCreateParams}),
+ * so naming it would hand an operator a difference they cannot close — and the
+ * create job treats any warning as a hard stop, so an unfixable one wedges the
+ * sequence instead of informing it.
+ */
+const COMPARABLE_SETTINGS = [
+  'allowPromotionCodes',
+  'automaticTax',
+  'taxIdCollection',
+  'billingAddressCollection',
+  'phoneNumberCollection',
+  'afterCompletion',
+] as const satisfies readonly (keyof LinkSettings)[];
+
 /** Which settings differ between a link and the tier it should match, in words an operator can act on. */
 function settingsDrift(actual: LinkSettings, reference: LinkSettings, referencePlan: PaidPlan): string[] {
-  return (Object.keys(reference) as (keyof LinkSettings)[])
-    .filter((key) => actual[key] !== reference[key])
-    .map(
-      (key) =>
-        `${key} is ${JSON.stringify(actual[key])} here and ${JSON.stringify(reference[key])} on ${referencePlan}.`,
-    );
+  return COMPARABLE_SETTINGS.filter((key) => actual[key] !== reference[key]).map(
+    (key) => `${key} is ${JSON.stringify(actual[key])} here and ${JSON.stringify(reference[key])} on ${referencePlan}.`,
+  );
 }
 
 /**
@@ -639,15 +664,26 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
   } catch (err) {
     // Same disclosure rule as the price check above: echo Stripe's code or
     // type, never its message — the authentication error quotes the key back.
+    //
+    // `param` is echoed as well, and that is a deliberate widening. A rejected
+    // create is almost always a bad field, and `StripeInvalidRequestError` with
+    // no `code` says only "something was wrong" — the first live run cost a
+    // whole dispatch to learn nothing more than that. `param` is a fixed
+    // parameter name from Stripe's own schema (`customer_creation`), carries no
+    // key material and no customer data, and turns the next failure into a
+    // one-line diagnosis instead of a second run.
     const stripeErr = err instanceof Stripe.errors.StripeError ? err : null;
+    const reason = stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed';
+    const param = stripeErr?.param;
     console.error(
       `[admin] could not create the ${plan} Payment Link for price ${priceId} ` +
-        `(${stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed'}).`,
+        `(${reason}${param ? ` on param ${param}` : ''}).`,
     );
     return c.json(
       {
         error: 'stripe_error',
-        message: `Stripe refused the request (${stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed'}).`,
+        message: `Stripe refused the request (${reason}${param ? ` — parameter "${param}"` : ''}).`,
+        ...(param ? { param } : {}),
       },
       502,
     );
