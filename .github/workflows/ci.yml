@@ -104,7 +104,24 @@ jobs:
     # putting `scan` in `needs` would let a `github/codeql-action/upload-sarif`
     # outage block a production deploy. The "obvious" completion of this set is
     # worse than the gap it closes.
-    needs: [check, docs]
+    #
+    # `deploy` is in `needs` because gating both jobs on the same green set left
+    # them siblings, so they ran in parallel and the SDK published whether or not
+    # the deploy that was meant to accompany it survived (ATY-342). In a release
+    # pipeline the irreversible step goes last, not merely also-gated: a failed
+    # deploy is recoverable — production keeps serving the previous image — while
+    # GitHub Packages will not let a version be taken back, so the old ordering
+    # could leave `@atypical-consulting/og-engine-sdk@X` permanently advertised
+    # against an API that never shipped. This is safe here and only here: `needs:
+    # deploy` skips its dependents when `deploy` is skipped, and this job's `if:`
+    # is character-identical to `deploy`'s, so the two are always skipped or run
+    # together (see the longer note on `publish-image`, which does not qualify).
+    #
+    # The trade this accepts: a flaky `/health` or admin-token probe in `deploy`
+    # now skips the publish. That is intended. Recovery is a workflow re-run —
+    # the version-check step below calls `npm view` and skips anything already
+    # published, so re-running is idempotent.
+    needs: [check, docs, deploy]
     if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
     permissions:
       contents: read
