@@ -11,8 +11,9 @@ import {
   toSqliteDateTime,
 } from '../../src/db';
 
-// What the mocked Stripe API answers for `prices.retrieve`. Hoisted so the
-// `vi.mock` factory can close over it; tests swap in the drift they exercise.
+// What the mocked Stripe API answers for `prices.retrieve` and the Payment Link
+// reads. Hoisted so the `vi.mock` factory can close over it; tests swap in the
+// drift they exercise.
 const stripePrices = vi.hoisted(() => {
   class StripeError extends Error {
     code?: string;
@@ -24,16 +25,28 @@ const stripePrices = vi.hoisted(() => {
 });
 
 /**
- * The Payment Link side of the same mocked account. `created` records every
+ * The Payment Link side of the same mocked account — the single fixture for
+ * every `paymentLinks.*` call, read and write. `created` records every
  * `paymentLinks.create` call so a test can assert on the price id that was
  * actually sent — the one thing ATY-400 had to get right.
  */
 const stripeLinks = vi.hoisted(() => ({
+  /** Payment Links on the account, newest first, as `paymentLinks.list` returns them. */
   list: [] as unknown[],
+  /** Line items per Payment Link id, already in Stripe's `{ price: { id } }` shape. */
   lineItems: new Map<string, unknown[]>(),
+  /** `has_more` on the link page; `true` is what makes a `link_not_found` inconclusive. */
+  hasMore: false,
+  /** Makes `paymentLinks.list` throw, to separate an unprovable linkage from a broken one. */
+  listError: null as (() => never) | null,
   created: [] as { params: Record<string, unknown>; options: Record<string, unknown> | undefined }[],
   createRejectsWith: null as Error | null,
 }));
+
+/** A line item charging `priceId`, as `listLineItems` returns it. `null` is an item with no price. */
+function lineItem(priceId: string | null) {
+  return priceId === null ? {} : { price: { id: priceId } };
+}
 
 vi.mock('stripe', () => {
   // biome-ignore lint/complexity/useArrowFunction: function keyword required for `new Stripe()` constructor mock
@@ -43,10 +56,14 @@ vi.mock('stripe', () => {
         retrieve: vi.fn().mockImplementation(async (id: string) => stripePrices.retrieve?.(id)),
       },
       paymentLinks: {
-        list: vi.fn().mockImplementation(async () => ({ data: stripeLinks.list })),
-        listLineItems: vi
-          .fn()
-          .mockImplementation(async (id: string) => ({ data: stripeLinks.lineItems.get(id) ?? [] })),
+        list: vi.fn().mockImplementation(async () => {
+          stripeLinks.listError?.();
+          return { data: stripeLinks.list, has_more: stripeLinks.hasMore };
+        }),
+        listLineItems: vi.fn().mockImplementation(async (id: string) => ({
+          data: stripeLinks.lineItems.get(id) ?? [],
+          has_more: false,
+        })),
         create: vi
           .fn()
           .mockImplementation(async (params: Record<string, unknown>, options?: Record<string, unknown>) => {
@@ -64,6 +81,10 @@ vi.mock('stripe', () => {
   Object.assign(Stripe, { errors: { StripeError: stripePrices.StripeError } });
   return { default: Stripe };
 });
+
+/** The two Payment Links `resolvePaymentLink` falls back to, from src/utils/checkout-link.ts. */
+const STARTER_LINK = 'https://buy.stripe.com/8x2cN56iE9EU9bQ0F5fAc00';
+const PRO_LINK = 'https://buy.stripe.com/7sY5kDcH26sI73IafFfAc01';
 
 /** A live, correctly-priced Price, as Stripe would return it. */
 function livePrice(id: string, unitAmount: number) {
@@ -93,8 +114,13 @@ beforeEach(() => {
   };
   stripeLinks.list = [];
   stripeLinks.lineItems = new Map();
+  stripeLinks.hasMore = false;
+  stripeLinks.listError = null;
   stripeLinks.created = [];
   stripeLinks.createRejectsWith = null;
+  delete process.env.STRIPE_PAYMENT_LINK_STARTER;
+  delete process.env.STRIPE_PAYMENT_LINK_PRO;
+  delete process.env.STRIPE_PAYMENT_LINK_SCALE;
   delete process.env.ADMIN_STATS_TOKEN;
 });
 
@@ -106,6 +132,9 @@ afterAll(() => {
   delete process.env.STRIPE_PRICE_STARTER;
   delete process.env.STRIPE_PRICE_PRO;
   delete process.env.STRIPE_PRICE_SCALE;
+  delete process.env.STRIPE_PAYMENT_LINK_STARTER;
+  delete process.env.STRIPE_PAYMENT_LINK_PRO;
+  delete process.env.STRIPE_PAYMENT_LINK_SCALE;
   delete process.env.ADMIN_STATS_TOKEN;
 });
 
@@ -695,6 +724,128 @@ describe('GET /admin/stripe-price-check', () => {
     const app = await createApp();
     expect((await getPriceCheck(app)).status).toBe(401);
     expect((await getPriceCheck(app, 'wrong_secret')).status).toBe(401);
+  });
+});
+
+/**
+ * The one assertion that rules out ATY-40 rather than describing it: the link a
+ * buyer is actually redirected to charges the Price this app provisions from.
+ *
+ * A `checks[]` block that is entirely `ok` says nothing about this — the Price
+ * can be perfect and the link can charge a different one. These tests exist so
+ * that if the two ever come apart, something fails before a card does.
+ */
+describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
+  // The healthy world: one live Payment Link per buyable tier, each charging the
+  // Price its tier provisions from. Scale has no link, as in production.
+  beforeEach(() => {
+    stripeLinks.list = [
+      { id: 'plink_starter', url: STARTER_LINK, active: true },
+      { id: 'plink_pro', url: PRO_LINK, active: true },
+    ];
+    stripeLinks.lineItems = new Map([
+      ['plink_starter', [lineItem('price_starter')]],
+      ['plink_pro', [lineItem('price_pro')]],
+    ]);
+  });
+
+  async function linkage(plan: string) {
+    const res = await getPriceCheck(await createApp(), 'test_admin_secret');
+    const body = await res.json();
+    return {
+      body,
+      tier: body.paymentLinks.checks.find((c: { plan: string }) => c.plan === plan),
+    };
+  }
+
+  it('confirms the linkage for the tiers that are buyable, and reports Scale as unbuyable', async () => {
+    const { body, tier } = await linkage('starter');
+    expect(tier).toMatchObject({
+      checkoutUrl: STARTER_LINK,
+      paymentLinkFound: true,
+      linkActive: true,
+      linkedPriceMatchesConfigured: true,
+      status: 'ok',
+    });
+    expect(body.paymentLinks.checks.find((c: { plan: string }) => c.plan === 'pro')).toMatchObject({
+      checkoutUrl: PRO_LINK,
+      linkedPriceMatchesConfigured: true,
+      status: 'ok',
+    });
+    // No Scale link exists, so no Scale payment can be taken — and therefore
+    // none can be dropped. Unbuyable is a finding, not a silent-failure risk.
+    expect(body.paymentLinks.checks.find((c: { plan: string }) => c.plan === 'scale')).toMatchObject({
+      checkoutUrl: null,
+      paymentLinkFound: false,
+      linkedPriceMatchesConfigured: null,
+      status: 'no_checkout_url',
+    });
+    expect(body.paymentLinks.ok).toBe(false);
+    expect(body.paymentLinks.truncated).toBe(false);
+  });
+
+  // The whole reason this check cannot be done from the pricing page: both
+  // Prices are €10/month in EUR and both resolve, so `checks[]` is green while
+  // every Starter purchase silently provisions nobody.
+  it('catches a link charging a different Price of the same amount', async () => {
+    stripePrices.retrieve = async (id: string) =>
+      id === 'price_starter' || id === 'price_starter_old'
+        ? livePrice(id, 1000)
+        : id === 'price_pro'
+          ? livePrice(id, 3900)
+          : livePrice(id, 9900);
+    stripeLinks.lineItems.set('plink_starter', [lineItem('price_starter_old')]);
+
+    const { body, tier } = await linkage('starter');
+    expect(body.ok).toBe(true); // the Price config itself is still perfect
+    expect(tier.paymentLinkFound).toBe(true);
+    expect(tier.linkActive).toBe(true);
+    expect(tier.linkedPriceMatchesConfigured).toBe(false);
+    expect(tier.status).toBe('wrong_price');
+    expect(tier.problems[0]).toContain('does not charge STRIPE_PRICE_STARTER');
+    // Nothing in the linkage report may carry a Price id: its reader is a
+    // world-readable Actions log.
+    expect(JSON.stringify(body.paymentLinks)).not.toContain('price_');
+  });
+
+  it('reports a deactivated link as found but not live', async () => {
+    stripeLinks.list = [{ id: 'plink_pro', url: PRO_LINK, active: false }];
+
+    const { tier } = await linkage('pro');
+    expect(tier).toMatchObject({
+      paymentLinkFound: true,
+      linkActive: false,
+      linkedPriceMatchesConfigured: true,
+      status: 'link_inactive',
+    });
+  });
+
+  it('reports a link with no line items as unmatched rather than vacuously matched', async () => {
+    stripeLinks.lineItems.set('plink_starter', []);
+
+    const { tier } = await linkage('starter');
+    expect(tier.lineItemCount).toBe(0);
+    expect(tier.linkedPriceMatchesConfigured).toBe(false);
+  });
+
+  it('honours a STRIPE_PAYMENT_LINK_* override and flags it when Stripe has no such link', async () => {
+    process.env.STRIPE_PAYMENT_LINK_STARTER = 'https://buy.stripe.com/retired_link';
+
+    const { tier } = await linkage('starter');
+    expect(tier.checkoutUrl).toBe('https://buy.stripe.com/retired_link');
+    expect(tier.paymentLinkFound).toBe(false);
+    expect(tier.status).toBe('link_not_found');
+  });
+
+  it('separates an unprovable linkage from a broken one when Stripe cannot be reached', async () => {
+    stripeLinks.listError = () => {
+      throw new stripePrices.StripeError('network');
+    };
+
+    const { tier } = await linkage('starter');
+    expect(tier.status).toBe('error');
+    expect(tier.linkedPriceMatchesConfigured).toBeNull();
+    expect(tier.problems[0]).toContain('unproven, not broken');
   });
 });
 
