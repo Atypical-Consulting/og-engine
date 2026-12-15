@@ -2,8 +2,8 @@
  * Read-only funnel reporting for the docs site.
  *
  * Gated by the same bearer tokens as the other read-only /admin routes — no new
- * secret, no new dependency, no new recurring cost. Both routes accept the
- * read-only ADMIN_STATS_TOKEN and still accept ADMIN_CRON_SECRET, so handing
+ * secret, no new dependency, no new recurring cost. Every route accepts the
+ * read-only ADMIN_STATS_TOKEN and still accepts ADMIN_CRON_SECRET, so handing
  * someone the funnel numbers never hands them the destructive quota reset.
  * Output is aggregate only: these endpoints never return a visitor hash, an
  * email or a single user's row.
@@ -15,6 +15,7 @@ import {
   getFunnelTotals,
   getPageFunnel,
   getPageTraffic,
+  getPlanGateRejections,
   NETWORK_ATTRIBUTION_WINDOW_MINUTES,
   SESSION_TIMEOUT_MINUTES,
 } from '../db/analytics';
@@ -74,5 +75,37 @@ analyticsRoute.get('/admin/analytics/funnel', (c) => {
     networkAttributionWindowMinutes: NETWORK_ATTRIBUTION_WINDOW_MINUTES,
     totals: getFunnelTotals(days),
     rows: getPageFunnel(days),
+  });
+});
+
+/**
+ * Question 3 — the 402 `plan_required` refusals (ATY-404).
+ *
+ * Every row is a caller who built something a paid tier sells, tried to use it
+ * and was refused. It is the only leading indicator of paid-tier demand we
+ * have, and until this route existed the table was written and never read.
+ *
+ * `feature` is an optional pass-through filter, not a validated enum: the
+ * FEATURE_GATES keys change when a gate is added, and an allowlist here would
+ * 400 a brand-new feature instead of reporting it. An unknown value therefore
+ * returns an empty `rows` rather than an error.
+ *
+ * `endpoint` is the registered path, so `POST /templates` (tried to *create* a
+ * custom template) and `POST /render` (tried to *use* one) stay separate rows —
+ * different intent levels that `totalRejections` alone would hide.
+ */
+analyticsRoute.get('/admin/analytics/plan-gate-rejections', (c) => {
+  const denied = denyUnlessAdmin(c);
+  if (denied) return denied;
+
+  const days = windowDays(c);
+  const feature = c.req.query('feature');
+  const rows = getPlanGateRejections(days, feature);
+
+  return c.json({
+    window: windowMeta(days),
+    feature: feature ?? null,
+    rows,
+    totalRejections: rows.reduce((sum, row) => sum + row.rejections, 0),
   });
 });
