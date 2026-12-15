@@ -84,12 +84,11 @@ if (authEnabled) {
   // Usage endpoint — requires auth
   app.use('/usage', authMiddleware());
 
-  // Custom templates — auth is applied per-route in src/api/templates.ts
-  // so it doesn't shadow the /templates/gallery/ docs page. planGate stays
-  // path-wide: it no-ops when no apiKey is set in context, so docs requests
-  // fall through to the static handler.
-  app.use('/templates', planGate('custom_templates'));
-  app.use('/templates/*', planGate('custom_templates'));
+  // Custom templates — both authMiddleware() and planGate('custom_templates')
+  // are applied per-route in src/api/templates.ts, in that order. Neither may
+  // move back up here: a path-wide `app.use('/templates/*')` would shadow the
+  // /templates/gallery/ docs page, and a path-wide planGate runs *before* the
+  // per-route auth, so it reads no user and gates nothing (ATY-252).
 
   // Webhook triggers — requires auth
   app.use('/triggers', authMiddleware());
