@@ -38,7 +38,13 @@ permissions:
   contents: read
 
 concurrency:
-  # Serialise against anything else that writes production config or deploys.
+  # This serialises the job against a second dispatch of ITSELF, and against
+  # nothing else. No other workflow in this repo joins this group — ci.yml's is
+  # `${{ github.workflow }}-${{ github.ref }}`, i.e. `CI-refs/heads/dev`. So a
+  # `secrets set` (which restarts the machine) can still land while ci.yml's
+  # deploy job is rolling a release. Read the Actions queue before dispatching.
+  # Aligning ci.yml onto a shared group is a Tier 0 change to the deploy
+  # machinery and a separate decision — do not bundle it here.
   group: og-engine-production-config
   cancel-in-progress: false
 
