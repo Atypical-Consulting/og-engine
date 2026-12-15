@@ -1,10 +1,12 @@
 # Docs-site analytics and signup attribution
 
-First-party, cookieless, zero recurring cost. Answers two questions:
+First-party, cookieless, zero recurring cost. Answers three questions:
 
 1. **Per-page traffic** — for any docs URL over a window: page views, sessions, and the source
    (organic search / AI assistant / social / referral / campaign / direct) each session arrived with.
 2. **Attribution** — for a signup created by `POST /auth/register`, which page the visitor last read.
+3. **Upgrade intent** — who clicked a priced CTA, for which plan, from which surface, and whether they
+   actually reached Stripe (`upgrade_clicks`, below).
 
 Nothing is sent to a third party. There is no analytics vendor, no subscription, and no new dependency:
 the data lives in the SQLite database the service already runs on.
@@ -72,8 +74,9 @@ a conversion rate.**
 
 ## Retention
 
-`page_views` rows are purged after 180 days, salts after 2 days (`purgeOldAnalytics()`, run once per
-process on the first recorded page view).
+`page_views` and `upgrade_clicks` rows are purged after 180 days, salts after 2 days
+(`purgeOldAnalytics()`, run once per process on the first recorded page view). Both tables carry a
+visitor hash, so one window covers both and there is no second retention promise to keep straight.
 
 ---
 
@@ -92,6 +95,7 @@ curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/pages?days=30" | jq
 
 # Question 2 — sessions → signups per page, plus attribution confidence
+# Question 3 — upgrade clicks by plan and outcome, in the same payload
 curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/funnel?days=30" | jq
 ```
@@ -143,6 +147,76 @@ WHERE created_at >= datetime('now', '-30 days')
 GROUP BY confidence;
 ```
 
+## Upgrade clicks (`upgrade_clicks`)
+
+The highest-intent event in the funnel, and the one step it used to skip entirely (ATY-497). A visitor
+who clicks a priced **Upgrade** button has told us more about willingness to pay than anything else we
+can observe, and until this table existed the click produced **zero rows**: `pageViewTracking()` is
+mounted *below* `upgradeRoute` in `src/index.ts` and records successful HTML `GET`s only, while
+`GET /upgrade/:plan` answers a `302`. Moving the mount would not have fixed it.
+
+The row is written server-side by `recordClick()` in `src/api/upgrade.ts`, before the redirect is
+returned. Server-side is not a preference: the CTAs on the docs site are static Astro markdown rendered
+at image build time, so a JS beacon would need script on a page we cannot parameterise — and ad
+blockers eat it anyway. The route already runs per request with the session cookie in hand, so it is
+the only place that sees every click from every surface.
+
+| Column | Value |
+|---|---|
+| `plan` | `starter` / `pro` / `scale`, or the sanitised segment for an unknown plan (`other` if it is not slug-shaped) |
+| `outcome` | `to_stripe`, `bounced_no_link`, `bounced_unknown_plan` |
+| `user_id` | `users.id` when `oge_session` resolved, `NULL` for an anonymous click |
+| `visitor_hash` | the daily-salted hash from `identifyVisitor()` — never a raw IP or user agent |
+| `source` | the classified traffic source; a click from our own site inherits the source of the visitor's last page view |
+| `referrer_host` | host of the referring page, external or internal |
+| `referrer_path` | **same-origin only** — the normalised path of the CTA surface, so `/`, `/pricing/` and `/dashboard/billing/` stay separate rows. `NULL` for a third-party referrer |
+
+**The outcome split is the point.** `GET /upgrade/:plan` deliberately never 404s and never 500s, so an
+unknown plan *and* a plan whose Payment Link is unset both answer the same `302` to `/pricing/`. From
+the outside those are indistinguishable from a healthy funnel. `DEFAULT_PAYMENT_LINKS.scale` is
+committed as `null`, so Scale sells only while `STRIPE_PAYMENT_LINK_SCALE` is set as a Fly secret — if
+that value is ever lost, every €99 buyer is returned to the marketing page with no error and no log
+line. `bouncedNoLink` is the counter that catches it. **Read it first; it is zero on a healthy funnel.**
+
+Bots and prefetches are dropped with the same `isAutomatedClient()` / `isPrefetch()` helpers the
+page-view tracker uses: a prefetched `/upgrade/pro` is not intent, and counting it would turn the
+free→paid rate into noise. `ANALYTICS_ENABLED=false` turns the write off, like page views.
+
+The whole write is wrapped. A sick database, a missing salt or a schema that has not converged costs us
+the row, never the sale — `tests/analytics/upgrade-clicks.test.ts` proves that by dropping the table and
+asserting the `302` still lands on `buy.stripe.com`.
+
+No Stripe `price_` id and no Payment Link URL is stored or returned; the table holds the plan slug only.
+
+```bash
+# The free→paid multiplier, read straight off the funnel endpoint
+curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
+  "https://og-engine.com/admin/analytics/funnel?days=30" \
+  | jq '.upgradeClicks | {clicks, toStripe, bouncedNoLink, bouncedUnknownPlan}'
+
+# Tier mix and surface attribution
+curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
+  "https://og-engine.com/admin/analytics/funnel?days=30" \
+  | jq -r '["PLAN","OUTCOME","CLICKS","SIGNED_IN","ANON"],
+           (.upgradeClicks.byPlanAndOutcome[] | [.plan,.outcome,.clicks,.signedIn,.anonymous]) | @tsv' \
+  | column -t
+```
+
+```sql
+-- Which surface produces the clicks that actually reach Stripe
+SELECT COALESCE(referrer_path, 'unknown') AS surface,
+       COUNT(*) AS clicks,
+       SUM(CASE WHEN outcome = 'to_stripe' THEN 1 ELSE 0 END) AS to_stripe
+FROM upgrade_clicks
+WHERE created_at >= datetime('now', '-30 days')
+GROUP BY surface
+ORDER BY clicks DESC;
+```
+
+`getUpgradeClicks(days)` (`src/db/analytics.ts`) returns all of the above in one object, and
+`GET /admin/analytics/funnel` returns it as `upgradeClicks`. Counts only — no visitor hash and no user
+id crosses the response boundary.
+
 ## Plan-gate refusals (`plan_gate_rejections`)
 
 Every `402 plan_required` is appended to `plan_gate_rejections` by `planRequiredResponse()`
@@ -193,6 +267,7 @@ and the series is the only history of paid-tier demand we have.
 `source` values: `direct`, `organic_search`, `ai_assistant`, `social`, `referral`, `campaign`.
 `confidence` values: `explicit`, `visitor`, `network`, `none`.
 `plan_gate_rejections.feature` values: the `FEATURE_GATES` keys in `src/middleware/auth.ts`.
+`upgrade_clicks.outcome` values: `to_stripe`, `bounced_no_link`, `bounced_unknown_plan`.
 
 Renaming any of them silently destroys the historical funnel. Add a value rather than repurposing one.
 
