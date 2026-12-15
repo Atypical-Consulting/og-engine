@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import Stripe from 'stripe';
-import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS } from '../billing/prices';
+import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS, type PaidPlan } from '../billing/prices';
 import {
   countErrors,
   ERROR_LOG_MAX_ROWS,
@@ -11,6 +11,7 @@ import {
   resetFreeQuotas,
 } from '../db';
 import { requireAdminBearer } from '../middleware/admin-auth';
+import { PAYMENT_LINK_ENV_KEYS, resolvePaymentLink } from '../utils/checkout-link';
 
 export const adminRoute = new Hono();
 
@@ -175,6 +176,290 @@ adminRoute.get('/admin/stripe-price-check', async (c) => {
     },
     ok ? 200 : 503,
   );
+});
+
+/** Narrows a path segment to a tier we sell. */
+function isPaidPlan(value: string): value is PaidPlan {
+  return (PAID_PLANS as readonly string[]).includes(value);
+}
+
+/**
+ * The line items of a Payment Link, whether or not the list call expanded them.
+ *
+ * `paymentLinks.list` only returns `line_items` when asked to expand them, and
+ * Stripe silently drops the expansion once a page is large enough. Falling back
+ * to the per-link call matters: an unexpanded link is a link we cannot match,
+ * and an unmatched link is a *second* Payment Link for a price that already has
+ * one.
+ */
+async function paymentLinkPriceIds(stripe: Stripe, link: Stripe.PaymentLink): Promise<string[]> {
+  const expanded = link.line_items?.data;
+  const items = expanded ?? (await stripe.paymentLinks.listLineItems(link.id, { limit: 10 })).data;
+  return items.map((item) => item.price?.id).filter((id): id is string => !!id);
+}
+
+/**
+ * The Payment Link settings that decide what a buyer is actually charged and
+ * what we are able to invoice, flattened so two tiers can be compared.
+ *
+ * A link created from Stripe's defaults collects no VAT, no tax id and no
+ * billing address. On a €99/mo EUR subscription sold to EU businesses that is
+ * not a cosmetic difference from the hand-made `starter` and `pro` links — it
+ * is a different price and a different invoice. The amount matches and the
+ * total does not.
+ */
+interface LinkSettings {
+  allowPromotionCodes: boolean;
+  automaticTax: boolean;
+  /** `disabled`, or the `required` mode when collection is on. */
+  taxIdCollection: string;
+  billingAddressCollection: string;
+  customerCreation: string;
+  phoneNumberCollection: boolean;
+  afterCompletion: string;
+}
+
+/** Reads {@link LinkSettings} off a link, defaulting each field the way Stripe documents it. */
+function readLinkSettings(link: Stripe.PaymentLink): LinkSettings {
+  return {
+    allowPromotionCodes: link.allow_promotion_codes ?? false,
+    automaticTax: link.automatic_tax?.enabled ?? false,
+    taxIdCollection: link.tax_id_collection?.enabled ? (link.tax_id_collection.required ?? 'never') : 'disabled',
+    billingAddressCollection: link.billing_address_collection ?? 'auto',
+    customerCreation: link.customer_creation ?? 'if_required',
+    phoneNumberCollection: link.phone_number_collection?.enabled ?? false,
+    afterCompletion: link.after_completion?.type ?? 'hosted_confirmation',
+  };
+}
+
+/**
+ * The create params that reproduce a reference link's settings on a new tier.
+ *
+ * Deliberately excludes `subscription_data`. A trial period or subscription
+ * metadata is a commercial term of the tier it was set on, not a presentation
+ * setting, and silently copying Pro's trial onto Scale would change what we
+ * sell. Tax, promotion codes, address and tax-id collection are the opposite:
+ * they must match or the tiers invoice differently.
+ */
+function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentLinkCreateParams> {
+  const params: Partial<Stripe.PaymentLinkCreateParams> = {};
+
+  if (typeof link.allow_promotion_codes === 'boolean') params.allow_promotion_codes = link.allow_promotion_codes;
+  if (link.automatic_tax) params.automatic_tax = { enabled: link.automatic_tax.enabled };
+  if (link.billing_address_collection) params.billing_address_collection = link.billing_address_collection;
+  if (link.customer_creation) params.customer_creation = link.customer_creation;
+  if (link.phone_number_collection) params.phone_number_collection = { enabled: link.phone_number_collection.enabled };
+  if (link.tax_id_collection) {
+    params.tax_id_collection = {
+      enabled: link.tax_id_collection.enabled,
+      ...(link.tax_id_collection.required ? { required: link.tax_id_collection.required } : {}),
+    };
+  }
+
+  const after = link.after_completion;
+  if (after?.type === 'redirect' && after.redirect?.url) {
+    params.after_completion = { type: 'redirect', redirect: { url: after.redirect.url } };
+  } else if (after?.type === 'hosted_confirmation' && after.hosted_confirmation?.custom_message) {
+    params.after_completion = {
+      type: 'hosted_confirmation',
+      hosted_confirmation: { custom_message: after.hosted_confirmation.custom_message },
+    };
+  }
+
+  return params;
+}
+
+/** Same checkout URL ignoring case, trailing slash and any query we append for attribution. */
+function isSameCheckoutUrl(a: string, b: string): boolean {
+  const normalise = (value: string) => {
+    try {
+      const url = new URL(value);
+      return `${url.protocol}//${url.host.toLowerCase()}${url.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      return value.trim().toLowerCase();
+    }
+  };
+  return normalise(a) === normalise(b);
+}
+
+/**
+ * The live link of a tier we already sell, to copy settings from.
+ *
+ * Matched by the URL a buyer is actually sent to (`resolvePaymentLink`), not by
+ * price: the point is to copy the settings of the link that has been taking
+ * real money, whichever Price it happens to carry. Highest configured tier
+ * first — it is the closest commercial analogue to the tier being added.
+ */
+function findReferenceLink(
+  links: Stripe.PaymentLink[],
+  target: PaidPlan,
+): { plan: PaidPlan; link: Stripe.PaymentLink } | null {
+  for (const plan of [...PAID_PLANS].reverse()) {
+    if (plan === target) continue;
+    const url = resolvePaymentLink(plan);
+    if (!url) continue;
+    const link = links.find((candidate) => candidate.url && isSameCheckoutUrl(candidate.url, url));
+    if (link) return { plan, link };
+  }
+  return null;
+}
+
+/** Which settings differ between a link and the tier it should match, in words an operator can act on. */
+function settingsDrift(actual: LinkSettings, reference: LinkSettings, referencePlan: PaidPlan): string[] {
+  return (Object.keys(reference) as (keyof LinkSettings)[])
+    .filter((key) => actual[key] !== reference[key])
+    .map(
+      (key) =>
+        `${key} is ${JSON.stringify(actual[key])} here and ${JSON.stringify(reference[key])} on ${referencePlan}.`,
+    );
+}
+
+/**
+ * `POST /admin/payment-links/:plan` — creates the Payment Link for a tier
+ * against the Price id that tier is already configured to provision.
+ *
+ * Both halves of the money path already existed for Scale and neither one
+ * reached the other: `STRIPE_PRICE_SCALE` names a live €99 Price that
+ * `getPlanFromPriceId` maps to the `scale` entitlement, and no URL anywhere
+ * pointed at it, so `GET /upgrade/scale` bounced every buyer to `/pricing/`
+ * (ATY-400). The missing artifact was one Payment Link.
+ *
+ * Creating it by hand in the dashboard has exactly one way to go wrong, and it
+ * is the expensive one: Stripe's flow offers to make a *new* price inline, and a
+ * second €99/mo price charges the card and maps to no plan — the "charged card
+ * and no account" failure `src/billing/prices.ts` was written to prevent. This
+ * route cannot make that mistake. It reads `configuredPriceId(plan)` and sends
+ * that id; there is no field through which a different price could arrive.
+ *
+ * Idempotent in the way that matters. Stripe has no unique constraint on
+ * Payment Links, so a retry would happily make a second one and leave two live
+ * URLs for the same tier. The route therefore looks for an existing active link
+ * on the same price first and returns it with `created: false`; the
+ * `Idempotency-Key` on the create call only covers Stripe's own 24h retry
+ * window, which is the narrower problem.
+ *
+ * The second way to get this wrong is quieter and this route closes it too: a
+ * link created from Stripe's defaults collects no VAT, no tax id and no billing
+ * address, so a €99/mo EUR subscription would invoice differently from the
+ * hand-made `starter` and `pro` links even though the amount matches. The new
+ * link therefore copies its tax, promotion-code, address and after-completion
+ * settings from the highest tier we already sell, and the response names where
+ * they came from. When a link already exists, the same comparison runs the
+ * other way and any difference comes back in `warnings`.
+ *
+ * Deliberately *not* a deploy: the response hands back the URL and the env var
+ * to put it in. Charging stays one reversible config value
+ * (`STRIPE_PAYMENT_LINK_SCALE`), so turning a tier off is `fly secrets unset`
+ * rather than a rollback.
+ */
+adminRoute.post('/admin/payment-links/:plan', async (c) => {
+  // Mutates live Stripe. Same credential as the other write route here.
+  const denied = requireAdminBearer(c, ['ADMIN_CRON_SECRET']);
+  if (denied) return denied;
+
+  const plan = c.req.param('plan').toLowerCase();
+  if (!isPaidPlan(plan)) {
+    return c.json({ error: 'unknown_plan', message: `No paid tier named "${plan}".` }, 400);
+  }
+
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+  if (!stripeSecretKey) {
+    return c.json({ error: 'server_error', message: 'Stripe is not configured.' }, 500);
+  }
+
+  const spec = PAID_PLAN_SPECS[plan];
+  const priceId = configuredPriceId(plan);
+  if (!priceId) {
+    // Refusing here is the whole point: creating a link without a configured
+    // price id is how you end up charging for an entitlement nothing grants.
+    return c.json(
+      {
+        error: 'price_not_configured',
+        message: `${spec.envVar} is not set, so there is no Price to point a Payment Link at.`,
+      },
+      409,
+    );
+  }
+
+  const stripe = new Stripe(stripeSecretKey);
+
+  try {
+    const existing = await stripe.paymentLinks.list({ active: true, limit: 100, expand: ['data.line_items'] });
+
+    // Matched by URL, so this costs no extra round trip and no line-item read.
+    const reference = findReferenceLink(existing.data, plan);
+    const referenceSettings = reference ? readLinkSettings(reference.link) : null;
+
+    for (const link of existing.data) {
+      const priceIds = await paymentLinkPriceIds(stripe, link);
+      if (priceIds.includes(priceId)) {
+        // Already bought-from; nothing to create. Still report how its settings
+        // compare, because an existing link is exactly where drift hides.
+        const settings = readLinkSettings(link);
+        return c.json({
+          plan,
+          priceId,
+          envVar: PAYMENT_LINK_ENV_KEYS[plan],
+          paymentLinkId: link.id,
+          url: link.url,
+          created: false,
+          settings,
+          settingsMirroredFrom: null,
+          warnings:
+            reference && referenceSettings
+              ? settingsDrift(settings, referenceSettings, reference.plan)
+              : [`No live Payment Link for another tier was found, so these settings were not compared to anything.`],
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
+
+    const link = await stripe.paymentLinks.create(
+      { ...(reference ? settingsCreateParams(reference.link) : {}), line_items: [{ price: priceId, quantity: 1 }] },
+      // Scoped to the price *and* the reference link, not just the plan.
+      // Repointing a tier at a new Price must be allowed to create a new link,
+      // and Stripe rejects a reused key whose params changed — which is exactly
+      // what happens when a reference link appears between two calls.
+      {
+        idempotencyKey: `og-engine:payment-link:${plan}:${priceId}${reference ? `:${reference.link.id}` : ''}`,
+      },
+    );
+
+    return c.json(
+      {
+        plan,
+        priceId,
+        envVar: PAYMENT_LINK_ENV_KEYS[plan],
+        paymentLinkId: link.id,
+        url: link.url,
+        created: true,
+        settings: readLinkSettings(link),
+        settingsMirroredFrom: reference ? { plan: reference.plan, paymentLinkId: reference.link.id } : null,
+        warnings: reference
+          ? []
+          : [
+              'No live Payment Link for another tier was found to copy settings from, so Stripe defaults were used: no automatic tax, no tax id, no promotion codes. Check that against how the other tiers sell before publishing this URL.',
+            ],
+        timestamp: new Date().toISOString(),
+      },
+      201,
+    );
+  } catch (err) {
+    // Same disclosure rule as the price check above: echo Stripe's code or
+    // type, never its message — the authentication error quotes the key back.
+    const stripeErr = err instanceof Stripe.errors.StripeError ? err : null;
+    console.error(
+      `[admin] could not create the ${plan} Payment Link for price ${priceId} ` +
+        `(${stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed'}).`,
+    );
+    return c.json(
+      {
+        error: 'stripe_error',
+        message: `Stripe refused the request (${stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed'}).`,
+      },
+      502,
+    );
+  }
 });
 
 // Read-only tail of unhandled exceptions (ATY-128).
