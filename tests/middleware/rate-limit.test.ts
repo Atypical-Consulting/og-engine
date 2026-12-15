@@ -186,3 +186,85 @@ describe('rateLimit bucket key', () => {
     expect(second.status).toBe(200);
   });
 });
+
+/**
+ * ATY-406. #114 (namespace prefix) and #173 (attested key) rewrite the same key
+ * computation, and each PR's own suite passes on the other's regression:
+ *
+ *  - Drop the namespace while keying on the attested address and #173's tests
+ *    still pass — they assert bucket isolation within a single limiter.
+ *  - Drop the attestation while keying with the namespace and #114's tests
+ *    still pass — they assert namespace isolation on the old forwarded key.
+ *
+ * This asserts both halves at once, in the production configuration, on the
+ * real mount shape from src/index.ts. It fails if either half regresses:
+ * dropping the namespace makes the /validate read 98 instead of 99 and carries
+ * the hour-long reset; dropping the attestation gives the forged
+ * X-Forwarded-For its own fresh auth bucket reading 19 instead of 18; and
+ * collapsing the key to a constant (the `unattested` fail-closed path reaching
+ * attested traffic) makes the second caller read 18 instead of 19.
+ */
+describe('attested key and namespace prefix together (ATY-406)', () => {
+  const ORIGINAL_NODE_ENV = process.env.NODE_ENV;
+
+  afterEach(() => {
+    if (ORIGINAL_NODE_ENV === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = ORIGINAL_NODE_ENV;
+    resetUnattestedWarning();
+  });
+
+  // Same namespaces, windows and maxima as the real mounts in src/index.ts.
+  function mountedApp() {
+    const app = new Hono();
+    app.use('/validate', rateLimit({ windowMs: 60_000, max: 100, namespace: 'public' }));
+    app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20, namespace: 'auth' }));
+    app.all('/validate', (c) => c.text('ok'));
+    app.all('/auth/register', (c) => c.text('ok'));
+
+    return (path: string, headers: Record<string, string>) => app.request(path, { headers });
+  }
+
+  it('keys the signup cap on the attested address and keeps /validate out of its window', async () => {
+    process.env.NODE_ENV = 'production';
+    const call = mountedApp();
+    const attested = { 'fly-client-ip': '192.0.2.70' };
+
+    const authFirst = await call('/auth/register', attested);
+    expect(authFirst.headers.get('X-RateLimit-Limit')).toBe('20');
+    expect(authFirst.headers.get('X-RateLimit-Remaining')).toBe('19');
+    const authReset = Number(authFirst.headers.get('X-RateLimit-Reset'));
+    expect(authReset * 1000 - Date.now()).toBeGreaterThan(3_000_000);
+
+    // Namespace half — a free /validate call from the same real caller neither
+    // decrements the signup budget nor re-windows it down to 60 seconds.
+    const validate = await call('/validate', attested);
+    expect(validate.headers.get('X-RateLimit-Limit')).toBe('100');
+    expect(validate.headers.get('X-RateLimit-Remaining')).toBe('99');
+    expect(Number(validate.headers.get('X-RateLimit-Reset')) * 1000 - Date.now()).toBeLessThan(61_000);
+
+    // Attested half — a forged X-Forwarded-For next to the attested header does
+    // not mint a second signup bucket; the counter continues and the hour-long
+    // window is the same window, not a new one.
+    const authSpoofed = await call('/auth/register', { ...attested, 'x-forwarded-for': '203.0.113.70' });
+    expect(authSpoofed.headers.get('X-RateLimit-Remaining')).toBe('18');
+    expect(Number(authSpoofed.headers.get('X-RateLimit-Reset'))).toBe(authReset);
+
+    // ...and the key is still the caller's own address, not one shared bucket:
+    // a genuinely different attested caller gets their own signup budget.
+    const otherCaller = await call('/auth/register', { 'fly-client-ip': '192.0.2.71' });
+    expect(otherCaller.headers.get('X-RateLimit-Remaining')).toBe('19');
+  });
+
+  it('an exhausted signup cap does not spend the attested caller’s render budget', async () => {
+    process.env.NODE_ENV = 'production';
+    const call = mountedApp();
+    const attested = { 'fly-client-ip': '192.0.2.72' };
+
+    for (let i = 0; i < 20; i++) await call('/auth/register', attested);
+    expect((await call('/auth/register', attested)).status).toBe(429);
+
+    const validate = await call('/validate', attested);
+    expect(validate.status).toBe(200);
+    expect(validate.headers.get('X-RateLimit-Remaining')).toBe('99');
+  });
+});
