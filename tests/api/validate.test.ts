@@ -81,6 +81,20 @@ describe('POST /validate', () => {
     expect(res.status).toBe(400);
   });
 
+  // There is no `invalid_font` code: an unsupported font fails the schema
+  // refine like any other field, so the caller gets `invalid_request` and has
+  // to read `details.fields` to learn it was the font. The published error
+  // table claimed `invalid_font` until ATY-91 corrected it, and this branch
+  // reverted that correction by editing the row above it. Pin the real shape
+  // so the docs row stays answerable to the server.
+  it('reports an unsupported font as invalid_request with the field path', async () => {
+    const res = await post({ format: 'og', title: 'Hello', font: 'Comic Sans' });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toBe('invalid_request');
+    expect(body.details.fields.map((f: { field: string }) => f.field)).toContain('font');
+  });
+
   it('accepts custom maxTitleLines', async () => {
     const res = await post({
       format: 'og',
