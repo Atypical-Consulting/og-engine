@@ -65,7 +65,7 @@ CJK text doesn't use spaces between words. Line breaking follows specific rules:
 - **Cannot break** after opening punctuation like `(`, `「`
 - **Mixed text** (CJK + Latin) requires break opportunities at script boundaries
 
-Three CJK faces are pre-loaded: **Noto Sans JP** (Japanese), **Noto Sans SC** (Simplified Chinese) and **Noto Sans KR** (Korean). Pick the one that matches your content — Han glyphs differ in shape between the Japanese, Chinese and Korean regional forms, and each face draws its own.
+Three CJK faces are pre-loaded: **Noto Sans JP** (Japanese), **Noto Sans SC** (Simplified Chinese) and **Noto Sans KR** (Korean). Pick the one that matches your content — Han glyphs differ in shape between the Japanese, Chinese and Korean regional forms, and each face draws its own. Pre-loaded is not automatic, though: the engine draws with the single family named in `style.font` and does not fall back to another family when that one has no glyph for a character. `style.font` defaults to **Outfit**, which is Latin-only, so a request that leaves it alone comes back with every CJK character drawn as an empty box (`▯`) — ask for the face by name.
 
 ### Example
 
@@ -93,7 +93,7 @@ Both of those are handled below OG Engine, not by it. The codebase contains no i
 
 What OG Engine *does* own is line breaking and width measurement, in [`src/engine/line-break.ts`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/line-break.ts). Arabic is space-delimited, so it takes the same whitespace path as Latin.
 
-OG Engine ships with **Noto Sans Arabic** pre-loaded.
+OG Engine ships with **Noto Sans Arabic** pre-loaded. As with the CJK faces, you have to name it: set `"font": "Noto Sans Arabic"` in `style`, or the Arabic draws as empty boxes in the Latin-only default. The API name is `Noto Sans Arabic` — `Noto Sans AR` is rejected with a `400`.
 
 ### Example
 
