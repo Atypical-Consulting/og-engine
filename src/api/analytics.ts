@@ -16,6 +16,7 @@ import {
   getPageFunnel,
   getPageTraffic,
   getPlanGateRejections,
+  getUpgradeClicks,
   NETWORK_ATTRIBUTION_WINDOW_MINUTES,
   SESSION_TIMEOUT_MINUTES,
 } from '../db/analytics';
@@ -63,7 +64,15 @@ analyticsRoute.get('/admin/analytics/pages', (c) => {
   });
 });
 
-/** Question 2 — sessions → signups per page, plus attribution confidence. */
+/**
+ * Question 2 — sessions → signups per page, plus attribution confidence.
+ *
+ * `upgradeClicks` closes the one step this funnel used to skip (ATY-497): the
+ * free→paid multiplier. Read `bouncedNoLink` first — it is zero on a healthy
+ * funnel, and any other value means buyers for that plan are being returned to
+ * the pricing page because its Payment Link is unset. Counts only; no visitor
+ * hash, no user id and no Payment Link or `price_` id is returned.
+ */
 analyticsRoute.get('/admin/analytics/funnel', (c) => {
   const denied = denyUnlessAdmin(c);
   if (denied) return denied;
@@ -75,6 +84,7 @@ analyticsRoute.get('/admin/analytics/funnel', (c) => {
     networkAttributionWindowMinutes: NETWORK_ATTRIBUTION_WINDOW_MINUTES,
     totals: getFunnelTotals(days),
     rows: getPageFunnel(days),
+    upgradeClicks: getUpgradeClicks(days),
   });
 });
 

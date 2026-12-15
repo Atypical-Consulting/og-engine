@@ -1,13 +1,33 @@
 import type { Context } from 'hono';
 import { Hono } from 'hono';
+import {
+  classifySource,
+  identifyVisitor,
+  isAutomatedClient,
+  isPrefetch,
+  normalisePath,
+  referrerHost,
+} from '../analytics/identity';
 import { getCookie } from '../auth/middleware';
+import { getDailySalt, recordUpgradeClick, type UpgradeClickOutcome } from '../db/analytics';
 import { findSessionByToken, findUserById } from '../db/index';
+import { analyticsEnabled } from '../middleware/analytics';
 import { buildCheckoutUrl, type CheckoutIdentity, isUpgradePlan, resolvePaymentLink } from '../utils/checkout-link';
 
 export const upgradeRoute = new Hono();
 
 /** Where every unbuyable `/upgrade/...` lands. Trailing slash matches the Astro build. */
 const PRICING_PAGE = '/pricing/';
+
+/**
+ * Shape an unknown plan segment has to match before it is stored.
+ *
+ * `:plan` is arbitrary caller input on a public URL, so an unknown value is
+ * recorded only when it looks like a slug someone typo'd into a CTA. Anything
+ * else is collapsed to `other` rather than stuffing free text — potentially
+ * carrying PII — into an analytics table.
+ */
+const PLAN_SLUG = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 /**
  * `GET /upgrade/:plan` — the one identity-carrying hop in front of Stripe.
@@ -25,16 +45,89 @@ const PRICING_PAGE = '/pricing/';
  *    Forcing login first would add a step to the one funnel step that converts.
  *  - **Never 500 and never 404.** These URLs end up in published content, so an
  *    unknown plan or a plan with no Payment Link yet bounces to `/pricing/`.
+ *
+ * Because of that last choice the two bounce branches are indistinguishable from
+ * the outside: a lost `STRIPE_PAYMENT_LINK_SCALE` returns every €99 buyer to the
+ * marketing page with no error and no log line. That is why each branch records
+ * its own outcome before it returns (ATY-497) — the counter is the only thing
+ * that can tell a healthy funnel from a silent revenue outage.
  */
 upgradeRoute.get('/upgrade/:plan', (c) => {
   const plan = c.req.param('plan').toLowerCase();
-  if (!isUpgradePlan(plan)) return c.redirect(PRICING_PAGE, 302);
+  const user = resolveOptionalUser(c);
+
+  if (!isUpgradePlan(plan)) {
+    recordClick(c, PLAN_SLUG.test(plan) ? plan : 'other', 'bounced_unknown_plan', user);
+    return c.redirect(PRICING_PAGE, 302);
+  }
 
   const paymentLink = resolvePaymentLink(plan);
-  if (!paymentLink) return c.redirect(PRICING_PAGE, 302);
+  if (!paymentLink) {
+    recordClick(c, plan, 'bounced_no_link', user);
+    return c.redirect(PRICING_PAGE, 302);
+  }
 
-  return c.redirect(buildCheckoutUrl(paymentLink, resolveOptionalUser(c)), 302);
+  recordClick(c, plan, 'to_stripe', user);
+  return c.redirect(buildCheckoutUrl(paymentLink, user), 302);
 });
+
+/**
+ * Records one upgrade click — or deliberately records nothing.
+ *
+ * Wrapped end to end because this runs on the purchase path: a sick database, a
+ * missing salt or a schema that has not converged yet must cost us the row, never
+ * the sale. Same posture as {@link resolveOptionalUser} below.
+ *
+ * Bots and prefetches are dropped using the same helpers the page-view tracker
+ * uses. A prefetched `/upgrade/pro` is not intent, and counting it would make the
+ * free→paid rate in the weekly report noise rather than a number.
+ */
+function recordClick(c: Context, plan: string, outcome: UpgradeClickOutcome, user: CheckoutIdentity | null): void {
+  if (!analyticsEnabled()) return;
+  if (isPrefetch(c)) return;
+  if (isAutomatedClient(c.req.header('User-Agent'))) return;
+
+  try {
+    const url = new URL(c.req.url);
+    const selfHost = url.hostname.replace(/^www\./, '');
+    const referrer = c.req.header('Referer') ?? c.req.header('Referrer');
+    const refHost = referrerHost(referrer);
+    const utmSource = url.searchParams.get('utm_source');
+
+    recordUpgradeClick({
+      plan,
+      outcome,
+      userId: user?.id ?? null,
+      visitorHash: identifyVisitor(c, getDailySalt()).visitorHash,
+      source: classifySource({ referrerHost: refHost, utmSource, selfHost }),
+      referrerHost: refHost,
+      // Which of the nine priced CTAs fired.
+      referrerPath: sameOriginPath(referrer, refHost, selfHost),
+    });
+  } catch (err) {
+    console.error('[upgrade] failed to record the click — the redirect still stands', err);
+  }
+}
+
+/**
+ * The CTA surface: the normalised path of the referring page, but only when that
+ * page is ours.
+ *
+ * Attribution is the whole point of the row — `/`, `/pricing/` and
+ * `/dashboard/billing` are three different surfaces carrying the same priced
+ * CTAs, and the host alone cannot tell them apart. A third-party referrer
+ * contributes its host (already recorded) and nothing more: we do not store
+ * someone else's URL, and `normalisePath` drops the query string either way.
+ */
+function sameOriginPath(referrer: string | undefined, refHost: string | null, selfHost: string): string | null {
+  if (!referrer || refHost === null) return null;
+  if (refHost !== selfHost && !refHost.endsWith(`.${selfHost}`)) return null;
+  try {
+    return normalisePath(new URL(referrer).pathname);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Resolves `oge_session` to a user, or `null` for an anonymous visitor.
