@@ -92,7 +92,19 @@ jobs:
   publish-sdk:
     name: Publish SDK to GitHub Packages
     runs-on: ubuntu-latest
-    needs: check
+    # `docs` is in `needs` even though this job never touches `docs/`, because
+    # `npm publish` cannot be walked back the way a deploy can (ATY-319). A merge
+    # to `dev` with a red docs build used to publish a version permanently while
+    # the deploy that was meant to accompany it died in the Dockerfile's docs
+    # stage. Gate both on the same green set so the pair ships or neither does.
+    # `scan` is deliberately NOT here, for two independent reasons. Its table
+    # step carries `continue-on-error: true`, so it is advisory by design and
+    # would add latency rather than a gate. And its SARIF generate/upload steps
+    # are `if: always()` third-party actions with no `continue-on-error`, so
+    # putting `scan` in `needs` would let a `github/codeql-action/upload-sarif`
+    # outage block a production deploy. The "obvious" completion of this set is
+    # worse than the gap it closes.
+    needs: [check, docs]
     if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
     permissions:
       contents: read
@@ -161,7 +173,34 @@ jobs:
   publish-image:
     name: Build image (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    needs: check
+    # `docs` is in `needs` to fail early and to keep every publish/deploy job
+    # in the file on one rule — NOT because it prevents a bad publish (ATY-319).
+    # This
+    # job cannot ship a red docs build: `docs/site/package.json` defines `build`
+    # as `astro build && bun run check:claims`, the Dockerfile's docs stage runs
+    # that same `bun run build`, and `docker/build-push-action` pushes only after
+    # a successful build. So a broken Astro build or a failed benchmark-claim
+    # guard already fails this job at its own build step and `:latest` is never
+    # repointed. Gating on `docs` moves that verdict onto the PR instead of into
+    # a publish log, and keeps this job from being the one exception in the file.
+    # Unlike `publish-sdk`, nothing here is irreversible — do not copy that
+    # reasoning onto this job.
+    #
+    # Do NOT change this to `needs: deploy`. `needs: deploy` is only safe on a
+    # job whose `if:` is identical to `deploy`'s. `publish-sdk` qualifies (same
+    # `dev && push` expression); this job does not, because it also fires on
+    # `refs/tags/v*`, where `deploy` is skipped — and in GitHub Actions a
+    # skipped dependency skips its dependents. That would silently kill the
+    # tag-derived `type=semver` publish this job was built for (ATY-323).
+    # `[check, docs]` is safe on a tag push because `docs` carries no `if:` and
+    # runs on tag pushes too. `scan` is deliberately absent here for the same
+    # reason it is absent from `publish-sdk` and `deploy`.
+    #
+    # `publish-image-index` needs no key of its own: it is `needs: publish-image`,
+    # and a skipped or failed dependency skips its dependents, so it inherits
+    # this gate transitively (ATY-346 landed it after this change was approved).
+    # Adding `docs` there as well would be redundant, not safer.
+    needs: [check, docs]
     # Pushes to `dev` (what this repo releases from — see `deploy`) and `v*`
     # tags. Never on pull_request: a fork PR's GITHUB_TOKEN cannot write
     # packages, and a PR head is not something anyone should be able to publish
@@ -412,7 +451,13 @@ jobs:
   deploy:
     name: Deploy to Fly.io
     runs-on: ubuntu-latest
-    needs: check
+    # `docs` is in `needs` because the Dockerfile builds the Astro site inside
+    # the image and the runner stage copies its `dist`, so a broken docs build
+    # fails `flyctl deploy` anyway — just 15 minutes later, in a deploy log,
+    # behind a `dev` head that is already merged (ATY-319). Failing on the PR is
+    # the same verdict, earlier and in the right place. `scan` is deliberately
+    # NOT here; see the note on publish-sdk.
+    needs: [check, docs]
     if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
 
     steps:
