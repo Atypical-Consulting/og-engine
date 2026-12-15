@@ -1,5 +1,11 @@
 # OG Engine Documentation Site — Implementation Plan
 
+> **Superseded in part (2026-12-14, ATY-188).** This dated record states WebP output as Starter+ —
+> here as an instruction to the writer of `generating-images.mdx`. That is no longer true: `png`,
+> `webp` and `pdf` are free on every plan, including Free, and each costs exactly one render. The
+> record is preserved as written — see `docs/analysis/DECISIONS.md` for the current decision and
+> `tests/api/render-output-formats.test.ts` for the guard.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build a complete Starlight documentation site with interactive Canvas playground, all content pages, OpenAPI spec, and custom dark theme — before any API code is written.

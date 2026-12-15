@@ -6,7 +6,7 @@ import { FONTS, loadGoogleFont } from './engine/fonts';
 const EXAMPLES = [
   { title: 'Launching Our New API Platform', description: 'Build integrations faster with real-time webhooks and SDKs for every language.', gradient: 0, accent: 0, layout: 'left' as const },
   { title: 'Design Systems at Scale', description: 'How we ship consistent UI to 200 micro-frontends.', gradient: 1, accent: 1, layout: 'center' as const },
-  { title: 'OG Images in ~22ms, No Browser', description: '6x faster than warm Puppeteer, 30x faster than cold-start Chrome.', gradient: 4, accent: 2, layout: 'left' as const },
+  { title: 'OG Images in ~22ms, No Browser', description: '6x faster than warm Puppeteer, 30x vs a relaunched Chrome.', gradient: 4, accent: 2, layout: 'left' as const },
 ];
 
 export default function OutputGallery() {

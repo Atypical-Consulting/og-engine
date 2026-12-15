@@ -96,7 +96,8 @@ export interface RenderMeta {
 }
 
 export interface ValidateRequest {
-  format: ImageFormat;
+  /** Optional — the server defaults to `og` when omitted. */
+  format?: ImageFormat;
   title: string;
   description?: string;
   font?: string;
@@ -109,6 +110,8 @@ export interface ValidateRequest {
 
 export interface ValidateResult {
   fits: boolean;
+  /** The format the measurement was taken against, including the `og` default. */
+  format: ImageFormat;
   title: { lines: number; maxLines: number; overflow: boolean };
   description: { lines: number; maxLines: number; overflow: boolean };
   computeTimeMs: number;

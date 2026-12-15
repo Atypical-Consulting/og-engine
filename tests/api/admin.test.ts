@@ -488,3 +488,43 @@ describe('admin token scoping', () => {
     expect((await postReset(app, STATS_TOKEN)).status).toBe(500);
   });
 });
+
+// ATY-271: an unset ADMIN_CRON_SECRET makes every reset-free-quotas run answer
+// 500, which is indistinguishable from any other failure to the GitHub Action.
+// It is knowable at boot, so it is said at boot.
+describe('reportAdminCronConfig', () => {
+  it('logs an actionable error when the cron secret is unset', async () => {
+    delete process.env.ADMIN_CRON_SECRET;
+    const { reportAdminCronConfig } = await import('../../src/api/admin');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(reportAdminCronConfig()).toBe(true);
+    expect(error).toHaveBeenCalledTimes(1);
+    const message = error.mock.calls[0]?.[0] as string;
+    expect(message).toContain('ADMIN_CRON_SECRET is not set');
+    expect(message).toContain('fly secrets set ADMIN_CRON_SECRET');
+
+    error.mockRestore();
+  });
+
+  it('treats a blank secret as unset', async () => {
+    process.env.ADMIN_CRON_SECRET = '   ';
+    const { reportAdminCronConfig } = await import('../../src/api/admin');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(reportAdminCronConfig()).toBe(true);
+
+    error.mockRestore();
+  });
+
+  it('stays quiet when the secret is configured', async () => {
+    process.env.ADMIN_CRON_SECRET = 'test_admin_secret';
+    const { reportAdminCronConfig } = await import('../../src/api/admin');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(reportAdminCronConfig()).toBe(false);
+    expect(error).not.toHaveBeenCalled();
+
+    error.mockRestore();
+  });
+});
