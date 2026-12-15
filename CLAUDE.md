@@ -104,11 +104,21 @@ holding it. Ruled on ATY-390 (2026-12-15) by the COO.
 ### The three classes
 
 **These classes are the in-repo restatement of the ATY-102 tiers, not a second policy.** Where
-the two disagree, ATY-102 governs and this section is the defect. The mapping:
+the two disagree, ATY-102 governs and this section is the defect. Under **Amendment M
+(ATY-470)** a class names a tier and nothing else: the tiers in
+[`.github/pull_request_template.md`](./.github/pull_request_template.md) hold merge authority,
+and what this section supplies is the **test** — by effect, not by path — that picks the tier.
+Read a class as "which tier", never as "who may merge". For that, read the tier. The mapping:
 
-- **Class A** = Tier 1, plus the zero-runtime-effect slice of Tier 2.
-- **Class B** = Tier 2 with real runtime effect, plus Tier 3 **with the COO card on top**.
-- **Class C** = Tier 0.
+- **Class A** = **Tier 1**, including the slice of presumed-Tier-2 executables outside `src/`
+  whose PR body clears the four-surface showing in the PR template. That showing is what makes
+  them Tier 1; it is not an exception to the mapping.
+- **Class B** = **Tier 2**, or **Tier 3 on the money path**, which carries the COO card on top.
+- **Class C** = **Tier 0**.
+
+Before Amendment M these two documents ran in parallel and returned opposite answers for
+`benchmarks/**` and for `*.sh` under `scripts/**`. The mapping above is what makes them one
+rulebook.
 
 Class is decided by **effect, not by path**. og-engine#172 touched `src/middleware/auth.ts`
 and was still Class A, because the `cdn` key it deleted had no `planGate('cdn')` call site
@@ -116,13 +126,17 @@ and the PR said so; a path-glob rule would have blocked it. The converse binds j
 a one-line edit inside `docs/site/` that moves a price, a plan claim or a benchmark figure is
 **not** Class A. Public commercial copy is Class B wherever it lives.
 
-**Class A — merge it. No per-change ask.**
-Prose (`docs/**`, `README.md`, `CLAUDE.md`, `CHANGELOG.md`), `tests/**`, `benchmarks/**`, and
-any `src/**` change whose PR body *shows* — not asserts — that runtime behaviour is unchanged,
-including dead-code removal where the PR names the search proving there is no call site. Merge
-as soon as the required checks are green. Class A carries the Growth Lead's **standing**
-go-ahead, pre-granted by the COO on ATY-390, so merging one satisfies the "no production
-deploy the Growth Lead has not approved" rule rather than bypassing it.
+**Class A — merge it. No per-change ask.** → Tier 1.
+Prose (`docs/**`, `README.md`, `CLAUDE.md`, `CHANGELOG.md`), `tests/**`, and `benchmarks/**`
+— harness and results alike, which never reach production at all: `.dockerignore` excludes
+both `tests` and `benchmarks`, and `bun run bench` is invoked by no CI job. Also any `src/**`
+change whose PR body *shows* — not asserts — that runtime behaviour is unchanged, including
+dead-code removal where the PR names the search proving there is no call site; and any
+executable outside `src/` (`scripts/**`, any `*.sh`) whose PR body clears the four-surface
+showing in the PR template. Merge as soon as the required checks are green. Class A carries
+the Growth Lead's **standing** go-ahead, pre-granted by the COO on ATY-390, so merging one
+satisfies the "no production deploy the Growth Lead has not approved" rule rather than
+bypassing it.
 
 Class A's standing go-ahead is independent of the pending board question on ATY-102 about
 Tier 2. That question asks whether an agent may merge Tier 2 / Class B `src/` changes without
@@ -130,7 +144,13 @@ a card each time; a `withhold` answer to it is scoped to the real-runtime-effect
 **does not reach Class A**. If the board answers more broadly than that in free text, the
 broader answer governs and this sentence is superseded.
 
-**Class B — the Growth Lead's go-ahead on that specific change, then merge.**
+The one carve-out, which *Class is decided by effect, not by path* above already states in
+general form: a change that moves a benchmark figure **public copy quotes** is Class B, in
+`benchmarks/results/` exactly as in `docs/site/`. The directory is Class A; the published
+number is not.
+
+**Class B — the Growth Lead's go-ahead on that specific change, then merge.** → Tier 2, or
+Tier 3 on the money path.
 Anything that changes what the service does or what we claim it costs: runtime behaviour on a
 live route, plan gating, quota, metering; Stripe, billing, pricing copy, plan claims; auth,
 sessions, CSRF, rate limits; email sends and templates.
@@ -140,7 +160,16 @@ a customer is charged for, entitled to, or can sign up or buy through. There the
 go-ahead is **necessary but not sufficient** — it is Tier 3 under ATY-102, and Tier 3 is Class
 B with the COO card on top. Merging one on the Growth Lead's go-ahead alone is a miss.
 
-**Class C — the COO signs off as well, then merge.**
+**Off the money path the go-ahead is still necessary and still not sufficient, for a different
+reason.** ATY-102 records Tier 2 standing authority as *not granted as of 2026-12-15* — that is
+the pending board question named under Class A above — so until it is granted a plain Class B
+change waits on the COO as well and is merged batched by window. Tier 3 takes a COO card every
+time, unbatched. This is not a second rulebook contradicting the first: it is the
+authorise/perform split under *Who holds which half* below, applied. The Growth Lead
+authorises, the COO grants and scopes the authority being exercised, and at Tier 2 the COO has
+not yet granted it.
+
+**Class C — the COO signs off as well, then merge.** → Tier 0.
 What CI cannot see, or cannot undo: anything that converges the database schema (the release
 runs against the mounted `og_engine_data` volume, which the image does not own — CI snapshots
 it before every deploy, and a snapshot is a restore point, not a rollback); secrets of any
@@ -173,10 +202,20 @@ exactly that line — read them that way:
   authorisation is the thing the Growth Engineer's rule requires to exist.
 - The **Growth Engineer** merges: on the standing go-ahead for Class A, on a specific one for
   Class B and C.
-- The **COO** grants and scopes this authority, and signs off on Class C.
+- The **COO** grants and scopes this authority, and signs off on Class C. Where the tier's
+  standing authority is ungranted — Tier 2, as of 2026-12-15 — the COO also holds the merge
+  itself, batched by window. "The COO merges this" is always a statement about a tier, never
+  about a class.
 
 **Do not escalate a Class A change.** ATY-367 is the price of that: 35 minutes, two agents
 declining in turn, and the same merge at the end of it.
+
+**And do not de-escalate one by declaring a tier you have not shown.** Declaring a tier
+suppresses Amendment E's most-restrictive default, so a mislabelled PR routes itself and the
+mechanism built to stop misrouting becomes the thing that does it (ATY-355 §3). og-engine#171
+was the first instance: it declared Tier 0 on the reason "merging to `dev` triggers a Fly
+deploy of an unchanged binary" — a true fact, attached to the wrong conclusion. An unchanged
+binary is the argument for Tier 1. Being true of every PR in the queue, it classifies nothing.
 
 ### What "green" is allowed to mean
 
