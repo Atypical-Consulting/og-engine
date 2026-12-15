@@ -40,9 +40,9 @@
  *   additionally pays image pull and kernel boot, which this says nothing about.
  */
 
-import { mkdir, readFile, rm } from 'fs/promises';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getMachineInfo, type MachineInfo } from './machine-info';
 import { SCENARIOS } from './scenarios';
 import type { StartupWorkerResult } from './startup-protocol';
@@ -133,9 +133,7 @@ async function runOne(spec: EngineSpec, iteration: number): Promise<StartupWorke
   const exitCode = await proc.exited;
   if (exitCode !== 0) {
     const stderr = await new Response(proc.stderr).text();
-    throw new Error(
-      `${spec.label} start-up probe ${iteration} exited ${exitCode}. ${spec.hint}\n${stderr.trim()}`,
-    );
+    throw new Error(`${spec.label} start-up probe ${iteration} exited ${exitCode}. ${spec.hint}\n${stderr.trim()}`);
   }
 
   const parsed = JSON.parse(await readFile(outPath, 'utf8')) as StartupWorkerResult;
@@ -271,10 +269,7 @@ export function startupNotes(results: StartupResult[]): string[] {
   return lines;
 }
 
-export async function writeStartupReport(
-  machine: MachineInfo,
-  results: StartupResult[],
-): Promise<string> {
+export async function writeStartupReport(machine: MachineInfo, results: StartupResult[]): Promise<string> {
   await mkdir(RESULTS_DIR, { recursive: true });
 
   const date = machine.timestamp.slice(0, 10);
@@ -316,7 +311,7 @@ export async function writeStartupReport(
     '## Scope — what this does not measure',
     '',
     '- **Container cold start.** This is a process on a warm machine, with a warm page cache and Chrome already on disk. A cold Fly machine additionally pays image pull and kernel boot. No figure here supports a claim about deploy-time or scale-to-zero latency.',
-    '- **The API server\'s cold start.** The worker imports the render engine, not `src/index.ts`. Production runs `bun run src/index.ts` (`Dockerfile:58`), which additionally transpiles and loads every route plus Hono, Stripe, Resend and `better-sqlite3`. The OG Engine figure here is therefore a **lower bound** on what a cold Fly machine takes to serve its first render, not an estimate of it.',
+    "- **The API server's cold start.** The worker imports the render engine, not `src/index.ts`. Production runs `bun run src/index.ts` (`Dockerfile:58`), which additionally transpiles and loads every route plus Hono, Stripe, Resend and `better-sqlite3`. The OG Engine figure here is therefore a **lower bound** on what a cold Fly machine takes to serve its first render, not an estimate of it.",
     '- **Per-request latency.** Only the first render in each process is timed. Steady-state figures come from `bun run bench`.',
     '- **CPU time.** Wall clock only. Nothing here measures CPU seconds consumed, so it cannot source a "less CPU" claim.',
     '',

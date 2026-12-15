@@ -1,10 +1,10 @@
-import { writeFile, mkdir } from 'fs/promises';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-import type { ScenarioResult } from './run';
-import type { PuppeteerResult } from './puppeteer-baseline';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { MachineInfo } from './machine-info';
-import { startupNotes, startupTable, type StartupResult } from './startup';
+import type { PuppeteerResult } from './puppeteer-baseline';
+import type { ScenarioResult } from './run';
+import { type StartupResult, startupNotes, startupTable } from './startup';
 import { formatMs } from './stats';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -92,7 +92,9 @@ export async function writeMarkdownReport(
 
   lines.push('## OG Engine Results');
   lines.push('');
-  lines.push('| Scenario | Text Measure (P50) | Canvas Draw (P50) | PNG Encode (P50) | Full Pipeline (P50) | Full Pipeline (P95) |');
+  lines.push(
+    '| Scenario | Text Measure (P50) | Canvas Draw (P50) | PNG Encode (P50) | Full Pipeline (P50) | Full Pipeline (P95) |',
+  );
   lines.push('|---|---|---|---|---|---|');
 
   for (const r of ogResults) {
