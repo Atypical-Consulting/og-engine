@@ -100,6 +100,18 @@ export function analyticsDb(): SqliteDatabase {
 
     CREATE INDEX IF NOT EXISTS idx_signup_attribution_last_page ON signup_attribution(last_page);
     CREATE INDEX IF NOT EXISTS idx_signup_attribution_created_at ON signup_attribution(created_at);
+
+    CREATE TABLE IF NOT EXISTS plan_gate_rejections (
+      id TEXT PRIMARY KEY,
+      feature TEXT NOT NULL,
+      plan TEXT NOT NULL,
+      method TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_plan_gate_rejections_created_at ON plan_gate_rejections(created_at);
+    CREATE INDEX IF NOT EXISTS idx_plan_gate_rejections_feature ON plan_gate_rejections(feature, created_at);
   `);
 
   migrated.add(d);
@@ -443,6 +455,74 @@ export function getFunnelTotals(days: number): FunnelTotals {
     byConfidence,
     bySource: Object.fromEntries(source.map((r) => [r.source, r.count])),
   };
+}
+
+// ─── Plan-gate rejections ────────────────────────────────────
+
+export interface PlanGateRejectionRecord {
+  id: string;
+  feature: string;
+  plan: string;
+  method: string;
+  endpoint: string;
+  created_at: string;
+}
+
+export interface RecordPlanGateRejectionInput {
+  /** FEATURE_GATES key that refused the request, e.g. `custom_templates`. */
+  feature: string;
+  /** The caller's plan at the moment of the refusal. */
+  plan: string;
+  /** HTTP method, e.g. `POST`. */
+  method: string;
+  /** Registered route path, e.g. `/templates` or `/templates/:id`. Never a raw id. */
+  endpoint: string;
+}
+
+/**
+ * Append one 402 `plan_required` refusal (ATY-252).
+ *
+ * Every row is a caller who built something the gated tier sells and tried to
+ * use it, which is the only leading indicator we have for Scale demand — no
+ * Scale checkout exists, so Scale intent is invisible everywhere else in the
+ * funnel. Plan, method and route path only: no API key, no email, no user id,
+ * no template name or contents. The route path is the *registered* one, so a
+ * `DELETE /templates/:id` never stores the id.
+ */
+export function recordPlanGateRejection(input: RecordPlanGateRejectionInput): void {
+  const d = analyticsDb();
+  d.prepare(
+    `INSERT INTO plan_gate_rejections (id, feature, plan, method, endpoint, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(crypto.randomUUID(), input.feature, input.plan, input.method, input.endpoint, nowIso());
+}
+
+export interface PlanGateRejectionRow {
+  feature: string;
+  plan: string;
+  method: string;
+  endpoint: string;
+  rejections: number;
+}
+
+/** Refusals in the window, grouped by feature, plan and endpoint. */
+export function getPlanGateRejections(days: number, feature?: string): PlanGateRejectionRow[] {
+  const d = analyticsDb();
+  const since = `-${days} days`;
+  const where = feature
+    ? `WHERE created_at >= datetime('now', ?) AND feature = ?`
+    : `WHERE created_at >= datetime('now', ?)`;
+  const params = feature ? [since, feature] : [since];
+
+  return d
+    .prepare(
+      `SELECT feature, plan, method, endpoint, COUNT(*) AS rejections
+       FROM plan_gate_rejections
+       ${where}
+       GROUP BY feature, plan, method, endpoint
+       ORDER BY rejections DESC, feature, plan`,
+    )
+    .all(...params) as PlanGateRejectionRow[];
 }
 
 // ─── Retention ───────────────────────────────────────────────

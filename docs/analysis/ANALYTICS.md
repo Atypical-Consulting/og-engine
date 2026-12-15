@@ -81,23 +81,25 @@ process on the first recorded page view).
 
 ### Via the API (what to paste into a report)
 
-Both endpoints are read-only, aggregate-only, and use the existing `ADMIN_CRON_SECRET` bearer token —
-the same one `/admin/reset-free-quotas` uses. No new secret.
+Both endpoints are read-only and aggregate-only, and take the read-only `ADMIN_STATS_TOKEN` bearer —
+the same one `GET /admin/stats` takes. `ADMIN_CRON_SECRET` is still accepted so existing callers keep
+working, but hand out the stats token instead: it cannot reach the destructive
+`/admin/reset-free-quotas`. No new secret.
 
 ```bash
 # Question 1 — per-page traffic with source/referrer broken out
-curl -s -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/pages?days=30" | jq
 
 # Question 2 — sessions → signups per page, plus attribution confidence
-curl -s -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/funnel?days=30" | jq
 ```
 
 A compact table from the funnel endpoint:
 
 ```bash
-curl -s -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+curl -s -H "Authorization: Bearer $ADMIN_STATS_TOKEN" \
   "https://og-engine.com/admin/analytics/funnel?days=30" \
   | jq -r '["PAGE","SESSIONS","SIGNUPS","CONV%"], (.rows[] | [.path, .sessions, .signups, .conversionRate]) | @tsv' \
   | column -t
@@ -141,10 +143,56 @@ WHERE created_at >= datetime('now', '-30 days')
 GROUP BY confidence;
 ```
 
+## Plan-gate refusals (`plan_gate_rejections`)
+
+Every `402 plan_required` is appended to `plan_gate_rejections` by `planRequiredResponse()`
+(`src/middleware/auth.ts`), which is the single refusal body shared by `planGate` and the `custom:`
+branch of `/render` (ATY-252).
+
+This is the only demand signal the paid tiers have above the quota ladder. A 402 on
+`custom_templates` is a caller who built a custom template and tried to use it — i.e. a
+self-identified Scale prospect — and no Scale checkout exists yet, so that intent is invisible
+everywhere else in the funnel.
+
+| Column | Value |
+|---|---|
+| `feature` | the `FEATURE_GATES` key that refused, e.g. `custom_templates`, `batch`, `cdn` |
+| `plan` | the caller's plan at the moment of refusal |
+| `method` | HTTP method |
+| `endpoint` | the **registered** route path, e.g. `/templates` or `/templates/:id` |
+
+No API key, no email, no user id, no template name or contents — plan and route only, so a
+`DELETE /templates/:id` never stores the id. The write is best-effort and wrapped: a logging failure
+must never turn a 402 into a 500. It is deliberately **not** behind `ANALYTICS_ENABLED`, which governs
+docs page-view tracking (visitor hashes); this table holds no visitor data and is billing signal.
+
+```sql
+-- custom_templates 402s in the last 7 days, grouped by plan
+SELECT plan, COUNT(*) AS rejections
+FROM plan_gate_rejections
+WHERE feature = 'custom_templates'
+  AND created_at >= datetime('now', '-7 days')
+GROUP BY plan
+ORDER BY rejections DESC;
+
+-- Same window, broken out by the endpoint they hit
+SELECT plan, method, endpoint, COUNT(*) AS rejections
+FROM plan_gate_rejections
+WHERE feature = 'custom_templates'
+  AND created_at >= datetime('now', '-7 days')
+GROUP BY plan, method, endpoint
+ORDER BY rejections DESC;
+```
+
+`getPlanGateRejections(days, feature?)` (`src/db/analytics.ts`) returns the second query's rows.
+Unlike `page_views`, these rows are **not** covered by `purgeOldAnalytics` — they carry no identity,
+and the series is the only history of paid-tier demand we have.
+
 ## Event schema — do not rename these
 
 `source` values: `direct`, `organic_search`, `ai_assistant`, `social`, `referral`, `campaign`.
 `confidence` values: `explicit`, `visitor`, `network`, `none`.
+`plan_gate_rejections.feature` values: the `FEATURE_GATES` keys in `src/middleware/auth.ts`.
 
 Renaming any of them silently destroys the historical funnel. Add a value rather than repurposing one.
 

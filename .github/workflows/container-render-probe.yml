@@ -1,0 +1,253 @@
+name: Container render probe
+
+# Renders inside the actual production image and proves the glyphs a card needs
+# are really there.
+#
+# This exists because a render on a developer's macOS host proves nothing about
+# production. @napi-rs/canvas on macOS silently borrows Apple Color Emoji from
+# the OS font stack: measured on 2026-12-14, `📅` drew identical ink with ZERO
+# covering font files in fonts/. The runtime image is `oven/bun:1` (Debian) with
+# no system fonts at all, so the only honest answer comes from inside the
+# container — which is the exact trap ATY-232 was made of.
+#
+# The build is the full multi-stage image (deps + Astro docs + 53 font
+# families), so this is NOT on every PR — only on the ones that can actually
+# break glyph resolution: the fonts themselves, the font/render code, the
+# download script, or the Dockerfile. CI's `scan` job already builds the image
+# for Trivy on every PR, so nothing else is lost by narrowing this.
+#
+# Also dispatchable by hand, for probing an arbitrary ref or re-checking a
+# deployed tag.
+
+on:
+  pull_request:
+    paths:
+      - 'fonts/**'
+      - 'src/engine/font*.ts'
+      - 'src/engine/renderer.ts'
+      - 'src/engine/templates/**'
+      - 'scripts/download-fonts.ts'
+      - 'scripts/probe-glyph-coverage.ts'
+      - 'Dockerfile'
+      - '.github/workflows/container-render-probe.yml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to probe
+        required: false
+        default: ''
+
+jobs:
+  probe:
+    name: Build image and render inside it
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Build the production image
+        run: docker build -t og-engine:probe .
+
+      - name: Record which commit and fonts are inside the image
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          echo "probed ref : ${{ inputs.ref || github.ref }}" | tee out/container-report.txt
+          echo "probed sha : $(git rev-parse HEAD)" | tee -a out/container-report.txt
+          docker run --rm og-engine:probe sh -c 'ls fonts | wc -l; du -sh fonts' \
+            | tee -a out/container-report.txt
+
+      # Glyph coverage over the font files that are actually in the image, plus
+      # a rasterization check: does the canvas put ink on the page for each
+      # codepoint, and is that ink different from a deliberately-unmapped
+      # control codepoint (i.e. a real glyph, not `▯`)? Exits non-zero if any
+      # required codepoint has no usable glyph.
+      - name: Probe glyph coverage inside the container
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/out:/out" og-engine:probe \
+            bun run scripts/probe-glyph-coverage.ts /out/container-glyph-probe.png \
+            | tee -a out/container-report.txt
+
+      # The end-to-end proof: the real HTTP service, in the real image, serving
+      # the documented `event` gallery example verbatim
+      # (docs/site/src/content/docs/templates/gallery.mdx) — the copy-paste a
+      # prospect runs first. AUTH_ENABLED=false only so the probe needs no API
+      # key; nothing about font resolution depends on it.
+      # `always()` on purpose. When the probe step above fails, the renders are
+      # the most useful thing this job can produce — they show what a customer
+      # actually gets. The job still reports failure; it just reports it with
+      # evidence attached instead of stopping at the first red step.
+      - name: Render the documented gallery examples through the running service
+        if: always()
+        run: |
+          set -euo pipefail
+          docker run -d --name og-probe -p 3000:3000 -e AUTH_ENABLED=false og-engine:probe
+
+          for attempt in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://localhost:3000/health > /dev/null 2>&1; then
+              echo "service up after ${attempt}s"
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              echo "::error::service never became healthy"
+              docker logs og-probe
+              exit 1
+            fi
+            sleep 1
+          done
+
+          curl -fsS -X POST http://localhost:3000/render \
+            -H 'Content-Type: application/json' \
+            -d '{
+              "format": "og",
+              "template": "event",
+              "title": "Frontend Conf 2026",
+              "description": "A two-day conference for product engineers.",
+              "variables": {
+                "date": "October 3–4, 2026",
+                "location": "Seattle, WA",
+                "speaker": "Jane Smith",
+                "speakerRole": "Principal Engineer, Example Inc."
+              },
+              "style": { "accent": "#3b82f6" }
+            }' --output out/container-event-gallery.png
+
+          # github-repo carries the other unproven glyph, ★ U+2605, in its stars row.
+          curl -fsS -X POST http://localhost:3000/render \
+            -H 'Content-Type: application/json' \
+            -d '{
+              "format": "og",
+              "template": "github-repo",
+              "title": "og-engine",
+              "description": "Server-side image generation at ~22ms. No browser dependencies.",
+              "variables": {
+                "owner": "atypical-consulting",
+                "stars": "4.2k",
+                "language": "TypeScript"
+              },
+              "style": { "accent": "#38ef7d" }
+            }' --output out/container-github-repo.png
+
+          # A caller-supplied emoji in the title — the surface that matters most,
+          # because it is not limited to one built-in template.
+          curl -fsS -X POST http://localhost:3000/render \
+            -H 'Content-Type: application/json' \
+            -d '{
+              "format": "og",
+              "template": "default",
+              "title": "Shipping 📅 on time 🚀",
+              "description": "Emoji in caller-supplied copy: 📍 ★ ✓ 🎉"
+            }' --output out/container-caller-emoji.png
+
+          docker logs og-probe > out/container-server.log 2>&1
+          docker rm -f og-probe
+
+          file out/*.png | tee -a out/container-report.txt
+
+      # Stitch the band of each card that carries the glyphs under test into one
+      # strip, using the image's own @napi-rs/canvas so no extra tool is
+      # trusted. Written twice on purpose: the PNG is the lossless artifact, the
+      # WebP exists only to fit inside a PR comment (65 KB cap), which is the
+      # one channel a reviewer without Actions-artifact access can read. The
+      # glyph probe tile gets the same treatment.
+      - name: Compose a compact evidence strip
+        if: always()
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/out:/out" og-engine:probe bun -e '
+            const { createCanvas, loadImage } = require("@napi-rs/canvas");
+            const { writeFileSync } = require("node:fs");
+
+            // [file, sourceY, height, caption] — the band of each card holding
+            // the codepoints this probe exists to settle.
+            const bands = [
+              ["/out/container-event-gallery.png", 380, 180, "event (gallery example): date U+1F4C5, location U+1F4CD, speaker U+2605"],
+              ["/out/container-github-repo.png",   510,  90, "github-repo (gallery example): stars U+2605"],
+              ["/out/container-caller-emoji.png",   55, 150, "default: caller-supplied emoji in title + description"],
+            ];
+
+            const W = 760, pad = 10, capH = 22;
+            const scale = W / 1200;
+            const rows = bands.map(([, , h]) => Math.round(h * scale) + capH + pad);
+            const canvas = createCanvas(W, rows.reduce((a, b) => a + b, pad));
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#11151f";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            let y = pad;
+            for (const [file, sy, h, caption] of bands) {
+              const img = await loadImage(file);
+              const dh = Math.round(h * scale);
+              ctx.fillStyle = "rgba(255,255,255,0.55)";
+              ctx.font = "12px sans-serif";
+              ctx.fillText(caption, 4, y + 14);
+              ctx.drawImage(img, 0, sy, 1200, h, 0, y + capH, W, dh);
+              y += dh + capH + pad;
+            }
+
+            writeFileSync("/out/container-evidence-strip.png", canvas.toBuffer("image/png"));
+            writeFileSync("/out/container-evidence-strip.webp", canvas.toBuffer("image/webp", 90));
+
+            // Same for the glyph tile, so both previews fit in one comment.
+            const tile = await loadImage("/out/container-glyph-probe.png");
+            const tc = createCanvas(tile.width, tile.height);
+            tc.getContext("2d").drawImage(tile, 0, 0);
+            writeFileSync("/out/container-glyph-probe.webp", tc.toBuffer("image/webp", 90));
+
+            console.log("strip:", canvas.width + "x" + canvas.height);
+          '
+          ls -l out/container-evidence-strip.* out/container-glyph-probe.*
+
+      - name: Upload rendered evidence
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: container-render-probe
+          path: out/
+          retention-days: 30
+
+      # The probe already fails the job when a required codepoint has no usable
+      # glyph, so the job status is the real verdict. This comment exists so the
+      # coverage table and the rendered bytes are readable without downloading
+      # an artifact — including by an agent that has no Actions API access.
+      - name: Report the probe result on the PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Container render probe — \`${{ job.status }}\`"
+            echo
+            echo "Built \`docker build .\` and rendered inside that image on \`ubuntu-latest\`."
+            echo "Commit: \`$(git rev-parse HEAD)\`"
+            echo
+            echo '```'
+            cat out/container-report.txt 2>/dev/null || echo "(no report produced)"
+            echo '```'
+            echo
+            echo "Lossless PNGs are in the \`container-render-probe\` artifact."
+            echo "The previews below are WebP only so they fit a PR comment."
+            echo
+            for f in out/container-glyph-probe.webp out/container-evidence-strip.webp; do
+              [ -f "$f" ] || continue
+              echo "<details><summary>$(basename "$f") — base64, $(wc -c < "$f") bytes decoded</summary>"
+              echo
+              echo '```'
+              base64 -w0 "$f"
+              echo
+              echo '```'
+              echo
+              echo "</details>"
+              echo
+            done
+          } > comment.md
+          wc -c comment.md
+          gh pr comment "$PR" --body-file comment.md

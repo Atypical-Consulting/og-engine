@@ -12,7 +12,7 @@ The `/render` endpoint is the heart of OG Engine. Send a JSON payload describing
 When your request hits the API, OG Engine follows a four-step pipeline:
 
 1. **Text measurement** — `measureLines()` in `src/engine/text-measure.ts` measures your title and description against the selected font using Canvas text metrics, and caches the result so a repeated title is measured once.
-2. **Layout** — each text block is broken into lines on whitespace, against the available width, font metrics and line height. Overflow is detected and an ellipsis is appended if the text exceeds `maxLines`. Scripts written without spaces are not broken automatically; put your own line breaks in the title.
+2. **Layout** — each text block is broken into lines against the available width, font metrics and line height. Latin text breaks on whitespace; text containing a space-free script — Han, Kana, Hangul, Thai, Lao, Khmer or Burmese — is segmented into words by `src/engine/line-break.ts` using the runtime's ICU segmenter, with kinsoku shori applied so a line never opens with closing punctuation. Hangul takes a second tier: ICU has no Korean word dictionary, so a space-free Korean run segments as a single word, and `splitWithinToken()` then breaks it between syllables — but only when that one token is wider than the whole wrap width, so text that already fits is never broken mid-word. Overflow is detected and an ellipsis is appended if the text exceeds `maxLines`.
 3. **Canvas draw** — The selected template composites the background gradient (or image), decorative elements, and each line of text onto an `@napi-rs/canvas` surface.
 4. **PNG encode** — The canvas is serialized to a binary buffer and streamed back as the HTTP response body.
 
@@ -126,9 +126,11 @@ Every successful `/render` response includes diagnostic headers alongside the im
 | `X-Title-Lines` | `2` | Number of lines the title was broken into |
 | `X-Desc-Lines` | `3` | Number of lines the description was broken into |
 | `X-Layout-Overflow` | `false` | Whether any text was truncated with ellipsis |
-| `X-RateLimit-Limit` | `500` | Your plan's monthly render limit |
-| `X-RateLimit-Remaining` | `483` | Renders remaining this month |
-| `X-RateLimit-Reset` | `1735689600` | Unix timestamp when quota resets |
+| `X-RateLimit-Limit` | `100` | Requests allowed per 60-second window, per IP |
+| `X-RateLimit-Remaining` | `97` | Requests left in the current 60-second window |
+| `X-RateLimit-Reset` | `1735689600` | Unix timestamp (seconds) when the current window rolls over |
+
+The three `X-RateLimit-*` headers track the request rate limit, not your monthly render quota — they are the same on every plan. To read quota, call [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`.
 
 You can use `X-Layout-Overflow: true` as a signal to call `/validate` with a smaller font size and retry — or simply display a warning in your UI.
 

@@ -1,0 +1,149 @@
+name: Read Stripe refusal messages
+
+# The standing instrument for diagnosing a Stripe refusal from the Payment Link
+# admin route (ATY-444, Ask 2, option (a)).
+#
+# Five live dispatches of `Create Scale Payment Link` were refused and not one
+# of them named a field. The 502 deliberately does not echo Stripe's `message`
+# — an Actions log on a public repo is a published log — and `param` is absent
+# because this class of refusal is not parameter-specific. og-engine#191 sends
+# that message to the ERROR_LOG_TOKEN-gated ring buffer instead. This job is
+# the read path for it, and without it a dispatch leaves a row nobody can read.
+#
+# Three conditions from the ATY-444 sign-off, each implemented below:
+#
+#   1. Print ONLY rows whose `path` starts with `/admin/payment-links/`.
+#      `GET /admin/errors` returns the whole ring buffer, and every other row in
+#      it arrived through `src/middleware/error-handler.ts`, which runs
+#      `redactSensitive` but NOT `maskStripeObjectIds`. Printing the buffer here
+#      would be exactly the leak #191 exists to prevent, on rows nobody
+#      reviewed. The route takes no path filter, so the filter is in `jq` — and
+#      it runs before anything reaches the log.
+#   2. Re-apply `maskStripeObjectIds` over everything printed. Defence in depth:
+#      the stored row is masked at write time only for rows the admin route
+#      wrote. The mask here is the same explicit prefix list as
+#      `src/api/admin.ts`, deliberately not a `word_word` shape rule — Stripe
+#      writes parameter names that way (`tax_id_collection`,
+#      `automatic_tax[enabled]`) and a shape rule would redact the half of the
+#      message that is the diagnosis.
+#   3. Read-only and nothing else: one GET, no dispatch inputs, ERROR_LOG_TOKEN
+#      through `env:`, no other admin route reachable from this job.
+#
+# No inputs on purpose. A job taking a path or a limit is a general read channel
+# into the ring buffer for anyone with dispatch rights on this repo; the
+# authorisation covers one filtered read.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: read-stripe-refusal
+  cancel-in-progress: false
+
+jobs:
+  read:
+    name: GET /admin/errors (payment-link rows only)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Fetch the error log tail
+        env:
+          ERROR_LOG_TOKEN: ${{ secrets.ERROR_LOG_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${ERROR_LOG_TOKEN:-}" ]; then
+            echo "::error::ERROR_LOG_TOKEN is not available to this job."
+            exit 1
+          fi
+
+          # limit is hard-coded, not an input. 100 is well inside the route's
+          # own clamp (ERROR_LOG_MAX_ROWS = 500) and far more than the handful
+          # of payment-link rows that can exist.
+          http_code=$(curl -sS -o response.json -w '%{http_code}' \
+            'https://og-engine.com/admin/errors?limit=100' \
+            -H "Authorization: Bearer $ERROR_LOG_TOKEN")
+
+          # response.json is NEVER printed. It holds the whole ring buffer,
+          # including rows written by the generic error handler.
+          echo "Status: $http_code"
+
+          if [ "$http_code" != "200" ]; then
+            echo "::error::GET /admin/errors returned $http_code. Response withheld — it is the unfiltered buffer."
+            exit 1
+          fi
+
+          echo "stored=$(jq -r '.stored' response.json) max_stored=$(jq -r '.max_stored' response.json) returned=$(jq -r '.errors | length' response.json)"
+
+      - name: Filter to the payment-link rows, mask, then print
+        run: |
+          set -euo pipefail
+
+          # Condition 1 — the filter, before anything is printed.
+          jq '[.errors[] | select(.path | startswith("/admin/payment-links/"))]' response.json > filtered.json
+
+          matched=$(jq -r 'length' filtered.json)
+          echo "payment-link rows: $matched"
+
+          # Condition 1, asserted rather than assumed, and before a byte is
+          # composed. The mask below covers everything printed, so a broken
+          # filter would leak an unreviewed row's text without tripping the id
+          # guard — which is the exact leak condition 1 exists to prevent, since
+          # those rows came through `error-handler.ts` and never saw
+          # `maskStripeObjectIds`. So the paths are checked independently.
+          outside=$(jq -r '[.[] | select((.path | startswith("/admin/payment-links/")) | not)] | length' filtered.json)
+          if [ "$outside" != "0" ]; then
+            echo "::error::$outside row(s) outside /admin/payment-links/ reached the print set. Nothing composed, nothing printed."
+            exit 1
+          fi
+
+          if [ "$matched" = "0" ]; then
+            echo "::warning::No /admin/payment-links/ row in the ring buffer. Either no refusal has been stored since og-engine#191 deployed, or the buffer has rotated past it."
+            {
+              echo "## Stripe refusals — none stored"
+              echo
+              echo "No row in the ring buffer has a \`path\` under \`/admin/payment-links/\`."
+              echo "Dispatch \`Create Scale Payment Link\` once (authorised separately) and run this job again."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Condition 2 — re-apply the admin route's mask over everything that
+          # will be printed. Same prefix list as `maskStripeObjectIds` in
+          # `src/api/admin.ts`; keep the two in step.
+          #
+          # The mask runs in `jq`, not `sed`, so it uses one regex engine that
+          # behaves identically here and on a developer machine — GNU sed's
+          # `\b` is not portable to BSD sed, which would have made this step
+          # untestable outside the runner. It is applied to the whole composed
+          # row, after interpolation, so nothing can be interpolated past it.
+          jq -r '
+            def mask: gsub("\\b(price|prod|plink|sub|cus|in|pi|seti|cs|txr)_[A-Za-z0-9]{6,}"; "[redacted-stripe-id]");
+            .[] | "### \(.created_at)\n\n| Field | Value |\n| --- | --- |\n| Method | `\(.method)` |\n| Path | `\(.path)` |\n| Status | `\(.status)` |\n| Stripe request id | `\(.request_id // "none")` |\n\n```\n\(.message)\n```\n" | mask
+          ' filtered.json > masked.md
+
+          # Belt and braces, and the structural form of ATY-402's criterion:
+          # whatever the mask did or did not catch, a Stripe object id must not
+          # reach this log. Fail before printing rather than after.
+          if grep -Eq 'price_[A-Za-z0-9]{8,}' masked.md; then
+            echo "::error::A price id survived the mask. Nothing printed. Fix the mask before running this job again."
+            exit 1
+          fi
+          if grep -Eq 'sk_(live|test)_|whsec_|oge_sk_[A-Za-z0-9]' masked.md; then
+            echo "::error::A credential-shaped token survived redaction. Nothing printed."
+            exit 1
+          fi
+
+          echo '--- payment-link refusals (masked) ---'
+          cat masked.md
+          echo '--- end ---'
+
+          {
+            echo "## Stripe refusals from \`/admin/payment-links/\`"
+            echo
+            echo "$matched row(s), filtered from the ring buffer and masked. Object ids are replaced prefix and all."
+            echo
+            cat masked.md
+          } >> "$GITHUB_STEP_SUMMARY"

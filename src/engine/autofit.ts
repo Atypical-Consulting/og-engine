@@ -1,3 +1,4 @@
+import { fontFamilyStack } from './font-catalog';
 import { getFontByName } from './fonts';
 import { FORMATS, type FormatKey } from './formats';
 import { measureLines } from './text-measure';
@@ -29,7 +30,9 @@ export function autoFitText(options: AutoFitOptions): AutoFitResult {
   if (!fmt) throw new Error(`Unknown format: ${format}`);
 
   const fontEntry = getFontByName(fontName);
-  const ff = fontEntry.family;
+  // Same stack the renderer draws with — measuring with a narrower one makes
+  // autofit size text against a glyph the render will not use.
+  const ff = fontFamilyStack(fontEntry.family);
   const s = Math.max(fmt.w, fmt.h) / 1200;
   const px = Math.round(64 * s);
   const contentWidth = fmt.w - px * 2;

@@ -12,11 +12,13 @@
 #                               which is not deliverable to real customers)
 #   ADMIN_CRON_SECRET        - Shared secret for GitHub Action cron. Gates the
 #                              destructive POST /admin/reset-free-quotas, and is
-#                              still accepted on GET /admin/stats.
-#   ADMIN_STATS_TOKEN        - Read-only bearer for GET /admin/stats only.
-#                              Hand this out instead of ADMIN_CRON_SECRET when
-#                              someone needs funnel numbers; it cannot reset
-#                              quotas or purge sessions.
+#                              still accepted on the read-only report routes.
+#   ADMIN_STATS_TOKEN        - Read-only bearer for GET /admin/stats,
+#                              GET /admin/analytics/pages and
+#                              GET /admin/analytics/funnel. Hand this out
+#                              instead of ADMIN_CRON_SECRET when someone needs
+#                              funnel numbers; it cannot reset quotas or purge
+#                              sessions.
 #   ERROR_LOG_TOKEN          - Bearer token for GET /admin/errors (read-only
 #                              tail of unhandled exceptions)
 #

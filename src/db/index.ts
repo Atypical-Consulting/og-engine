@@ -215,6 +215,24 @@ function createIndexes(d: SqliteDatabase): void {
       processed_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_stripe_events_processed_at ON stripe_events(processed_at);
+
+    -- Paid events we answered without provisioning anybody. The webhook logs
+    -- every one of these, but Fly's log retention is shorter than the window in
+    -- which a charged customer notices they got nothing, so the log alone is not
+    -- a recovery path. event_id is the primary key, so a Stripe retry of the
+    -- same delivery converges on one row instead of duplicating it.
+    -- Deliberately holds no email: the row is for replaying provisioning, and
+    -- the account address is recoverable from Stripe against the customer id.
+    CREATE TABLE IF NOT EXISTS orphaned_stripe_events (
+      event_id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      stripe_customer_id TEXT,
+      stripe_subscription_id TEXT,
+      price_id TEXT,
+      reason TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_orphaned_stripe_events_created_at ON orphaned_stripe_events(created_at DESC);
   `);
 
   // Ordering watermark for subscription-lifecycle events. Stripe does not
@@ -226,6 +244,7 @@ function createIndexes(d: SqliteDatabase): void {
   // table. To also drop the schema (SQLite >= 3.35, shipped in Bun and
   // better-sqlite3):
   //   DROP TABLE IF EXISTS stripe_events;
+  //   DROP TABLE IF EXISTS orphaned_stripe_events;
   //   ALTER TABLE users DROP COLUMN stripe_subscription_status;
   //   ALTER TABLE users DROP COLUMN stripe_event_created;
   addColumnIfMissing(d, 'users', 'stripe_subscription_status', 'TEXT');
@@ -646,6 +665,96 @@ export function findStripeEvent(id: string): StripeEventRecord | null {
   return (d.prepare('SELECT * FROM stripe_events WHERE id = ?').get(id) as StripeEventRecord) ?? null;
 }
 
+// ─── Orphaned Stripe Events ──────────────────────────────────
+
+/**
+ * Why a paid event could not be provisioned. One value per branch in
+ * `src/api/webhooks.ts` that answers Stripe without creating an entitlement, so
+ * a row says which code path to replay and not merely that something failed.
+ */
+export type OrphanedStripeEventReason =
+  | 'missing_subscription'
+  | 'missing_email'
+  | 'unknown_price_id'
+  | 'unresolved_account';
+
+export interface OrphanedStripeEventRecord {
+  event_id: string;
+  event_type: string;
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  price_id: string | null;
+  reason: OrphanedStripeEventReason;
+  created_at: string;
+}
+
+export interface OrphanedStripeEventInput {
+  eventId: string;
+  eventType: string;
+  reason: OrphanedStripeEventReason;
+  customerId?: string | null;
+  subscriptionId?: string | null;
+  priceId?: string | null;
+}
+
+/**
+ * Persist a paid event we could not provision, so it is recoverable after the
+ * logs have rolled.
+ *
+ * `INSERT OR IGNORE` on the `event_id` primary key makes this safe to call from
+ * a retried delivery: the unmapped-price branch answers non-2xx on purpose, so
+ * Stripe will re-deliver that event and reach this call again. First write wins
+ * and the row keeps the timestamp of the first failure, which is the one that
+ * matters when reconstructing what the customer experienced.
+ *
+ * Never store the customer's email. The customer id and subscription id are
+ * enough to replay provisioning against Stripe, and this table is read through
+ * an ops endpoint rather than by the account's owner.
+ *
+ * Returns `true` when this call wrote the row (i.e. first observation).
+ */
+export function recordOrphanedStripeEvent(input: OrphanedStripeEventInput): boolean {
+  if (!input.eventId) return false;
+  const d = getDb();
+  const result = d
+    .prepare(
+      `INSERT OR IGNORE INTO orphaned_stripe_events
+         (event_id, event_type, stripe_customer_id, stripe_subscription_id, price_id, reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.eventId,
+      input.eventType,
+      input.customerId ?? null,
+      input.subscriptionId ?? null,
+      input.priceId ?? null,
+      input.reason,
+      new Date().toISOString(),
+    );
+  return result.changes === 1;
+}
+
+export function findOrphanedStripeEvent(eventId: string): OrphanedStripeEventRecord | null {
+  const d = getDb();
+  return (
+    (d.prepare('SELECT * FROM orphaned_stripe_events WHERE event_id = ?').get(eventId) as OrphanedStripeEventRecord) ??
+    null
+  );
+}
+
+export function listOrphanedStripeEvents(limit = 20): OrphanedStripeEventRecord[] {
+  const d = getDb();
+  return d
+    .prepare('SELECT * FROM orphaned_stripe_events ORDER BY rowid DESC LIMIT ?')
+    .all(limit) as OrphanedStripeEventRecord[];
+}
+
+export function countOrphanedStripeEvents(): number {
+  const d = getDb();
+  const row = d.prepare('SELECT COUNT(*) AS count FROM orphaned_stripe_events').get() as { count: number };
+  return row.count;
+}
+
 /**
  * Apply a subscription-lifecycle transition, ignoring events that are older
  * than the last one already applied to this user.
@@ -784,8 +893,11 @@ export interface OutputFormatRow {
  *
  * `unattributed_renders` is the narrower, bias-carrying bucket — rows that
  * genuinely cannot tell us anything:
- *   - `empty_payload_renders`: no request body was captured (`{}`), e.g. the
- *     clone/parse in `usageTracking` failed, or the request had no JSON body.
+ *   - `empty_payload_renders`: no request body was captured (`{}`), i.e. a
+ *     handler returned 2xx without publishing a `RenderAudit` (see
+ *     `src/middleware/render-audit.ts`). That is a bug, not a normal state —
+ *     `usageTracking` writes it to stderr when it happens. Rows written before
+ *     ATY-305 are all in this bucket.
  *   - `batch_payload_renders`: `/render/batch` rows, where the format lives
  *     per item under `$.items[*].output.format`, not at the top level.
  * Both currently land in the `png` COALESCE bucket of `renders_by_output_format`,

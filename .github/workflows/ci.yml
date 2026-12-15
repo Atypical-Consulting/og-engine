@@ -3,8 +3,39 @@ name: CI
 on:
   push:
     branches: [main, dev]
+    # `v*` is here only so `publish-image` can derive a version tag from the git
+    # tag (ATY-323). Nothing else fires on a tag ref: `publish-sdk` and `deploy`
+    # both gate on `github.ref == 'refs/heads/dev'`, which a `refs/tags/v*` ref
+    # never satisfies, so tagging a release does not redeploy Fly.
+    tags: ['v*']
   pull_request:
     branches: [main, dev]
+
+# One run per ref at a time. A push to `dev` is a production deploy, and
+# fly.toml pins og-engine to a single machine (`min_machines_running = 1`)
+# mounting a single volume (`og_engine_data`) — a Fly volume attaches to one
+# machine at a time. Two merges in quick succession therefore used to run two
+# `flyctl volumes snapshots create` calls and two `flyctl deploy` calls against
+# that one machine and that one volume, with nothing serializing them (ATY-307).
+#
+# cancel-in-progress is FALSE for `push` on purpose — do not "optimize" it to
+# true. The deploy job snapshots the data volume and only then deploys, because
+# the release converges the schema on a volume the image does not own. Cancelling
+# a run that is already in that sequence lands it between the snapshot and the
+# deploy, or part-way through the image release: a restore point taken for a
+# deploy that never happened, or a half-released machine. Queueing is strictly
+# cheaper than either. The ref is in the group key, so `main` and `dev` queue
+# independently.
+#
+# Only pull_request runs are cancellable. Those refs (`refs/pull/N/merge`) never
+# satisfy the `github.ref == 'refs/heads/dev' && github.event_name == 'push'`
+# gate on deploy or publish-sdk, nor the push-only gate on publish-image (and
+# publish-image-index inherits that gate through `needs`), so a cancelled PR run
+# can only ever abort lint/type-check/test, docs and the Trivy scan — none of
+# which touch Fly or the registry.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -61,7 +92,36 @@ jobs:
   publish-sdk:
     name: Publish SDK to GitHub Packages
     runs-on: ubuntu-latest
-    needs: check
+    # `docs` is in `needs` even though this job never touches `docs/`, because
+    # `npm publish` cannot be walked back the way a deploy can (ATY-319). A merge
+    # to `dev` with a red docs build used to publish a version permanently while
+    # the deploy that was meant to accompany it died in the Dockerfile's docs
+    # stage. Gate both on the same green set so the pair ships or neither does.
+    # `scan` is deliberately NOT here, for two independent reasons. Its table
+    # step carries `continue-on-error: true`, so it is advisory by design and
+    # would add latency rather than a gate. And its SARIF generate/upload steps
+    # are `if: always()` third-party actions with no `continue-on-error`, so
+    # putting `scan` in `needs` would let a `github/codeql-action/upload-sarif`
+    # outage block a production deploy. The "obvious" completion of this set is
+    # worse than the gap it closes.
+    #
+    # `deploy` is in `needs` because gating both jobs on the same green set left
+    # them siblings, so they ran in parallel and the SDK published whether or not
+    # the deploy that was meant to accompany it survived (ATY-342). In a release
+    # pipeline the irreversible step goes last, not merely also-gated: a failed
+    # deploy is recoverable — production keeps serving the previous image — while
+    # GitHub Packages will not let a version be taken back, so the old ordering
+    # could leave `@atypical-consulting/og-engine-sdk@X` permanently advertised
+    # against an API that never shipped. This is safe here and only here: `needs:
+    # deploy` skips its dependents when `deploy` is skipped, and this job's `if:`
+    # is character-identical to `deploy`'s, so the two are always skipped or run
+    # together (see the longer note on `publish-image`, which does not qualify).
+    #
+    # The trade this accepts: a flaky `/health` or admin-token probe in `deploy`
+    # now skips the publish. That is intended. Recovery is a workflow re-run —
+    # the version-check step below calls `npm view` and skips anything already
+    # published, so re-running is idempotent.
+    needs: [check, docs, deploy]
     if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
     permissions:
       contents: read
@@ -109,6 +169,254 @@ jobs:
         run: npm publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # docs/site/src/content/docs/self-hosting/docker.mdx opens with
+  #   docker run -p 3000:3000 ghcr.io/atypical-consulting/og-engine:latest
+  # and until this job existed that image did not — an anonymous pull-scope
+  # token request to ghcr.io answered 403 DENIED, so the self-hosting guide
+  # failed on command one (ATY-323). The image name is written out in lowercase
+  # rather than `ghcr.io/${{ github.repository }}` on purpose: that expression
+  # yields the mixed-case org, and the literal here has to match the string a
+  # reader copies out of the docs.
+  # One job per architecture, each on a runner of that architecture, each
+  # pushing an untagged single-platform manifest addressed only by its digest.
+  # `publish-image-index` then stitches the two digests into one OCI index and
+  # puts the tags on that. Splitting it this way is what makes the arm64 half
+  # affordable: the Dockerfile runs `bunx node-gyp rebuild` for better-sqlite3
+  # and a full Astro build, and both of those under linux/arm64 QEMU on an
+  # amd64 runner is minutes of emulated compile, not seconds (ATY-346).
+  # `ubuntu-24.04-arm` is GitHub-hosted and free for public repositories, so
+  # the native path costs nothing extra here.
+  publish-image:
+    name: Build image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    # `docs` is in `needs` to fail early and to keep every publish/deploy job
+    # in the file on one rule — NOT because it prevents a bad publish (ATY-319).
+    # This
+    # job cannot ship a red docs build: `docs/site/package.json` defines `build`
+    # as `astro build && bun run check:claims`, the Dockerfile's docs stage runs
+    # that same `bun run build`, and `docker/build-push-action` pushes only after
+    # a successful build. So a broken Astro build or a failed benchmark-claim
+    # guard already fails this job at its own build step and `:latest` is never
+    # repointed. Gating on `docs` moves that verdict onto the PR instead of into
+    # a publish log, and keeps this job from being the one exception in the file.
+    # Unlike `publish-sdk`, nothing here is irreversible — do not copy that
+    # reasoning onto this job.
+    #
+    # Do NOT change this to `needs: deploy`. `needs: deploy` is only safe on a
+    # job whose `if:` is identical to `deploy`'s. `publish-sdk` qualifies (same
+    # `dev && push` expression); this job does not, because it also fires on
+    # `refs/tags/v*`, where `deploy` is skipped — and in GitHub Actions a
+    # skipped dependency skips its dependents. That would silently kill the
+    # tag-derived `type=semver` publish this job was built for (ATY-323).
+    # `[check, docs]` is safe on a tag push because `docs` carries no `if:` and
+    # runs on tag pushes too. `scan` is deliberately absent here for the same
+    # reason it is absent from `publish-sdk` and `deploy`.
+    #
+    # `publish-image-index` needs no key of its own: it is `needs: publish-image`,
+    # and a skipped or failed dependency skips its dependents, so it inherits
+    # this gate transitively (ATY-346 landed it after this change was approved).
+    # Adding `docs` there as well would be redundant, not safer.
+    needs: [check, docs]
+    # Pushes to `dev` (what this repo releases from — see `deploy`) and `v*`
+    # tags. Never on pull_request: a fork PR's GITHUB_TOKEN cannot write
+    # packages, and a PR head is not something anyone should be able to publish
+    # over `:latest`.
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      # Both arches must land or the index is wrong. fail-fast would cancel the
+      # surviving arch mid-push, which wastes the build without making the
+      # outcome any better — the index job is gated on `needs` either way.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Labels are baked into each per-arch image config, so metadata-action has
+      # to run here as well as in the index job. Only `labels` is consumed here —
+      # the tags belong on the index, never on a single-platform child manifest.
+      - name: Derive image labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/atypical-consulting/og-engine
+
+      # GIT_SHA is passed for the same reason the Fly deploy passes it: without
+      # it the Dockerfile's `ARG GIT_SHA=""` default wins and GET /health serves
+      # build.commit: null, so a self-hoster cannot tell which code they are
+      # running (ATY-152).
+      #
+      # `push-by-digest=true` publishes the manifest with no tag at all, so
+      # neither arch ever transiently owns `:latest` on its own — which is
+      # exactly the state that broke Apple Silicon pulls before.
+      #
+      # The GHA cache scope is per-arch. With a shared scope the two runners
+      # write mutually useless layers into one 10 GB bucket and evict each
+      # other's, so every run would be a cold build for both.
+      #
+      # `scan` still runs its own `docker build`. Fusing the two builds was
+      # considered and rejected: both jobs are `needs: check`, so they start in
+      # parallel and neither can consume the other's cache within a run.
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+          outputs: type=image,name=ghcr.io/atypical-consulting/og-engine,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      # The digest travels to the index job as an empty file named after it.
+      # A matrix job cannot contribute to `jobs.<id>.outputs` without the last
+      # leg clobbering the first, so an artifact per arch is the only way to
+      # hand both digests to one downstream job.
+      - name: Export the digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          digest='${{ steps.build.outputs.digest }}'
+          if [ -z "$digest" ]; then
+            echo "::error::buildx produced no digest for ${{ matrix.platform }}"
+            exit 1
+          fi
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image-index:
+    name: Publish container image to GHCR
+    runs-on: ubuntu-latest
+    # `needs` alone is the gate: if `publish-image` is skipped (wrong ref, wrong
+    # event) or fails on either arch, this is skipped too and no tag moves.
+    needs: publish-image
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Download the per-arch digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: image-digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The version comes from the git tag, never from package.json — those two
+      # drift (package.json said 0.2.0 while `git tag` already showed v0.3.0),
+      # and the tag is the thing a release actually is.
+      #
+      # `latest=auto` is metadata-action's default and is spelled out here
+      # because it is load-bearing: it adds `:latest` on a non-prerelease semver
+      # tag and withholds it from a prerelease, so a throwaway `v0.0.0-rc1` tag
+      # cannot repoint the tag the docs tell people to pull. The type=raw line
+      # covers the other half — `:latest` on every `dev` push.
+      - name: Derive image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/atypical-consulting/og-engine
+          flavor: latest=auto
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      # One index, both children, then the tags. This is the only step that
+      # writes a tag, so `:latest` goes from the previous multi-arch index
+      # straight to the new one with no single-arch window in between.
+      - name: Create the multi-arch manifest list
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<<"$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'ghcr.io/atypical-consulting/og-engine@sha256:%s ' *)
+
+      # A green push proves the registry accepted the manifest, not that anyone
+      # can read it: a container package pushed by a workflow is private by
+      # default for an org, and `:latest` is the exact string the self-hosting
+      # guide hands to a logged-out docker daemon. This probe sends no
+      # credentials, so it fails the job if the package is private — which is
+      # the only failure mode that still breaks the documented first command
+      # while everything above succeeds.
+      #
+      # It also asserts both platforms are in the index. HTTP 200 was never
+      # enough: the amd64-only index published before ATY-346 read 200 and still
+      # failed `docker pull` on every Apple Silicon Mac.
+      - name: Verify the pushed image is anonymously pullable on both platforms
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS \
+            'https://ghcr.io/token?scope=repository:atypical-consulting/og-engine:pull&service=ghcr.io' \
+            | jq -r '.token // empty') || token=""
+          if [ -z "$token" ]; then
+            echo "::error::ghcr.io issued no anonymous pull token for atypical-consulting/og-engine — the package is private. Set it to Public under the package settings (Danger Zone → Change package visibility)."
+            exit 1
+          fi
+          code=$(curl -s -o /tmp/index.json -w '%{http_code}' \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            'https://ghcr.io/v2/atypical-consulting/og-engine/manifests/latest')
+          echo "anonymous GET manifests/latest -> HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::anonymous manifest read returned HTTP $code, expected 200"
+            exit 1
+          fi
+          platforms=$(jq -r '
+            [.manifests[]?.platform
+             | select(.os != "unknown" and .architecture != "unknown")
+             | "\(.os)/\(.architecture)"]
+            | sort | unique | join(",")' /tmp/index.json)
+          echo "index platforms -> ${platforms:-<none>}"
+          for want in linux/amd64 linux/arm64; do
+            case ",$platforms," in
+              *",$want,"*) ;;
+              *)
+                echo "::error::$want missing from the :latest index (got ${platforms:-<none>}) — docker pull will fail on that architecture"
+                exit 1
+                ;;
+            esac
+          done
 
   scan:
     name: Security Scan (Trivy + SARIF)
@@ -160,7 +468,13 @@ jobs:
   deploy:
     name: Deploy to Fly.io
     runs-on: ubuntu-latest
-    needs: check
+    # `docs` is in `needs` because the Dockerfile builds the Astro site inside
+    # the image and the runner stage copies its `dist`, so a broken docs build
+    # fails `flyctl deploy` anyway — just 15 minutes later, in a deploy log,
+    # behind a `dev` head that is already merged (ATY-319). Failing on the PR is
+    # the same verdict, earlier and in the right place. `scan` is deliberately
+    # NOT here; see the note on publish-sdk.
+    needs: [check, docs]
     if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
 
     steps:
