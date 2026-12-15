@@ -6,6 +6,7 @@ import {
   createUser,
   findUserByEmail,
   getDb,
+  listErrors,
   logRender,
   type Plan,
   toSqliteDateTime,
@@ -574,6 +575,51 @@ describe('POST /admin/payment-links/:plan', () => {
     // The traceable handle, never the message that quotes the key back.
     expect(JSON.stringify(body)).not.toContain('9876');
     expect(JSON.stringify(body)).not.toContain('nonsense');
+  });
+
+  // Five live dispatches were refused and not one named a field: `param` is set
+  // only for parameter-specific errors and this class is not. Stripe puts the
+  // diagnosis in `message`, which must stay out of the response and therefore
+  // out of a public Actions log — so it is kept in the ERROR_LOG_TOKEN-gated
+  // ring buffer, which is where unhandled exceptions' messages already go.
+  it("keeps Stripe's message in the token-gated error log, never in the response", async () => {
+    const err = new stripePrices.StripeError('You cannot enable automatic tax without an origin address.');
+    err.requestId = 'req_diag1';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    // The response is unchanged: it still carries no trace of the message.
+    expect(JSON.stringify(await res.json())).not.toContain('origin address');
+
+    // The private row is the whole point — without it the next refusal is
+    // another guess.
+    const logged = listErrors(5).find((row) => row.path === '/admin/payment-links/scale');
+    expect(logged).toBeDefined();
+    expect(logged?.message).toContain('You cannot enable automatic tax without an origin address.');
+    expect(logged?.message).toContain('create the Payment Link');
+    expect(logged?.request_id).toBe('req_diag1');
+  });
+
+  // A stored row may later be read out, so it must already be safe to print:
+  // an invalid-request message quotes the value it objected to, and the prefix
+  // goes with the id so `grep -cE 'price_[A-Za-z0-9]{8,}'` stays 0.
+  it('masks Stripe object ids and credentials in the stored message, prefix included', async () => {
+    const err = new stripePrices.StripeError('No such price: price_1QabcdEFghijklmn (key sk_live_9876)');
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    const logged = listErrors(5).find((row) => row.path === '/admin/payment-links/scale');
+    expect(logged?.message).toContain('[redacted-stripe-id]');
+    expect(logged?.message).not.toMatch(/price_[A-Za-z0-9]{8,}/);
+    // `redactSensitive` covers the key; this asserts the two layers compose.
+    expect(logged?.message).not.toContain('9876');
+    // The diagnosis itself must survive both layers, or the row is worthless.
+    expect(logged?.message).toContain('No such price');
   });
 });
 
