@@ -4,9 +4,11 @@ import Stripe from 'stripe';
 import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS, type PaidPlan } from '../billing/prices';
 import {
   countErrors,
+  countOrphanedStripeEvents,
   ERROR_LOG_MAX_ROWS,
   getFunnelStats,
   listErrors,
+  listOrphanedStripeEvents,
   purgeExpiredMagicLinks,
   purgeExpiredSessions,
   resetFreeQuotas,
@@ -804,6 +806,42 @@ adminRoute.get('/admin/errors', async (c) => {
     stored: countErrors(),
     max_stored: ERROR_LOG_MAX_ROWS,
     errors: listErrors(limit),
+    generated_at: new Date().toISOString(),
+  });
+});
+
+/**
+ * Read-only tail of paid Stripe events that provisioned nobody (ATY-30).
+ *
+ * A persisted orphan with no read path is a log line with extra steps, so this
+ * is the half that makes the row actionable: each entry carries the ids needed
+ * to replay provisioning against Stripe and the reason naming which branch of
+ * `src/api/webhooks.ts` dropped it.
+ *
+ * Gated on `ERROR_LOG_TOKEN` rather than `ADMIN_CRON_SECRET` on purpose, same
+ * as `/admin/errors` above: this is the same class of read — diagnostic, no
+ * mutation, no customer email in the payload — and it has to be reachable while
+ * ADMIN_CRON_SECRET is still unresolved (ATY-90 / ATY-15), which is exactly the
+ * window in which an unprovisioned paying customer would be discovered.
+ */
+adminRoute.get('/admin/orphaned-events', async (c) => {
+  const errorLogToken = process.env.ERROR_LOG_TOKEN;
+  if (!errorLogToken) {
+    return c.json({ error: 'server_error', message: 'Error log token not configured.' }, 500);
+  }
+
+  const auth = c.req.header('Authorization');
+  if (!auth?.startsWith('Bearer ') || auth.slice(7) !== errorLogToken) {
+    return c.json({ error: 'unauthorized', message: 'Invalid error log token.' }, 401);
+  }
+
+  const requested = Number(c.req.query('limit') ?? 20);
+  const limit = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 1), 200) : 20;
+
+  return c.json({
+    limit,
+    stored: countOrphanedStripeEvents(),
+    events: listOrphanedStripeEvents(limit),
     generated_at: new Date().toISOString(),
   });
 });
