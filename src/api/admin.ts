@@ -553,6 +553,15 @@ const COMPARABLE_SETTINGS = [
   'afterCompletion',
 ] as const satisfies readonly (keyof LinkSettings)[];
 
+/**
+ * The Stripe calls `POST /admin/payment-links/:plan` makes, in words that fit
+ * the sentence "Stripe refused the call to …".
+ *
+ * A union rather than a free string so a new Stripe call cannot be added to the
+ * handler without naming itself in the failure path.
+ */
+type StripeOperation = 'list Payment Links' | "read a Payment Link's line items" | 'create the Payment Link';
+
 /** Which settings differ between a link and the tier it should match, in words an operator can act on. */
 function settingsDrift(actual: LinkSettings, reference: LinkSettings, referencePlan: PaidPlan): string[] {
   return COMPARABLE_SETTINGS.filter((key) => actual[key] !== reference[key]).map(
@@ -629,13 +638,39 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
 
   const stripe = new Stripe(stripeSecretKey);
 
+  // Which call we are inside, so a refusal names the operation rather than the
+  // route. Three Stripe calls share one catch, and the 502 was identical for
+  // all three: the fourth live dispatch (Actions run 49504283727) reported only
+  // `StripeInvalidRequestError`, which read as "the create was rejected" when
+  // the create had not been reached.
+  let operation: StripeOperation = 'list Payment Links';
+
   try {
-    const existing = await stripe.paymentLinks.list({ active: true, limit: 100, expand: ['data.line_items'] });
+    // Deliberately *not* `expand: ['data.line_items']`. Stripe documents the
+    // includable `line_items` property on *retrieve* only — the SDK's own doc
+    // string says "when retrieving a payment link" — and asking a list call to
+    // expand it is refused with an `invalid_request_error` that names no
+    // parameter, because the objection is to the endpoint and not to a field.
+    // That is exactly the shape production returned.
+    //
+    // The read-only linkage probe above has been making the supported version
+    // of this call against the same account and key all along
+    // (`list({ limit: 100 })`, then `listLineItems` per link) and Stripe
+    // answers it: Actions run 49498805440 returned `lineItems=1` for `starter`
+    // and `pro`. The two call sites differed by this one parameter, and only
+    // the one carrying it had never succeeded.
+    //
+    // Dropping it costs one `listLineItems` call per active link and loses
+    // nothing: `paymentLinkPriceIds` already falls back to that call for any
+    // link whose items did not arrive expanded, which — since Stripe drops the
+    // expansion on large pages — was always the path that had to work anyway.
+    const existing = await stripe.paymentLinks.list({ active: true, limit: 100 });
 
     // Matched by URL, so this costs no extra round trip and no line-item read.
     const reference = findReferenceLink(existing.data, plan);
     const referenceSettings = reference ? readLinkSettings(reference.link) : null;
 
+    operation = "read a Payment Link's line items";
     for (const link of existing.data) {
       const priceIds = await paymentLinkPriceIds(stripe, link);
       if (priceIds.includes(priceId)) {
@@ -665,6 +700,7 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
       line_items: [{ price: priceId, quantity: 1 }],
     };
 
+    operation = 'create the Payment Link';
     const link = await stripe.paymentLinks.create(createParams, {
       // Keyed on the request body itself, because that is the thing Stripe
       // actually constrains: a reused key whose params changed is rejected with
@@ -714,18 +750,30 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
     // parameter name from Stripe's own schema (`customer_creation`), carries no
     // key material and no customer data, and turns the next failure into a
     // one-line diagnosis instead of a second run.
+    // `requestId` is echoed for the same reason and on the same terms. It is
+    // Stripe's own `req_…` handle for the exact call, so whoever holds the key
+    // can read the full error — message included — in Stripe's API logs without
+    // that message ever passing through this response or a public Actions log.
+    // Like `param` it is drawn from Stripe's schema, not from anything a
+    // merchant typed, so it carries no key material and no customer data.
+    //
+    // `operation` is the cheapest of the three: it is our own string, and it is
+    // what turns "Stripe refused something" into "Stripe refused the list".
     const stripeErr = err instanceof Stripe.errors.StripeError ? err : null;
     const reason = stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed';
     const param = stripeErr?.param;
+    const requestId = stripeErr?.requestId;
     console.error(
-      `[admin] could not create the ${plan} Payment Link for price ${priceId} ` +
-        `(${reason}${param ? ` on param ${param}` : ''}).`,
+      `[admin] could not ${operation} for the ${plan} tier on price ${priceId} ` +
+        `(${reason}${param ? ` on param ${param}` : ''}${requestId ? `, request ${requestId}` : ''}).`,
     );
     return c.json(
       {
         error: 'stripe_error',
-        message: `Stripe refused the request (${reason}${param ? ` — parameter "${param}"` : ''}).`,
+        message: `Stripe refused the call to ${operation} (${reason}${param ? ` — parameter "${param}"` : ''}).`,
+        operation,
         ...(param ? { param } : {}),
+        ...(requestId ? { requestId } : {}),
       },
       502,
     );

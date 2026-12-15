@@ -19,6 +19,8 @@ const stripePrices = vi.hoisted(() => {
     code?: string;
     /** Set without `code` on a parameter rejection — the shape the live run returned. */
     param?: string;
+    /** Stripe's `req_…` handle for the call, echoed so a refusal stays traceable. */
+    requestId?: string;
   }
   return {
     StripeError,
@@ -41,6 +43,8 @@ const stripeLinks = vi.hoisted(() => ({
   hasMore: false,
   /** Makes `paymentLinks.list` throw, to separate an unprovable linkage from a broken one. */
   listError: null as (() => never) | null,
+  /** Every `paymentLinks.list` params object, so a test can assert what was asked for. */
+  listCalls: [] as (Record<string, unknown> | undefined)[],
   created: [] as { params: Record<string, unknown>; options: Record<string, unknown> | undefined }[],
   createRejectsWith: null as Error | null,
 }));
@@ -58,7 +62,20 @@ vi.mock('stripe', () => {
         retrieve: vi.fn().mockImplementation(async (id: string) => stripePrices.retrieve?.(id)),
       },
       paymentLinks: {
-        list: vi.fn().mockImplementation(async () => {
+        list: vi.fn().mockImplementation(async (params?: Record<string, unknown>) => {
+          stripeLinks.listCalls.push(params);
+          // Stripe documents the includable `line_items` property on *retrieve*
+          // only, and refuses to expand it on a list call. The refusal names no
+          // parameter — the objection is to the endpoint, not to a field — so
+          // the 502 it produced said only `StripeInvalidRequestError` and read
+          // as a rejected *create*, which is what cost live dispatch
+          // 49504283727. The fake refuses it the same way rather than quietly
+          // accepting a parameter the real API never has.
+          if (params?.expand) {
+            const err = new stripePrices.StripeError('This property cannot be expanded (line_items).');
+            err.requestId = 'req_fake_expand';
+            throw err;
+          }
           stripeLinks.listError?.();
           return { data: stripeLinks.list, has_more: stripeLinks.hasMore };
         }),
@@ -129,6 +146,7 @@ beforeEach(() => {
   stripeLinks.lineItems = new Map();
   stripeLinks.hasMore = false;
   stripeLinks.listError = null;
+  stripeLinks.listCalls = [];
   stripeLinks.created = [];
   stripeLinks.createRejectsWith = null;
   delete process.env.STRIPE_PAYMENT_LINK_STARTER;
@@ -499,6 +517,63 @@ describe('POST /admin/payment-links/:plan', () => {
     const body = await res.json();
     expect(body.param).toBe('customer_creation');
     expect(JSON.stringify(body)).not.toContain('1234');
+  });
+
+  // Live dispatch 49504283727 ran the `customer_creation` fix and still got
+  // `502 StripeInvalidRequestError` with no `param` at all. No parameter named
+  // means no parameter was at fault, which ruled out the whole field-copy class
+  // and left the only other difference: this route asked `paymentLinks.list` to
+  // expand `line_items`, and the read-only linkage probe — same account, same
+  // key, answered `ok` at 08:36Z — never did.
+  it('does not ask paymentLinks.list to expand line_items', async () => {
+    stripeLinks.list = [];
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(201);
+    expect(stripeLinks.listCalls).not.toHaveLength(0);
+    for (const params of stripeLinks.listCalls) {
+      expect(params).not.toHaveProperty('expand');
+    }
+  });
+
+  // The price id still has to reach Stripe without the expansion carrying it:
+  // dropping `expand` means line items arrive from `listLineItems` instead, and
+  // that is the path that decides whether an existing link is found. A second
+  // link for a price that already has one is the duplicate this route exists to
+  // prevent.
+  it('still matches an existing link for the price once line_items are not expanded', async () => {
+    stripeLinks.list = [{ id: 'plink_scale', url: 'https://buy.stripe.com/plink_scale', active: true }];
+    stripeLinks.lineItems.set('plink_scale', [lineItem('price_scale')]);
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ paymentLinkId: 'plink_scale', created: false });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  // Three Stripe calls shared one catch and produced the same 502, so a refusal
+  // on the *list* was indistinguishable from a refusal on the *create*. That
+  // ambiguity is what made run 49504283727 read as a create failure when the
+  // create had not been reached.
+  it('names which Stripe call was refused, and keeps the request id', async () => {
+    const err = new stripePrices.StripeError('Received unknown parameter: nonsense on sk_live_9876');
+    err.requestId = 'req_abc123';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.operation).toBe('create the Payment Link');
+    expect(body.requestId).toBe('req_abc123');
+    // The traceable handle, never the message that quotes the key back.
+    expect(JSON.stringify(body)).not.toContain('9876');
+    expect(JSON.stringify(body)).not.toContain('nonsense');
   });
 });
 
