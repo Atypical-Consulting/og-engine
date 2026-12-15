@@ -38,7 +38,9 @@ Both remaining keys are enforced as of 2026-12-15:
 The `cdn` key and the pre-ATY-252 `custom_templates` wiring were the same failure twice:
 a gate that reads as enforced in this file and in the pricing copy, and refuses nothing
 at runtime. Before describing any gate as enforced, check the middleware order at its
-call site. Response caching is **not gated**
+call site.
+
+Response caching is **not gated**
 — `src/engine/image-cache.ts` is an in-process LRU consulted by `POST /render` on every
 plan, including Free, and it publishes its result as the `X-Cache: hit|miss` response
 header. OG Engine does not run a CDN in front of the API. Do not reintroduce a `cdn`
