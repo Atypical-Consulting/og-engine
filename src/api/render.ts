@@ -5,6 +5,7 @@ import { getCachedImage, hashRequest, setCachedImage } from '../engine/image-cac
 import { loadRemoteImages } from '../engine/image-loader';
 import { renderCard } from '../engine/renderer';
 import { canAccessFeature, planRequiredResponse } from '../middleware/auth';
+import { setRenderAudit } from '../middleware/render-audit';
 import { renderSchema } from '../schemas/request';
 
 export const renderRoute = new Hono();
@@ -91,6 +92,19 @@ renderRoute.post('/render', async (c) => {
   }
 
   const data = parsed.data;
+
+  // Publish what we are about to render so usageTracking() can log it. This has
+  // to happen before the first 2xx return below (the cache hit), and it has to
+  // come from the handler: the middleware bills after the body is consumed and
+  // cannot read it back (ATY-305). `raw` is the body as sent — keeping the
+  // pre-default version is what lets the admin output-format split tell an
+  // explicit `output.format` apart from the png default. (`raw` is non-null
+  // here — renderSchema.safeParse(null) fails and returns 400 above.)
+  setRenderAudit(c, {
+    requestPayload: raw as Record<string, unknown>,
+    format: data.format,
+    template: data.template,
+  });
 
   // Merge legacy content fields into variables
   const variables: Record<string, string> = {

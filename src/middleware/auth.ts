@@ -9,6 +9,8 @@ import {
   type UserRecord,
 } from '../db';
 import { recordPlanGateRejection } from '../db/analytics';
+import { ensureCurrentFreePeriod } from '../db/quota';
+import { getRenderAudit, UNATTRIBUTED_FORMAT } from './render-audit';
 
 // Plan feature access per DECISIONS.md
 // Output formats are never gated: png, webp and pdf all cost one render on every
@@ -57,7 +59,12 @@ export function authMiddleware() {
       );
     }
 
-    const user = record.user_id ? findUserById(record.user_id) : null;
+    const stored = record.user_id ? findUserById(record.user_id) : null;
+    // Roll a free user into the current calendar month before judging their
+    // quota. The monthly reset cron failed six times and skipped a month
+    // (ATY-271); without this, that leaves capped free users capped forever.
+    // No-op for paid plans and inside the current period. See src/db/quota.ts.
+    const user = stored ? ensureCurrentFreePeriod(stored) : null;
 
     // Known limitation (ATY-247): this is an "any room left?" check, not a
     // "room for N renders?" check. It cannot be, because the request body is not
@@ -212,6 +219,11 @@ function billableRenders(c: Context): number {
  * request (it stores that request's payload). For a batch user the two diverge
  * by design — /usage reports `quota.used` from the former and `usage.total`
  * from the latter.
+ *
+ * The payload, card format and template come from the {@link RenderAudit} the
+ * handler publishes, not from the request this middleware holds: by the time
+ * billing runs the handler has consumed the body, so `c.req.raw.clone()` throws
+ * `bodyUsed` and every row used to land as `'{}'`/`'og'` (ATY-305).
  */
 export function usageTracking(endpoint: string) {
   return async (c: Context, next: Next) => {
@@ -224,23 +236,29 @@ export function usageTracking(endpoint: string) {
     if (record && user && c.res.status >= 200 && c.res.status < 300) {
       incrementUsage(user.id, billableRenders(c));
       const renderTimeMs = c.res.headers.get('X-Render-Time-Ms');
-      let requestPayload: object = {};
-      try {
-        const cloned = c.req.raw.clone();
-        const text = await cloned.text();
-        if (text) requestPayload = JSON.parse(text) as object;
-      } catch {
-        // ignore parse errors — payload stays {}
+      const audit = getRenderAudit(c);
+
+      if (!audit) {
+        // A metered 2xx whose handler published no audit. Loud, because the
+        // alternative is a row that reads like a plausible OG/png render and
+        // quietly biases /usage and the admin output-format split.
+        console.error(
+          `[usage] ${endpoint} returned ${c.res.status} without a render audit; ` +
+            `logging it as format="${UNATTRIBUTED_FORMAT}" with an empty payload. ` +
+            'The handler must call setRenderAudit() on every 2xx path.',
+        );
       }
-      const format = (requestPayload as Record<string, unknown>).format as string | undefined;
-      const template = (requestPayload as Record<string, unknown>).template as string | undefined;
+
       logRender({
         userId: user.id,
         apiKeyId: record.id,
         endpoint,
-        requestPayload,
-        format: format ?? 'og',
-        template,
+        // `{}` is the canonical "nothing captured" marker — it is what
+        // getFunnelStats() counts as empty_payload_renders and excludes from
+        // output-format attribution. Do not replace it with a sentinel object.
+        requestPayload: audit?.requestPayload ?? {},
+        format: audit?.format ?? UNATTRIBUTED_FORMAT,
+        template: audit?.template,
         renderTimeMs: renderTimeMs ? parseFloat(renderTimeMs) : undefined,
       });
     }

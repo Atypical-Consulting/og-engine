@@ -7,6 +7,7 @@ import { loadRemoteImages } from '../engine/image-loader';
 import { extractMeta } from '../engine/meta-extract';
 import { renderCard } from '../engine/renderer';
 import { TEMPLATE_NAMES } from '../engine/templates';
+import { setRenderAudit } from '../middleware/render-audit';
 
 const fontNames = FONTS.map((f) => f.name);
 const gradientSlugs = GRADIENTS.map((g) => g.slug);
@@ -102,6 +103,11 @@ renderFromUrlRoute.post('/render/from-url', async (c) => {
   }
 
   const data = parsed.data;
+
+  // See setRenderAudit's contract (ATY-305). The content comes from the fetched
+  // page, but the card format and template are the caller's — those are what
+  // render_history.format/template mean here.
+  setRenderAudit(c, { requestPayload: raw, format: data.format, template: data.template });
 
   // Fetch the URL
   let html: string;
