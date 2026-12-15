@@ -1,6 +1,7 @@
 import { createCanvas, type Image, loadImage } from '@napi-rs/canvas';
 import { autoFitCard } from './autofit';
 import { type CustomTemplateDefinition, renderCustomTemplate } from './custom-template';
+import { fontFamilyStack } from './font-catalog';
 import { getFontByName } from './fonts';
 import { FORMATS, type FormatKey } from './formats';
 import { buildPdf } from './pdf';
@@ -86,6 +87,12 @@ export async function renderCard(options: RenderOptions): Promise<RenderResult> 
   const canvas = createCanvas(W, H);
   const ctx = canvas.getContext('2d');
   const fontEntry = getFontByName(fontName);
+  // Templates build `ctx.font` strings from this and also measure with it, so
+  // the fallback chain has to be baked in here — once — or a glyph the chosen
+  // family lacks is drawn as `▯` at a width measured from the same missing
+  // glyph. See GLYPH_FALLBACK_CHAIN: registering a font does not make the
+  // canvas reach for it, naming it does.
+  const fontFamily = fontFamilyStack(fontEntry.family);
   const t = timing ? { t0: performance.now(), t1: 0, t2: 0, t3: 0 } : null;
 
   // Load background image if provided
@@ -113,7 +120,7 @@ export async function renderCard(options: RenderOptions): Promise<RenderResult> 
       W,
       H,
       variables,
-      { accent, fontFamily: fontEntry.family },
+      { accent, fontFamily },
       bgImage,
       options.namedImages ?? {},
     );
@@ -129,7 +136,7 @@ export async function renderCard(options: RenderOptions): Promise<RenderResult> 
       style: {
         accent,
         layout,
-        fontFamily: fontEntry.family,
+        fontFamily,
         titleSize,
         descSize,
         gradient: gradientSlug,

@@ -1,6 +1,6 @@
 ---
 title: OG Engine vs Puppeteer — Performance Comparison
-description: OG Engine renders images 6-30x faster than Puppeteer with 50x less memory. Compare architecture, cost, and performance with migration guide included.
+description: OG Engine renders images 6-30x faster than Puppeteer depending on browser reuse, with 20-50x less memory. Compare architecture, cost and performance.
 ---
 
 If you're using Puppeteer, Playwright, or any headless browser to generate OG images, social cards, or email banners — this page is for you.
@@ -9,22 +9,67 @@ If you're using Puppeteer, Playwright, or any headless browser to generate OG im
 
 | | Puppeteer / Playwright | OG Engine |
 |---|---|---|
-| **How it works** | Launches full Chrome, loads HTML/CSS, screenshots viewport | Measures text with Pretext, draws directly to Canvas |
+| **How it works** | Launches full Chrome, loads HTML/CSS, screenshots viewport | Measures text with Canvas metrics, draws directly to a bitmap — no browser in the path |
 | **Runtime** | Chrome binary + Xvfb + sandbox + Node.js | Node.js (or Bun) only |
-| **Text rendering** | Full browser layout engine (Blink) | Pretext: Unicode-aware segmentation + Canvas |
+| **Text rendering** | Full browser layout engine (Blink) | Canvas text metrics, drawn straight to the surface |
 | **Output** | Screenshot of browser viewport | Canvas → PNG / WebP |
-| **Languages** | All (full browser) | CJK, Arabic, bidirectional and mixed scripts — but no emoji glyphs |
-| **Fonts** | System fonts or network fetch | Pre-loaded .ttf files (8 families, zero latency) |
+| **Languages** | All (full browser) | Latin, CJK and Arabic glyphs via bundled Noto fonts, with ICU word segmentation and kinsoku shori for Japanese, Chinese, Thai, Lao, Khmer and Burmese, plus syllable-level breaking for space-free Korean. No emoji font is bundled, so emoji render as `▯` — see [what you lose](#what-you-lose) |
+| **Fonts** | System fonts or network fetch | Pre-loaded .ttf files (53 families, zero latency) |
 
 ## Performance
 
+The render-time figures come from a reproducible harness — run `bun run bench:full` and
+measure them on your own hardware. Every figure in the table is published with its
+baseline on [the benchmarks page](/benchmarks/).
+
 | Metric | Puppeteer | OG Engine | Improvement |
 |---|---|---|---|
-| **Render time** | ~130ms (warm) / ~660ms (cold) | **~22ms** | 6x faster (warm) / 30x faster (cold) |
-| **Memory per render** | 200–500 MB | **~10 MB** | 20–50x less |
-| **Concurrency per instance** | 5–10 | **500+** | 50–100x more |
-| **Cold start** | 2–5 seconds | **~50ms** | 40–100x faster |
-| **CPU per render** | High (full layout + paint) | **Minimal** (text measure + draw) | ~10x less |
+| **Render time** | ~130ms (browser reused) / ~660ms (fresh browser per render) | **~22ms** (no browser either way) | 6x faster than a reused browser / 30x faster than a relaunched one |
+| **Memory per render** | 200–500 MB | **+~4.3 MB** per concurrent `og` render, **+~11.3 MB** per `story`, on a ~90 MB idle floor | ~46–116x less (`og`) / ~18–44x less (`story`) |
+| **Concurrency per instance** | One Chrome process per parallel render | One Node.js process serves all of them — **250** concurrent `og` renders on a 2 GB machine, **100** on 512 MB; `story` is heavier, at **150** and **35**. [Measured per machine size](/self-hosting/docker/) | Architectural — see below |
+
+<sub>**Capacity and memory source:** a concurrency ladder run in CI. The probe harness is not published in this repository yet, so the method is stated here in full rather than cited by path: it runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Confirmed on `ubuntu-latest` (linux/amd64) against `dev` `620e6c3`. **250 was the ladder's own highest rung for `og`, not the machine's ceiling** — a 2 GB machine served it fully and we do not know where it actually stops. A rung that serves N/N proves a machine holds N at once, not that it holds N indefinitely: this is a burst measurement, not a soak, and `shared-cpu-1x` is a burst-credit CPU class that is slower under sustained load than the runner this was measured on, so a real machine reaches its cliff sooner. The per-machine-size table, and the arithmetic for a size we did not measure, are on the [self-hosting page](/self-hosting/docker/). The `200–500 MB` Puppeteer figure is a published one rather than our measurement, and we have not measured Puppeteer's concurrency ceiling on comparable hardware — so the memory ratio above is arithmetic on the two cells beside it, and the concurrency row claims no multiple at all.</sub>
+
+### Cold start, and why it is not a row in that table
+
+From process spawn to an image in hand, in a process that did not exist when the clock
+started: **OG Engine 349.28ms, Puppeteer 696.99ms** — 2.0x at P50 and 3.4x at P95, over 20
+freshly spawned processes per engine, both under the same Bun binary
+([measured](/benchmarks/#process-cold-start); Apple M1 Max, Bun 1.4.2, Puppeteer 25.19.0).
+
+We measured it and then kept it out of the table above. Three reasons, all checkable against
+that same report:
+
+- **Most of our 349ms is our own first render, not architecture.** 171.65ms of it is the first
+  render in the process paying for JIT compilation and faulting in glyphs. Chrome's 456ms
+  browser launch is a cost we genuinely never pay — and we hand most of it straight back on
+  that first render. "There is nothing to start up" would be a nicer sentence than this one,
+  and it would not be true.
+- **2.0x is our weakest number, not our strongest.** Warm render is 6x and memory is 20–50x. A
+  2.0x row sitting between them invites you to average three independent dimensions, which is
+  the wrong way to read this page in either direction.
+- **It is a lower bound on a real server, not a measurement of one.** The probe imports the
+  render engine; production runs the whole API — every route plus Hono, Stripe, Resend and
+  SQLite (`Dockerfile:58`). A cold container also pays image pull and kernel boot, which this
+  does not measure at all. **No figure here supports a claim about serverless or scale-to-zero
+  latency**, ours or Puppeteer's.
+
+So: if you deploy somewhere that spawns a fresh process per request, 349ms against 697ms is
+your number and it is real. If you run a long-lived server, ignore this section — you pay
+start-up once at boot and never again, and the 6x warm figure is the one that shows up on
+your p50.
+
+Two further differences are real and matter to your bill, but we do not have a
+benchmark behind either of them, so **we are not publishing a multiplier for them.**
+
+- **CPU per render.** Puppeteer runs a full layout and paint pass through Blink. OG Engine
+  does a text measure and a draw — no layout, no paint, no compositor. We have not measured
+  CPU per render for either side, so there is no ratio to quote.
+- **Concurrency ceiling.** The concurrency numbers above are ours, measured per machine
+  size and output format, and `250` is the highest rung the ladder tested for `og` rather
+  than the point where a 2 GB machine stops. We have not measured where Puppeteer's ceiling
+  actually sits on comparable hardware, so the row states the mechanism — one Chrome
+  process per parallel render against one process for all of them — and not a multiple.
 
 ## Infrastructure Cost
 
@@ -46,7 +91,23 @@ OG Engine is **not** a general-purpose browser renderer. It generates images fro
 - Screenshot existing web pages
 - Use browser-specific APIs (DOM, CSSOM)
 
-If you need full HTML rendering, keep Puppeteer. If you need **text-on-image generation** (OG cards, social images, email banners), OG Engine is 6-30x faster and dramatically simpler.
+Two text-rendering limits are worth knowing before you migrate:
+
+- **Emoji are not rendered.** No emoji font is bundled, so an emoji in a title or
+  description draws the `▯` missing-glyph box. A browser would render it from the
+  system emoji font.
+- **Line breaking is word-level, not full UAX #14.** Space-free scripts are
+  segmented with the runtime's ICU word segmenter and get kinsoku shori, so CJK,
+  Thai, Lao, Khmer and Burmese titles wrap on real word boundaries. Korean needs a
+  second tier, because ICU has no Hangul word dictionary: a space-free Korean title
+  is broken between syllables instead, and a 44-character Korean title with no
+  spaces at all comes back from `POST /validate` as `lines: 2`. What a browser
+  still gives you that OG Engine does not is a switch for **Latin**: set
+  `hyphens: auto` or `overflow-wrap: break-word` and Chrome will split a long
+  unbroken Latin word. OG Engine never breaks inside a Latin token — a
+  59-character Latin word comes back as `lines: 1` and overruns its box.
+
+If you need full HTML rendering, keep Puppeteer. If you need **text-on-image generation** (OG cards, social images, email banners), OG Engine is 6-30x faster depending on browser reuse, and dramatically simpler.
 
 ## Migration Guide
 
@@ -101,7 +162,7 @@ curl -X POST https://og-engine.com/render \
 2. **Map your HTML to JSON** — title, description, tag, author, style (accent, font, layout)
 3. **Replace the Puppeteer call** with `og.render()` or a curl to `/render`
 4. **Remove Chrome dependencies** — uninstall `puppeteer`, remove Xvfb from Dockerfile, drop `--no-sandbox` flags
-5. **Test with `/validate`** — free, unlimited — check that your text fits before rendering
+5. **Test with `/validate`** — free, no quota cost — check that your text fits before rendering
 
 ## When to Use Each
 

@@ -17,8 +17,8 @@ POST https://og-engine.com/render
 
 | Field | Type | Required | Default | Constraints |
 |---|---|---|---|---|
-| `format` | string | Yes | — | `og`, `twitter`, `square`, `linkedin`, `story` |
-| `template` | string | No | `"default"` | `default`, `social-card`, `blog-hero`, `email-banner`, `product-card`, `event`, `testimonial`, `github-repo`, `news-article`, `pricing`, `profile-card`, `announcement`, or `custom:<name>` (Scale plan) |
+| `format` | string | Yes | — | `og`, `twitter`, `square`, `linkedin`, `story`, `readme` |
+| `template` | string | No | `"default"` | `default`, `social-card`, `blog-hero`, `email-banner`, `product-card`, `readme-banner`, `event`, `testimonial`, `github-repo`, `news-article`, `pricing`, `profile-card`, `announcement`, or `custom:<name>` (Scale plan) |
 | `title` | string | Yes | — | Max 200 characters |
 | `description` | string | No | — | Max 500 characters |
 | `author` | string | No | — | Max 100 characters |
@@ -26,14 +26,14 @@ POST https://og-engine.com/render
 | `variables` | object | No | `{}` | Arbitrary key-value pairs (`Record<string, string>`) for template interpolation |
 | `images` | object | No | `{}` | Named image URLs fetched server-side (`Record<string, url>`) for use in template image layers |
 | `style.accent` | string | No | `"#38ef7d"` | Valid hex color (`#rrggbb` or `#rgb`) |
-| `style.font` | string | No | `"Outfit"` | One of the 8 supported fonts |
+| `style.font` | string | No | `"Outfit"` | One of the 53 pre-loaded fonts — see [Available Fonts](/fonts/available-fonts/) |
 | `style.titleSize` | number | No | `48` | 28–72 |
 | `style.descSize` | number | No | `22` | 14–32 |
 | `style.layout` | string | No | `"left"` | `left`, `center`, `bottom` |
 | `style.gradient` | string | No | `"void"` | `void`, `deep-sea`, `ember`, `forest`, `plum`, `slate` |
 | `style.overlayOpacity` | number | No | `0.65` | 0.2–0.9 (used with background image) |
 | `style.autoFit` | boolean | No | `false` | Auto-adjust font sizes to prevent overflow |
-| `output.format` | string | No | `"png"` | `png`, `webp` (Starter+), `pdf` |
+| `output.format` | string | No | `"png"` | `png`, `webp`, `pdf` — all plans, all cost one render |
 | `output.quality` | number | No | `90` | 1–100 (WebP only) |
 
 ## Example Request
@@ -47,7 +47,7 @@ curl -X POST https://og-engine.com/render \
     "template": "default",
     "title": "Server-Side Text Layout Without a Browser",
     "description": "Pure JS text measurement replaces Puppeteer. ~22ms renders ([benchmarked](/benchmarks/)), zero browser dependencies.",
-    "author": "Pretext Engine",
+    "author": "OG Engine",
     "tag": "Open Source",
     "style": {
       "accent": "#38ef7d",
@@ -145,9 +145,11 @@ On success, the response body is the raw binary image. The HTTP status is `200`.
 | `X-Title-Lines` | `2` | Number of lines the title was wrapped to |
 | `X-Desc-Lines` | `3` | Number of lines the description was wrapped to |
 | `X-Layout-Overflow` | `false` | `true` if any text was truncated with ellipsis |
-| `X-RateLimit-Limit` | `500` | Monthly render quota |
-| `X-RateLimit-Remaining` | `483` | Renders remaining this month |
-| `X-RateLimit-Reset` | `1735689600` | Unix timestamp (seconds) of next quota reset |
+| `X-RateLimit-Limit` | `100` | Requests allowed per 60-second window, per IP |
+| `X-RateLimit-Remaining` | `97` | Requests left in the current 60-second window |
+| `X-RateLimit-Reset` | `1735689600` | Unix timestamp (seconds) when the current window rolls over |
+
+These three headers describe the request rate limit — 100 requests per 60 seconds per IP — and not your monthly render quota. They are identical on every plan. For quota, call [`GET /usage`](/api-reference/usage/).
 
 ### Overflow Handling
 
@@ -161,11 +163,11 @@ To prevent truncation, use `/validate` before rendering to check fit, and adjust
 |---|---|---|
 | 400 | `missing_field` | `format` or `title` not provided |
 | 400 | `invalid_format` | `format` is not one of the allowed values |
-| 400 | `invalid_font` | `style.font` is not a supported font |
+| 400 | `invalid_request` | `style.font` is not a supported font — path reported in `details.fields` |
 | 400 | `invalid_file` | Background image is too large or corrupt |
 | 401 | `unauthorized` | Missing or invalid API key |
-| 402 | `plan_required` | WebP output requested on Free plan |
-| 429 | `rate_limited` | Monthly quota exceeded |
+| 429 | `quota_exceeded` | Monthly render quota exceeded |
+| 429 | `rate_limit_exceeded` | Per-IP request window exhausted (100 per minute) |
 | 500 | `server_error` | Internal error |
 
 ## Try It Live

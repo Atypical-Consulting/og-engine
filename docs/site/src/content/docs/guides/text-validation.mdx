@@ -5,7 +5,7 @@ description: Use the free /validate endpoint to check if text fits a layout befo
 
 import PlaygroundContextual from '../../../components/PlaygroundContextual';
 
-The `/validate` endpoint runs Pretext's text measurement and line-breaking logic without drawing anything to a canvas. It tells you exactly how many lines your text will occupy, and whether it overflows the available space. Validation is **free**, **unlimited**, and **not metered** against your plan's render quota.
+The `/validate` endpoint runs the same text measurement and line-breaking pass as a render, without drawing anything to a canvas. It tells you exactly how many lines your text will occupy, and whether it overflows the available space. Validation is **free** and **not metered** against your plan's render quota. Like the render endpoints it is rate limited to 100 requests per minute per IP.
 
 ## Why Validate First
 
@@ -20,7 +20,7 @@ curl -X POST https://og-engine.com/validate \
   -H "Content-Type: application/json" \
   -d '{
     "format": "og",
-    "title": "Some Long Headline That Might Not Fit"
+    "title": "Some Long Headline That Might Not Fit In The Space Available"
   }'
 ```
 
@@ -29,13 +29,13 @@ The `Authorization` header is optional — if provided, your API key is validate
 ```json
 {
   "fits": true,
+  "format": "og",
   "title": { "lines": 2, "maxLines": 3, "overflow": false },
-  "description": { "lines": 0, "maxLines": 4, "overflow": false },
-  "computeTimeMs": 0.14
+  "computeTimeMs": 0.32
 }
 ```
 
-`fits` is `true` only when **both** title and description are within their limits.
+`format` echoes the format the measurement was taken against — including the default, when you leave `format` out. `description` appears only when you send a description; this request did not, so the key is absent rather than zeroed. `fits` is `true` only when every block you sent is within its limits.
 
 ## Checking Both Title and Description
 
@@ -44,17 +44,18 @@ curl -X POST https://og-engine.com/validate \
   -H "Content-Type: application/json" \
   -d '{
     "format": "og",
-    "title": "The Complete Guide to Building High-Performance APIs with Bun",
-    "description": "A comprehensive walkthrough covering routing, middleware, database access, caching, authentication, rate limiting, and deployment to production on Fly.io."
+    "title": "The Complete Guide to Building High-Performance APIs with Bun, Hono and SQLite",
+    "description": "A comprehensive walkthrough covering routing, middleware, database access, connection pooling, caching, authentication, authorization, rate limiting, quota accounting, observability, structured logging, error tracking, background jobs, webhook delivery, blue-green deploys, and shipping all of it to production on Fly.io without a single second of downtime, a dropped request, or a 3am page for the on-call engineer."
   }'
 ```
 
 ```json
 {
   "fits": false,
+  "format": "og",
   "title": { "lines": 3, "maxLines": 3, "overflow": false },
   "description": { "lines": 5, "maxLines": 4, "overflow": true },
-  "computeTimeMs": 0.21
+  "computeTimeMs": 0.86
 }
 ```
 
@@ -164,7 +165,7 @@ async function findMaxFontSize(title: string, format: string): Promise<number> {
 }
 ```
 
-Because `/validate` is free and ultra-fast (~0.1–0.3ms), you can run 5–6 iterations without worrying about cost or latency.
+Because `/validate` is free and runs only the text-measurement phase — ~0.1ms ([benchmarked](/benchmarks/)) — you can run 5–6 iterations without worrying about cost or latency. Every response reports its own `computeTimeMs`, so you can check this against your own payloads.
 
 ## Try It Live
 

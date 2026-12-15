@@ -8,11 +8,23 @@ import {
   updateCustomTemplate,
 } from '../db';
 import { customTemplateSchema } from '../engine/custom-template';
-import { authMiddleware } from '../middleware/auth';
+import { authMiddleware, planGate } from '../middleware/auth';
 
 export const templatesRoute = new Hono();
 
-templatesRoute.post('/templates', authMiddleware(), async (c) => {
+/**
+ * Custom JSON templates are Scale-only (pricing.mdx, api-reference/templates.mdx).
+ *
+ * The gate is attached per handler, immediately after authMiddleware(), because
+ * planGate reads the plan from the context that auth populates — a path-level
+ * `app.use('/templates', planGate(...))` in src/index.ts runs first and so gates
+ * nothing at all (ATY-252). Keeping auth per-route also means this sub-app
+ * registers only these three routes, so an unauthenticated GET
+ * /templates/gallery/ still falls through to the static docs handler.
+ */
+const scaleOnly = () => planGate('custom_templates');
+
+templatesRoute.post('/templates', authMiddleware(), scaleOnly(), async (c) => {
   const record = c.get('apiKey' as never) as ApiKeyRecord | undefined;
   if (!record) {
     return c.json({ error: 'unauthorized', message: 'API key required.' }, 401);
@@ -73,7 +85,7 @@ templatesRoute.post('/templates', authMiddleware(), async (c) => {
   );
 });
 
-templatesRoute.get('/templates', authMiddleware(), async (c) => {
+templatesRoute.get('/templates', authMiddleware(), scaleOnly(), async (c) => {
   const record = c.get('apiKey' as never) as ApiKeyRecord | undefined;
   if (!record) {
     return c.json({ error: 'unauthorized', message: 'API key required.' }, 401);
@@ -94,7 +106,7 @@ templatesRoute.get('/templates', authMiddleware(), async (c) => {
   });
 });
 
-templatesRoute.delete('/templates/:id', authMiddleware(), async (c) => {
+templatesRoute.delete('/templates/:id', authMiddleware(), scaleOnly(), async (c) => {
   const record = c.get('apiKey' as never) as ApiKeyRecord | undefined;
   if (!record) {
     return c.json({ error: 'unauthorized', message: 'API key required.' }, 401);

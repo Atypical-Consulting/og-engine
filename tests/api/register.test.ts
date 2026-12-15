@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerRoute } from '../../src/api/register';
 import { closeDb } from '../../src/db';
+import { resetUnattestedWarning } from '../../src/middleware/client-ip';
 import { rateLimit } from '../../src/middleware/rate-limit';
 
 vi.mock('../../src/email/send', () => ({
@@ -101,12 +102,14 @@ describe('POST /auth/register rate limit', () => {
   limited.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20 }));
   limited.route('/', registerRoute);
 
-  // The middleware store is module-level and keyed on the forwarded IP, so each
-  // test needs its own IP to stay independent of the other suites in this file.
+  // ATY-132: the bucket key is now the proxy-attested address, not the
+  // caller-supplied X-Forwarded-For. `Fly-Client-IP` is what production keys
+  // on, so that is what this suite sends. The store is module-level, so each
+  // test needs its own address to stay independent of the others.
   function postFrom(ip: string, email: string) {
     return limited.request('/auth/register', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': ip },
+      headers: { 'Content-Type': 'application/json', 'fly-client-ip': ip },
       body: JSON.stringify({ email }),
     });
   }
@@ -126,9 +129,43 @@ describe('POST /auth/register rate limit', () => {
     expect(blocked.headers.get('X-RateLimit-Limit')).toBe('20');
   });
 
-  it('counts per IP, so a different IP is unaffected', async () => {
+  it('counts per attested IP, so a different IP is unaffected', async () => {
     const res = await postFrom('203.0.113.11', 'other-ip@example.com');
     expect(res.status).toBe(201);
     expect(res.headers.get('X-RateLimit-Remaining')).toBe('19');
+  });
+
+  // The measured production bypass, as a test. Reproduced live on 2026-10-02:
+  // two made-up X-Forwarded-For values from one client each got a full bucket.
+  // Malformed body on purpose — the limiter runs ahead of Zod, so this proves
+  // the bound with zero accounts created and zero welcome emails sent.
+  it('does not mint a bucket per spoofed X-Forwarded-For in production', async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      for (let i = 1; i <= 20; i++) {
+        const res = await limited.request('/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-forwarded-for': `198.51.100.${i}` },
+          body: JSON.stringify({ email: 'not-an-email' }),
+        });
+        expect(res.status).toBe(400);
+      }
+
+      const blocked = await limited.request('/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '198.51.100.21' },
+        body: JSON.stringify({ email: 'not-an-email' }),
+      });
+      expect(blocked.status).toBe(429);
+      expect((await blocked.json()).error).toBe('rate_limit_exceeded');
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+      warn.mockRestore();
+      resetUnattestedWarning();
+    }
   });
 });

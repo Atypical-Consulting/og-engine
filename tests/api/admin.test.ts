@@ -6,22 +6,54 @@ import {
   createUser,
   findUserByEmail,
   getDb,
+  listErrors,
   logRender,
   type Plan,
   toSqliteDateTime,
 } from '../../src/db';
 
-// What the mocked Stripe API answers for `prices.retrieve`. Hoisted so the
-// `vi.mock` factory can close over it; tests swap in the drift they exercise.
+// What the mocked Stripe API answers for `prices.retrieve` and the Payment Link
+// reads. Hoisted so the `vi.mock` factory can close over it; tests swap in the
+// drift they exercise.
 const stripePrices = vi.hoisted(() => {
   class StripeError extends Error {
     code?: string;
+    /** Set without `code` on a parameter rejection — the shape the live run returned. */
+    param?: string;
+    /** Stripe's `req_…` handle for the call, echoed so a refusal stays traceable. */
+    requestId?: string;
   }
   return {
     StripeError,
     retrieve: null as ((id: string) => Promise<unknown>) | null,
   };
 });
+
+/**
+ * The Payment Link side of the same mocked account — the single fixture for
+ * every `paymentLinks.*` call, read and write. `created` records every
+ * `paymentLinks.create` call so a test can assert on the price id that was
+ * actually sent — the one thing ATY-400 had to get right.
+ */
+const stripeLinks = vi.hoisted(() => ({
+  /** Payment Links on the account, newest first, as `paymentLinks.list` returns them. */
+  list: [] as unknown[],
+  /** Line items per Payment Link id, already in Stripe's `{ price: { id } }` shape. */
+  lineItems: new Map<string, unknown[]>(),
+  /** `has_more` on the link page; `true` is what makes a `link_not_found` inconclusive. */
+  hasMore: false,
+  /** Makes `paymentLinks.list` throw, to separate an unprovable linkage from a broken one. */
+  listError: null as (() => never) | null,
+  /** Every `paymentLinks.list` params object, so a test can assert what was asked for. */
+  listCalls: [] as (Record<string, unknown> | undefined)[],
+  created: [] as { params: Record<string, unknown>; options: Record<string, unknown> | undefined }[],
+  createRejectsWith: null as Error | null,
+}));
+
+/** A line item charging `priceId`, as `listLineItems` returns it. `null` is an item with no price. */
+function lineItem(priceId: string | null) {
+  return priceId === null ? {} : { price: { id: priceId } };
+}
 
 vi.mock('stripe', () => {
   // biome-ignore lint/complexity/useArrowFunction: function keyword required for `new Stripe()` constructor mock
@@ -30,11 +62,60 @@ vi.mock('stripe', () => {
       prices: {
         retrieve: vi.fn().mockImplementation(async (id: string) => stripePrices.retrieve?.(id)),
       },
+      paymentLinks: {
+        list: vi.fn().mockImplementation(async (params?: Record<string, unknown>) => {
+          stripeLinks.listCalls.push(params);
+          // Stripe documents the includable `line_items` property on *retrieve*
+          // only, and refuses to expand it on a list call. The refusal names no
+          // parameter — the objection is to the endpoint, not to a field — so
+          // the 502 it produced said only `StripeInvalidRequestError` and read
+          // as a rejected *create*, which is what cost live dispatch
+          // 49504283727. The fake refuses it the same way rather than quietly
+          // accepting a parameter the real API never has.
+          if (params?.expand) {
+            const err = new stripePrices.StripeError('This property cannot be expanded (line_items).');
+            err.requestId = 'req_fake_expand';
+            throw err;
+          }
+          stripeLinks.listError?.();
+          return { data: stripeLinks.list, has_more: stripeLinks.hasMore };
+        }),
+        listLineItems: vi.fn().mockImplementation(async (id: string) => ({
+          data: stripeLinks.lineItems.get(id) ?? [],
+          has_more: false,
+        })),
+        create: vi
+          .fn()
+          .mockImplementation(async (params: Record<string, unknown>, options?: Record<string, unknown>) => {
+            if (stripeLinks.createRejectsWith) throw stripeLinks.createRejectsWith;
+            stripeLinks.created.push({ params, options });
+            const id = `plink_${stripeLinks.created.length}`;
+            // Stripe echoes the created object back, which is what the route
+            // reads its `settings` off; mirroring that here keeps the response
+            // body in the tests honest.
+            //
+            // `customer_creation` is echoed even though it cannot be sent: on a
+            // subscription-mode link Stripe always reports `always`, while
+            // refusing the field as input. That asymmetry is what made the
+            // first live run fail, so the fake reproduces it rather than
+            // defaulting the field away and hiding it again.
+            return {
+              id,
+              url: `https://buy.stripe.com/${id}`,
+              customer_creation: 'always',
+              ...params,
+            };
+          }),
+      },
     };
   });
   Object.assign(Stripe, { errors: { StripeError: stripePrices.StripeError } });
   return { default: Stripe };
 });
+
+/** The two Payment Links `resolvePaymentLink` falls back to, from src/utils/checkout-link.ts. */
+const STARTER_LINK = 'https://buy.stripe.com/8x2cN56iE9EU9bQ0F5fAc00';
+const PRO_LINK = 'https://buy.stripe.com/7sY5kDcH26sI73IafFfAc01';
 
 /** A live, correctly-priced Price, as Stripe would return it. */
 function livePrice(id: string, unitAmount: number) {
@@ -62,6 +143,16 @@ beforeEach(() => {
     if (id === 'price_scale') return livePrice(id, 9900);
     throw resourceMissing(id);
   };
+  stripeLinks.list = [];
+  stripeLinks.lineItems = new Map();
+  stripeLinks.hasMore = false;
+  stripeLinks.listError = null;
+  stripeLinks.listCalls = [];
+  stripeLinks.created = [];
+  stripeLinks.createRejectsWith = null;
+  delete process.env.STRIPE_PAYMENT_LINK_STARTER;
+  delete process.env.STRIPE_PAYMENT_LINK_PRO;
+  delete process.env.STRIPE_PAYMENT_LINK_SCALE;
   delete process.env.ADMIN_STATS_TOKEN;
 });
 
@@ -73,6 +164,9 @@ afterAll(() => {
   delete process.env.STRIPE_PRICE_STARTER;
   delete process.env.STRIPE_PRICE_PRO;
   delete process.env.STRIPE_PRICE_SCALE;
+  delete process.env.STRIPE_PAYMENT_LINK_STARTER;
+  delete process.env.STRIPE_PAYMENT_LINK_PRO;
+  delete process.env.STRIPE_PAYMENT_LINK_SCALE;
   delete process.env.ADMIN_STATS_TOKEN;
 });
 
@@ -95,9 +189,493 @@ function getStats(app: Hono, secret?: string) {
   return app.request('/admin/stats', { method: 'GET', headers });
 }
 
+function postPaymentLink(app: Hono, plan: string, secret?: string) {
+  const headers: Record<string, string> = {};
+  if (secret) headers.Authorization = `Bearer ${secret}`;
+  return app.request(`/admin/payment-links/${plan}`, { method: 'POST', headers });
+}
+
 function hoursAgo(hours: number): Date {
   return new Date(Date.now() - hours * 60 * 60 * 1000);
 }
+
+describe('POST /admin/payment-links/:plan', () => {
+  it('creates the link against the configured Price id, never a new price', async () => {
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({
+      plan: 'scale',
+      priceId: 'price_scale',
+      envVar: 'STRIPE_PAYMENT_LINK_SCALE',
+      url: 'https://buy.stripe.com/plink_1',
+      created: true,
+    });
+
+    // The whole failure this route exists to prevent: a second €99 price that
+    // charges the card and maps to no plan. There is no `price_data` here, only
+    // the id STRIPE_PRICE_SCALE already names.
+    expect(stripeLinks.created).toHaveLength(1);
+    expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
+    // Plan and price are readable in the key on purpose — it is the thing an
+    // operator reads in a Stripe request log. The tail is a digest of the body;
+    // see the retry test below for why it is there.
+    expect(stripeLinks.created[0]?.options?.idempotencyKey).toMatch(
+      /^og-engine:payment-link:scale:price_scale:[0-9a-f]{16}$/,
+    );
+  });
+
+  it('reuses an existing active link on the same price instead of making a second one', async () => {
+    stripeLinks.list = [{ id: 'plink_live', url: 'https://buy.stripe.com/plink_live', line_items: null }];
+    stripeLinks.lineItems.set('plink_live', [{ price: { id: 'price_scale' } }]);
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      paymentLinkId: 'plink_live',
+      url: 'https://buy.stripe.com/plink_live',
+      created: false,
+    });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('matches an expanded link without a second round trip', async () => {
+    stripeLinks.list = [
+      {
+        id: 'plink_expanded',
+        url: 'https://buy.stripe.com/plink_expanded',
+        line_items: { data: [{ price: { id: 'price_scale' } }] },
+      },
+    ];
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ paymentLinkId: 'plink_expanded', created: false });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('ignores an active link for a different tier', async () => {
+    stripeLinks.list = [
+      {
+        id: 'plink_pro',
+        url: 'https://buy.stripe.com/plink_pro',
+        line_items: { data: [{ price: { id: 'price_pro' } }] },
+      },
+    ];
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(201);
+    expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
+  });
+
+  // The quiet half of ATY-400. A link made from Stripe's defaults collects no
+  // VAT, no tax id and no billing address, so Scale would invoice differently
+  // from the hand-made Pro link at the same amount. Same price, different total.
+  describe('settings parity with the tier we already sell', () => {
+    /** The live Pro link, at the URL `DEFAULT_PAYMENT_LINKS.pro` sends buyers to. */
+    function proLink() {
+      return {
+        id: 'plink_pro_live',
+        url: 'https://buy.stripe.com/7sY5kDcH26sI73IafFfAc01',
+        line_items: { data: [{ price: { id: 'price_pro' } }] },
+        allow_promotion_codes: true,
+        automatic_tax: { enabled: true, liability: null },
+        billing_address_collection: 'required',
+        customer_creation: 'always',
+        phone_number_collection: { enabled: false },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+        after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        // A commercial term of Pro, not a presentation setting. Must not travel.
+        subscription_data: { trial_period_days: 14 },
+      };
+    }
+
+    it('copies tax, promotion codes and address collection from the Pro link', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(201);
+      expect(stripeLinks.created[0].params).toEqual({
+        allow_promotion_codes: true,
+        automatic_tax: { enabled: true },
+        billing_address_collection: 'required',
+        phone_number_collection: { enabled: false },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+        after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        line_items: [{ price: 'price_scale', quantity: 1 }],
+      });
+
+      const body = await res.json();
+      expect(body.settingsMirroredFrom).toEqual({ plan: 'pro', paymentLinkId: 'plink_pro_live' });
+      expect(body.settings).toEqual({
+        allowPromotionCodes: true,
+        automaticTax: true,
+        taxIdCollection: 'if_supported',
+        billingAddressCollection: 'required',
+        customerCreation: 'always',
+        phoneNumberCollection: false,
+        afterCompletion: 'redirect',
+      });
+      expect(body.warnings).toEqual([]);
+    });
+
+    it('never copies subscription_data — a trial is a commercial term of its own tier', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0].params).not.toHaveProperty('subscription_data');
+    });
+
+    // This one is paid for. The first live run (Actions 49492792312) sent
+    // `customer_creation: 'always'`, read straight off the Pro link, and Stripe
+    // answered `StripeInvalidRequestError` — the field can only be set in
+    // `payment` and `setup` mode, and every tier here is a recurring price.
+    // Stripe reports the field on a subscription link but refuses it as input,
+    // the SDK types do not encode the restriction, and the fake Stripe below
+    // accepts anything, so nothing except the live API said no. This test is
+    // what says no now.
+    it('never copies customer_creation — Stripe refuses it on a subscription link', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(201);
+      expect(stripeLinks.created[0].params).not.toHaveProperty('customer_creation');
+    });
+
+    // Paid for on Actions run 49517591102 (`req_D1y0FIfzrwEahq`), the sixth
+    // live refusal. Stripe: "You cannot pass `tax_id_collection[required]` when
+    // `tax_id_collection[enabled]: true` is not set."
+    //
+    // `proLink()` above sets `{ enabled: true, required: 'if_supported' }`,
+    // which is why every test passed while every live dispatch failed — the
+    // *real* Pro link has collection off, and Stripe still reports
+    // `required: 'never'` on it. `'never'` is a truthy string, so the old
+    // truthiness guard sent it alongside `enabled: false`. Same class as
+    // `customer_creation`: a field Stripe reports but will not accept back.
+    it('does not send tax_id_collection.required when collection is off — Stripe refuses the pair', async () => {
+      stripeLinks.list = [{ ...proLink(), tax_id_collection: { enabled: false, required: 'never' } }];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(201);
+      expect(stripeLinks.created[0].params.tax_id_collection).toEqual({ enabled: false });
+    });
+
+    // The other half: when collection is genuinely on, `required` is both
+    // sendable and meaningful, so it must still travel. A fix that dropped it
+    // unconditionally would make Scale invoice differently from Pro, which is
+    // the whole reason the mirror exists.
+    it('still sends tax_id_collection.required when collection is on', async () => {
+      stripeLinks.list = [{ ...proLink(), tax_id_collection: { enabled: true, required: 'if_supported' } }];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0].params.tax_id_collection).toEqual({ enabled: true, required: 'if_supported' });
+    });
+
+    // Dropping `required` on a disabled link must not read as drift, or the
+    // create job's "any warning is a hard stop" gate fails on a no-op.
+    // `readLinkSettings` folds both shapes to `'disabled'`; this holds it there.
+    it('counts no drift when a disabled tax_id_collection differs only in its required mode', async () => {
+      const handmade = {
+        ...proLink(),
+        id: 'plink_scale_handmade',
+        url: 'https://buy.stripe.com/plink_scale_handmade',
+        line_items: { data: [{ price: { id: 'price_scale' } }] },
+        tax_id_collection: { enabled: false, required: 'if_supported' },
+      };
+      stripeLinks.list = [{ ...proLink(), tax_id_collection: { enabled: false, required: 'never' } }, handmade];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      const body = await res.json();
+      expect(body.settings.taxIdCollection).toBe('disabled');
+      expect(body.warnings).toEqual([]);
+    });
+
+    // The same field, from the other side: it is still worth *reporting*, and
+    // it must never appear as drift, because the create job hard-stops on any
+    // warning and no operator could close this one.
+    it('reports customerCreation but never counts it as drift', async () => {
+      const handmade = {
+        ...proLink(),
+        id: 'plink_scale_handmade',
+        url: 'https://buy.stripe.com/plink_scale_handmade',
+        line_items: { data: [{ price: { id: 'price_scale' } }] },
+        customer_creation: 'if_required',
+      };
+      stripeLinks.list = [proLink(), handmade];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      const body = await res.json();
+      expect(body.settings.customerCreation).toBe('if_required');
+      expect(body.warnings).toEqual([]);
+    });
+
+    // This one is paid for twice. Actions 49492792312 sent `customer_creation`
+    // and Stripe refused it; the field was removed; Actions 49499260799 then hit
+    // `StripeIdempotencyError`, because plan, price and reference link were all
+    // unchanged and so was the key — while the body was not. Keying on the body
+    // is the only version of this that survives a change to
+    // `settingsCreateParams`, which is what both live failures were.
+    it('changes the idempotency key when the create body changes, so a failed create can be retried', async () => {
+      stripeLinks.list = [proLink()];
+      const first = await createApp();
+      await postPaymentLink(first, 'scale', 'test_admin_secret');
+      const mirroredKey = stripeLinks.created[0]?.options?.idempotencyKey;
+      expect(mirroredKey).toMatch(/^og-engine:payment-link:scale:price_scale:[0-9a-f]{16}$/);
+
+      // Same plan, same price, same reference link id — only the settings the
+      // reference carries differ, which is what a code change looks like here.
+      stripeLinks.created.length = 0;
+      stripeLinks.list = [{ ...proLink(), allow_promotion_codes: false }];
+      const second = await createApp();
+      await postPaymentLink(second, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0]?.options?.idempotencyKey).not.toBe(mirroredKey);
+      expect(stripeLinks.created[0]?.options?.idempotencyKey).toMatch(
+        /^og-engine:payment-link:scale:price_scale:[0-9a-f]{16}$/,
+      );
+    });
+
+    it('keeps the key stable for an identical body, so a retry still cannot make a second link', async () => {
+      stripeLinks.list = [proLink()];
+      const first = await createApp();
+      await postPaymentLink(first, 'scale', 'test_admin_secret');
+      const firstKey = stripeLinks.created[0]?.options?.idempotencyKey;
+
+      stripeLinks.created.length = 0;
+      stripeLinks.list = [proLink()];
+      const second = await createApp();
+      await postPaymentLink(second, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0]?.options?.idempotencyKey).toBe(firstKey);
+    });
+
+    it('says so loudly when there is no tier to copy from, instead of quietly shipping Stripe defaults', async () => {
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      const body = await res.json();
+      expect(body.settingsMirroredFrom).toBeNull();
+      expect(body.warnings).toHaveLength(1);
+      expect(body.warnings[0]).toContain('no automatic tax');
+    });
+
+    it('reports drift on a link that already exists rather than calling it done', async () => {
+      stripeLinks.list = [
+        proLink(),
+        {
+          id: 'plink_scale_handmade',
+          url: 'https://buy.stripe.com/plink_scale_handmade',
+          line_items: { data: [{ price: { id: 'price_scale' } }] },
+          // Made by hand with the boxes left unticked.
+          allow_promotion_codes: false,
+          automatic_tax: { enabled: false, liability: null },
+          billing_address_collection: 'auto',
+          customer_creation: 'always',
+          phone_number_collection: { enabled: false },
+          tax_id_collection: { enabled: false, required: 'never' },
+          after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        },
+      ];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.created).toBe(false);
+      expect(body.warnings).toEqual([
+        'allowPromotionCodes is false here and true on pro.',
+        'automaticTax is false here and true on pro.',
+        'taxIdCollection is "disabled" here and "if_supported" on pro.',
+        'billingAddressCollection is "auto" here and "required" on pro.',
+      ]);
+      expect(stripeLinks.created).toHaveLength(0);
+    });
+  });
+
+  it('refuses a tier whose Price id is not configured rather than guessing one', async () => {
+    delete process.env.STRIPE_PRICE_SCALE;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: 'price_not_configured' });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('rejects an unknown tier', async () => {
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'enterprise', 'test_admin_secret');
+
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: 'unknown_plan' });
+  });
+
+  it('requires the cron secret — the stats token must not reach a Stripe write', async () => {
+    process.env.ADMIN_STATS_TOKEN = 'stats_only';
+    const app = await createApp();
+
+    expect((await postPaymentLink(app, 'scale')).status).toBe(401);
+    expect((await postPaymentLink(app, 'scale', 'stats_only')).status).toBe(401);
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('never echoes a Stripe error message back to the caller', async () => {
+    const err = new stripePrices.StripeError('Invalid API Key provided: sk_live_***************1234');
+    err.code = 'api_key_expired';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    const body = await res.text();
+    expect(body).toContain('api_key_expired');
+    expect(body).not.toContain('1234');
+  });
+
+  // The first live run returned `StripeInvalidRequestError` and nothing else,
+  // so it took a source read to learn which field Stripe had objected to.
+  // `param` is a name from Stripe's own schema, not a message, so echoing it
+  // costs no disclosure and saves the next dispatch.
+  it('names the rejected parameter, without echoing the message that carries it', async () => {
+    const err = new stripePrices.StripeError('Received unknown parameter: customer_creation on sk_live_1234');
+    err.param = 'customer_creation';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.param).toBe('customer_creation');
+    expect(JSON.stringify(body)).not.toContain('1234');
+  });
+
+  // Live dispatch 49504283727 ran the `customer_creation` fix and still got
+  // `502 StripeInvalidRequestError` with no `param` at all. No parameter named
+  // means no parameter was at fault, which ruled out the whole field-copy class
+  // and left the only other difference: this route asked `paymentLinks.list` to
+  // expand `line_items`, and the read-only linkage probe — same account, same
+  // key, answered `ok` at 08:36Z — never did.
+  it('does not ask paymentLinks.list to expand line_items', async () => {
+    stripeLinks.list = [];
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(201);
+    expect(stripeLinks.listCalls).not.toHaveLength(0);
+    for (const params of stripeLinks.listCalls) {
+      expect(params).not.toHaveProperty('expand');
+    }
+  });
+
+  // The price id still has to reach Stripe without the expansion carrying it:
+  // dropping `expand` means line items arrive from `listLineItems` instead, and
+  // that is the path that decides whether an existing link is found. A second
+  // link for a price that already has one is the duplicate this route exists to
+  // prevent.
+  it('still matches an existing link for the price once line_items are not expanded', async () => {
+    stripeLinks.list = [{ id: 'plink_scale', url: 'https://buy.stripe.com/plink_scale', active: true }];
+    stripeLinks.lineItems.set('plink_scale', [lineItem('price_scale')]);
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ paymentLinkId: 'plink_scale', created: false });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  // Three Stripe calls shared one catch and produced the same 502, so a refusal
+  // on the *list* was indistinguishable from a refusal on the *create*. That
+  // ambiguity is what made run 49504283727 read as a create failure when the
+  // create had not been reached.
+  it('names which Stripe call was refused, and keeps the request id', async () => {
+    const err = new stripePrices.StripeError('Received unknown parameter: nonsense on sk_live_9876');
+    err.requestId = 'req_abc123';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.operation).toBe('create the Payment Link');
+    expect(body.requestId).toBe('req_abc123');
+    // The traceable handle, never the message that quotes the key back.
+    expect(JSON.stringify(body)).not.toContain('9876');
+    expect(JSON.stringify(body)).not.toContain('nonsense');
+  });
+
+  // Five live dispatches were refused and not one named a field: `param` is set
+  // only for parameter-specific errors and this class is not. Stripe puts the
+  // diagnosis in `message`, which must stay out of the response and therefore
+  // out of a public Actions log — so it is kept in the ERROR_LOG_TOKEN-gated
+  // ring buffer, which is where unhandled exceptions' messages already go.
+  it("keeps Stripe's message in the token-gated error log, never in the response", async () => {
+    const err = new stripePrices.StripeError('You cannot enable automatic tax without an origin address.');
+    err.requestId = 'req_diag1';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    // The response is unchanged: it still carries no trace of the message.
+    expect(JSON.stringify(await res.json())).not.toContain('origin address');
+
+    // The private row is the whole point — without it the next refusal is
+    // another guess.
+    const logged = listErrors(5).find((row) => row.path === '/admin/payment-links/scale');
+    expect(logged).toBeDefined();
+    expect(logged?.message).toContain('You cannot enable automatic tax without an origin address.');
+    expect(logged?.message).toContain('create the Payment Link');
+    expect(logged?.request_id).toBe('req_diag1');
+  });
+
+  // A stored row may later be read out, so it must already be safe to print:
+  // an invalid-request message quotes the value it objected to, and the prefix
+  // goes with the id so `grep -cE 'price_[A-Za-z0-9]{8,}'` stays 0.
+  it('masks Stripe object ids and credentials in the stored message, prefix included', async () => {
+    const err = new stripePrices.StripeError('No such price: price_1QabcdEFghijklmn (key sk_live_9876)');
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    const logged = listErrors(5).find((row) => row.path === '/admin/payment-links/scale');
+    expect(logged?.message).toContain('[redacted-stripe-id]');
+    expect(logged?.message).not.toMatch(/price_[A-Za-z0-9]{8,}/);
+    // `redactSensitive` covers the key; this asserts the two layers compose.
+    expect(logged?.message).not.toContain('9876');
+    // The diagnosis itself must survive both layers, or the row is worthless.
+    expect(logged?.message).toContain('No such price');
+  });
+});
 
 /** Signup written the way production writes it: ISO-8601 with a `Z` suffix. */
 function seedUser(email: string, plan: Plan, signupHoursAgo: number, stripeCustomerId?: string) {
@@ -532,6 +1110,128 @@ describe('GET /admin/stripe-price-check', () => {
 });
 
 /**
+ * The one assertion that rules out ATY-40 rather than describing it: the link a
+ * buyer is actually redirected to charges the Price this app provisions from.
+ *
+ * A `checks[]` block that is entirely `ok` says nothing about this — the Price
+ * can be perfect and the link can charge a different one. These tests exist so
+ * that if the two ever come apart, something fails before a card does.
+ */
+describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
+  // The healthy world: one live Payment Link per buyable tier, each charging the
+  // Price its tier provisions from. Scale has no link, as in production.
+  beforeEach(() => {
+    stripeLinks.list = [
+      { id: 'plink_starter', url: STARTER_LINK, active: true },
+      { id: 'plink_pro', url: PRO_LINK, active: true },
+    ];
+    stripeLinks.lineItems = new Map([
+      ['plink_starter', [lineItem('price_starter')]],
+      ['plink_pro', [lineItem('price_pro')]],
+    ]);
+  });
+
+  async function linkage(plan: string) {
+    const res = await getPriceCheck(await createApp(), 'test_admin_secret');
+    const body = await res.json();
+    return {
+      body,
+      tier: body.paymentLinks.checks.find((c: { plan: string }) => c.plan === plan),
+    };
+  }
+
+  it('confirms the linkage for the tiers that are buyable, and reports Scale as unbuyable', async () => {
+    const { body, tier } = await linkage('starter');
+    expect(tier).toMatchObject({
+      checkoutUrl: STARTER_LINK,
+      paymentLinkFound: true,
+      linkActive: true,
+      linkedPriceMatchesConfigured: true,
+      status: 'ok',
+    });
+    expect(body.paymentLinks.checks.find((c: { plan: string }) => c.plan === 'pro')).toMatchObject({
+      checkoutUrl: PRO_LINK,
+      linkedPriceMatchesConfigured: true,
+      status: 'ok',
+    });
+    // No Scale link exists, so no Scale payment can be taken — and therefore
+    // none can be dropped. Unbuyable is a finding, not a silent-failure risk.
+    expect(body.paymentLinks.checks.find((c: { plan: string }) => c.plan === 'scale')).toMatchObject({
+      checkoutUrl: null,
+      paymentLinkFound: false,
+      linkedPriceMatchesConfigured: null,
+      status: 'no_checkout_url',
+    });
+    expect(body.paymentLinks.ok).toBe(false);
+    expect(body.paymentLinks.truncated).toBe(false);
+  });
+
+  // The whole reason this check cannot be done from the pricing page: both
+  // Prices are €10/month in EUR and both resolve, so `checks[]` is green while
+  // every Starter purchase silently provisions nobody.
+  it('catches a link charging a different Price of the same amount', async () => {
+    stripePrices.retrieve = async (id: string) =>
+      id === 'price_starter' || id === 'price_starter_old'
+        ? livePrice(id, 1000)
+        : id === 'price_pro'
+          ? livePrice(id, 3900)
+          : livePrice(id, 9900);
+    stripeLinks.lineItems.set('plink_starter', [lineItem('price_starter_old')]);
+
+    const { body, tier } = await linkage('starter');
+    expect(body.ok).toBe(true); // the Price config itself is still perfect
+    expect(tier.paymentLinkFound).toBe(true);
+    expect(tier.linkActive).toBe(true);
+    expect(tier.linkedPriceMatchesConfigured).toBe(false);
+    expect(tier.status).toBe('wrong_price');
+    expect(tier.problems[0]).toContain('does not charge STRIPE_PRICE_STARTER');
+    // Nothing in the linkage report may carry a Price id: its reader is a
+    // world-readable Actions log.
+    expect(JSON.stringify(body.paymentLinks)).not.toContain('price_');
+  });
+
+  it('reports a deactivated link as found but not live', async () => {
+    stripeLinks.list = [{ id: 'plink_pro', url: PRO_LINK, active: false }];
+
+    const { tier } = await linkage('pro');
+    expect(tier).toMatchObject({
+      paymentLinkFound: true,
+      linkActive: false,
+      linkedPriceMatchesConfigured: true,
+      status: 'link_inactive',
+    });
+  });
+
+  it('reports a link with no line items as unmatched rather than vacuously matched', async () => {
+    stripeLinks.lineItems.set('plink_starter', []);
+
+    const { tier } = await linkage('starter');
+    expect(tier.lineItemCount).toBe(0);
+    expect(tier.linkedPriceMatchesConfigured).toBe(false);
+  });
+
+  it('honours a STRIPE_PAYMENT_LINK_* override and flags it when Stripe has no such link', async () => {
+    process.env.STRIPE_PAYMENT_LINK_STARTER = 'https://buy.stripe.com/retired_link';
+
+    const { tier } = await linkage('starter');
+    expect(tier.checkoutUrl).toBe('https://buy.stripe.com/retired_link');
+    expect(tier.paymentLinkFound).toBe(false);
+    expect(tier.status).toBe('link_not_found');
+  });
+
+  it('separates an unprovable linkage from a broken one when Stripe cannot be reached', async () => {
+    stripeLinks.listError = () => {
+      throw new stripePrices.StripeError('network');
+    };
+
+    const { tier } = await linkage('starter');
+    expect(tier.status).toBe('error');
+    expect(tier.linkedPriceMatchesConfigured).toBeNull();
+    expect(tier.problems[0]).toContain('unproven, not broken');
+  });
+});
+
+/**
  * The whole point of ADMIN_STATS_TOKEN: a bearer that reads the funnel must not
  * also be able to reset every free quota and log out every session. If any of
  * these four start passing the wrong way, the read-only grant is no longer read-only.
@@ -592,5 +1292,45 @@ describe('admin token scoping', () => {
     expect((await getStats(app, STATS_TOKEN)).status).toBe(200);
     // reset-free-quotas has no credential left to accept
     expect((await postReset(app, STATS_TOKEN)).status).toBe(500);
+  });
+});
+
+// ATY-271: an unset ADMIN_CRON_SECRET makes every reset-free-quotas run answer
+// 500, which is indistinguishable from any other failure to the GitHub Action.
+// It is knowable at boot, so it is said at boot.
+describe('reportAdminCronConfig', () => {
+  it('logs an actionable error when the cron secret is unset', async () => {
+    delete process.env.ADMIN_CRON_SECRET;
+    const { reportAdminCronConfig } = await import('../../src/api/admin');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(reportAdminCronConfig()).toBe(true);
+    expect(error).toHaveBeenCalledTimes(1);
+    const message = error.mock.calls[0]?.[0] as string;
+    expect(message).toContain('ADMIN_CRON_SECRET is not set');
+    expect(message).toContain('fly secrets set ADMIN_CRON_SECRET');
+
+    error.mockRestore();
+  });
+
+  it('treats a blank secret as unset', async () => {
+    process.env.ADMIN_CRON_SECRET = '   ';
+    const { reportAdminCronConfig } = await import('../../src/api/admin');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(reportAdminCronConfig()).toBe(true);
+
+    error.mockRestore();
+  });
+
+  it('stays quiet when the secret is configured', async () => {
+    process.env.ADMIN_CRON_SECRET = 'test_admin_secret';
+    const { reportAdminCronConfig } = await import('../../src/api/admin');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(reportAdminCronConfig()).toBe(false);
+    expect(error).not.toHaveBeenCalled();
+
+    error.mockRestore();
   });
 });
