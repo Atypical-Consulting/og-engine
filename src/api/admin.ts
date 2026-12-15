@@ -80,7 +80,23 @@ type PriceCheck = {
   priceId: string | null;
   status: 'ok' | 'not_configured' | 'not_found' | 'mismatch' | 'error';
   problems: string[];
-  stripe: { active: boolean; recurring: boolean; unitAmount: number | null; currency: string | null } | null;
+  stripe: {
+    active: boolean;
+    recurring: boolean;
+    unitAmount: number | null;
+    currency: string | null;
+    /**
+     * Whether `unitAmount` is the total a buyer pays or a base VAT is added to.
+     *
+     * `exclusive` means €99 is a base and destination VAT lands on top, so the
+     * EU B2C total is up to €119.79; `inclusive` means €99 is the total and the
+     * VAT comes out of our margin; `unspecified` means Stripe has no answer and
+     * will refuse to compute tax on this Price at all. The amount and the
+     * currency do not distinguish those three, and ATY-456 turns on which one
+     * it is (ATY-457).
+     */
+    taxBehavior: string;
+  } | null;
 };
 
 /**
@@ -114,6 +130,21 @@ type PaymentLinkCheck = {
   /** Every line item on that link is `STRIPE_PRICE_<PLAN>`. `false` is the ATY-40 failure mode. */
   linkedPriceMatchesConfigured: boolean | null;
   lineItemCount: number | null;
+  /**
+   * What this link invoices, as opposed to what it charges.
+   *
+   * `linkedPriceMatchesConfigured` proves the right Price is attached; it says
+   * nothing about whether VAT is added, whether a VAT id is collected, or
+   * whether an address is taken — and on a EUR subscription sold to EU
+   * businesses those three decide the total and whether the sale can be reverse
+   * charged. Until ATY-457 the only way to read them was to infer them from the
+   * `settingsMirroredFrom` block of a Payment Link *create*, which is a write.
+   * This makes them readable from the read-only route instead.
+   *
+   * `null` whenever no link was resolved, for the same reason the other
+   * link-derived fields are: an unproven setting must not read as a default.
+   */
+  taxSettings: { automaticTax: boolean; taxIdCollection: string; billingAddressCollection: string } | null;
   /** Never contains the substring `price_`: see the type doc above. */
   status: 'ok' | 'no_checkout_url' | 'link_not_found' | 'link_inactive' | 'env_var_unset' | 'wrong_price' | 'error';
   problems: string[];
@@ -138,7 +169,14 @@ function unresolvedLinkCheck(plan: string, checkoutUrl: string | null): Omit<Pay
     linkActive: null,
     linkedPriceMatchesConfigured: null,
     lineItemCount: null,
+    taxSettings: null,
   };
+}
+
+/** The three invoice-deciding settings of {@link LinkSettings}, for a link we did resolve. */
+function readTaxSettings(link: Stripe.PaymentLink): NonNullable<PaymentLinkCheck['taxSettings']> {
+  const { automaticTax, taxIdCollection, billingAddressCollection } = readLinkSettings(link);
+  return { automaticTax, taxIdCollection, billingAddressCollection };
 }
 
 /**
@@ -226,6 +264,10 @@ async function checkPaymentLinkPriceLinkage(stripe: Stripe): Promise<PaymentLink
         ...unresolvedLinkCheck(plan, checkoutUrl),
         paymentLinkFound: true,
         linkActive: link.active,
+        // The link object is in hand even though its line items are not, so the
+        // tax settings are known here. Reported rather than dropped: a failed
+        // line-item read says nothing about them.
+        taxSettings: readTaxSettings(link),
         status: 'error',
         problems: [`Could not read this link's line items (${stripeFailureCode(err)}), so the linkage is unproven.`],
       });
@@ -256,6 +298,7 @@ async function checkPaymentLinkPriceLinkage(stripe: Stripe): Promise<PaymentLink
       linkActive: link.active,
       linkedPriceMatchesConfigured: configured === null ? null : matches,
       lineItemCount,
+      taxSettings: readTaxSettings(link),
       status:
         problems.length === 0
           ? 'ok'
@@ -332,6 +375,11 @@ adminRoute.get('/admin/stripe-price-check', async (c) => {
           recurring: price.type === 'recurring',
           unitAmount: price.unit_amount,
           currency: price.currency,
+          // Stripe types this `'inclusive' | 'exclusive' | 'unspecified' | null`,
+          // and documents the null as `unspecified`. Reported, never asserted
+          // on: which of the three is correct is a tax question for the board
+          // (ATY-456), not a config fault this route gets to call a `problem`.
+          taxBehavior: price.tax_behavior ?? 'unspecified',
         },
       });
     } catch (err) {

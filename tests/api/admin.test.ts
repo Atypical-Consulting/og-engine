@@ -1183,6 +1183,31 @@ describe('GET /admin/stripe-price-check', () => {
     expect(scale.problems).toEqual(['Price is in usd, expected eur.']);
   });
 
+  // ATY-457. `unit_amount` alone does not say whether €99 is the total or a base
+  // VAT is added to, and ATY-456 turns on exactly that. The three values are
+  // reported verbatim, including the `unspecified` Stripe writes as a null.
+  it('reports each Price tax_behavior, defaulting a null to unspecified', async () => {
+    stripePrices.retrieve = async (id: string) => {
+      if (id === 'price_starter') return { ...livePrice(id, 1000), tax_behavior: 'inclusive' };
+      if (id === 'price_pro') return { ...livePrice(id, 3900), tax_behavior: 'exclusive' };
+      if (id === 'price_scale') return { ...livePrice(id, 9900), tax_behavior: null };
+      throw resourceMissing(id);
+    };
+
+    const res = await getPriceCheck(await createApp(), 'test_admin_secret');
+    const body = await res.json();
+    expect(
+      body.checks.map((c: { plan: string; stripe: { taxBehavior: string } }) => [c.plan, c.stripe.taxBehavior]),
+    ).toEqual([
+      ['starter', 'inclusive'],
+      ['pro', 'exclusive'],
+      ['scale', 'unspecified'],
+    ]);
+    // Reported, not judged: which behaviour is correct is a tax question, so an
+    // `exclusive` Price must not turn the money-path verdict red.
+    expect(body.ok).toBe(true);
+  });
+
   it('never echoes the Stripe secret key', async () => {
     const app = await createApp();
     const res = await getPriceCheck(app, 'test_admin_secret');
@@ -1315,6 +1340,46 @@ describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
     expect(tier.status).toBe('error');
     expect(tier.linkedPriceMatchesConfigured).toBeNull();
     expect(tier.problems[0]).toContain('unproven, not broken');
+  });
+
+  // ATY-457. Before this, the only read of these three on a live link came out
+  // of a Payment Link *create* response (`settingsMirroredFrom`), so answering
+  // "does Pro collect a VAT id?" cost a live write. Read-only now.
+  it("reports each live link's own tax, tax-id and address collection", async () => {
+    stripeLinks.list = [
+      { id: 'plink_starter', url: STARTER_LINK, active: true, billing_address_collection: 'required' },
+      {
+        id: 'plink_pro',
+        url: PRO_LINK,
+        active: true,
+        automatic_tax: { enabled: true },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+      },
+    ];
+
+    const { body, tier } = await linkage('pro');
+    expect(tier.taxSettings).toEqual({
+      automaticTax: true,
+      taxIdCollection: 'if_supported',
+      billingAddressCollection: 'auto',
+    });
+    // Stripe's own documented defaults, not nulls: a link that reports nothing
+    // for these fields does collect nothing, and that is the answer.
+    expect(body.paymentLinks.checks.find((c: { plan: string }) => c.plan === 'starter').taxSettings).toEqual({
+      automaticTax: false,
+      taxIdCollection: 'disabled',
+      billingAddressCollection: 'required',
+    });
+    // Still nothing a world-readable log may not carry.
+    expect(JSON.stringify(body.paymentLinks)).not.toContain('price_');
+    expect(JSON.stringify(body.paymentLinks)).not.toContain('plink_');
+  });
+
+  it('leaves the settings null for a tier with no resolved link, rather than reporting defaults', async () => {
+    const { body } = await linkage('scale');
+    // Scale has no link here. `{ automaticTax: false }` would read as "measured
+    // and off" for a link that was never found at all.
+    expect(body.paymentLinks.checks.find((c: { plan: string }) => c.plan === 'scale').taxSettings).toBeNull();
   });
 });
 
