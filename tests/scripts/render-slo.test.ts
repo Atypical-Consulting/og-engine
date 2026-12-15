@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   BASELINES,
@@ -180,5 +181,66 @@ describe('BASELINES', () => {
         expect(baseline.bytes, `${platform}/${key} bytes`).toBeGreaterThan(0);
       }
     }
+  });
+});
+
+/**
+ * The probe's three exit codes mean different things and want different words.
+ * That distinction lives in the workflow's `if:` gates, not in TypeScript, so it
+ * is asserted against the file text — a regex is enough to fail when someone
+ * widens a gate back to `!= '0'`, which is the mistake this guards.
+ *
+ * Why it matters: a `2` means the probe measured nothing. Reported as a breach,
+ * a reviewer reasonably responds by updating a baseline, which pins a fiction
+ * and leaves both signals permanently blind. Found in review of ATY-490.
+ */
+describe('render-slo-probe.yml — exit codes are not conflated', () => {
+  const workflow = readFileSync(new URL('../../.github/workflows/render-slo-probe.yml', import.meta.url), 'utf8');
+
+  /** The `if:` expression of a named step, with whitespace collapsed. */
+  function gate(stepName: string): string {
+    const match = workflow.match(new RegExp(`- name: ${stepName}\\n\\s+if: (.+)\\n`));
+    expect(match, `step "${stepName}" not found, or has no if: gate`).not.toBeNull();
+    return (match as RegExpMatchArray)[1].replace(/\s+/g, ' ').trim();
+  }
+
+  it('reports a breach only on exit 1, never on a bare "not zero"', () => {
+    for (const step of ['Comment on the PR', 'File or append the rolling breach issue']) {
+      expect(gate(step), step).toContain("steps.probe.outputs.exit_code == '1'");
+      expect(gate(step), step).not.toContain("exit_code != '0'");
+    }
+  });
+
+  it('gives "could not measure" its own channel, excluding both 0 and 1', () => {
+    for (const step of [
+      'Comment on the PR when the probe could not measure',
+      'File or append the rolling could-not-measure issue',
+    ]) {
+      expect(gate(step), step).toContain("exit_code != '0'");
+      expect(gate(step), step).toContain("exit_code != '1'");
+    }
+  });
+
+  it('files the could-not-measure issue on a separate rolling thread', () => {
+    const titles = [...workflow.matchAll(/const TITLE = '([^']+)'/g)].map((m) => m[1]);
+    expect(titles).toHaveLength(2);
+    expect(new Set(titles).size, 'both rolling issues would append to one thread').toBe(2);
+  });
+
+  it('names the empty exit code rather than leaving it to the catch-all', () => {
+    // An earlier step failing means the probe never ran and the output is ''.
+    expect(workflow).toContain('"")');
+    expect(workflow).toMatch(/never ran, so nothing was measured/);
+  });
+
+  it('comments the baseline block only while a platform is unseeded', () => {
+    expect(gate('Comment the baseline block while the platform is unseeded')).toContain("exit_code == '0'");
+    // Bounded by the report's own heading, so it stops once a block is committed.
+    expect(workflow).toContain("report.includes('Baseline block for')");
+  });
+
+  it('pins upload-artifact to the version the rest of CI uses', () => {
+    expect(workflow).toContain('actions/upload-artifact@v7');
+    expect(workflow).not.toContain('actions/upload-artifact@v4');
   });
 });

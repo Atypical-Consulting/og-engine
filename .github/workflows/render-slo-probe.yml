@@ -47,6 +47,17 @@ name: Render SLO probe
 #                    rather than duplicated, same as reset-free-quotas-watchdog.yml.
 #                    Nobody reads a scheduled Actions failure; an issue is the
 #                    channel this team actually works from.
+#
+# Three outcomes, three messages, never conflated (ATY-490 review):
+#   exit 1  -> "breach". The numbers moved. Fix it, or move the baseline and say why.
+#   exit 2  -> "could not measure". Nothing was asserted. Fix the probe, and do
+#              NOT touch a baseline. Its own PR comment and its own rolling issue,
+#              because a reviewer told "payload size moved" when the truth is "the
+#              container never came up" updates a baseline in response to a bug.
+#   exit 0 + no baseline for the platform
+#           -> the one green-run comment, bounded to once per platform: the
+#              measurement is otherwise readable only inside an Actions log, and
+#              the person who must commit the block is this PR's reviewer.
 # Full runbook, including the escalation path: docs/analysis/render-slo.md
 
 on:
@@ -204,7 +215,7 @@ jobs:
 
       - name: Upload the measurement
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: render-slo-probe
           path: |
@@ -217,8 +228,15 @@ jobs:
       # On a PR the reviewer is the destination and is already looking, so the
       # comment is a convenience on top of the failing check. Only on a breach:
       # a green comment on every lockfile PR is how a channel gets muted.
+      #
+      # `== '1'` and not `!= '0'`, because exit 2 means "could not measure" and
+      # the two want opposite responses from the reviewer. Telling them "payload
+      # size moved past its baseline" when the real news is "the container never
+      # came up" invites a baseline update in response to a broken probe, which
+      # is the one reaction the final step explicitly warns against. Exit 2 gets
+      # its own comment below.
       - name: Comment on the PR
-        if: github.event_name == 'pull_request' && steps.probe.outputs.exit_code != '0'
+        if: github.event_name == 'pull_request' && steps.probe.outputs.exit_code == '1'
         uses: actions/github-script@v8
         with:
           script: |
@@ -255,13 +273,106 @@ jobs:
               body,
             });
 
+      # Exit 2, or anything the probe step did not account for. Same channel as
+      # a breach, deliberately different words: this is not a finding about the
+      # service, it is the probe reporting that it has nothing to say. Separated
+      # because the reviewer's correct action differs — fix the probe, do not
+      # touch a baseline — and because a reviewer who learns that a red probe
+      # sometimes means nothing is a reviewer who stops reading it.
+      - name: Comment on the PR when the probe could not measure
+        if: github.event_name == 'pull_request' && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            // Not readFileSync directly: when the probe step is skipped entirely
+            // the file never exists, and a stack trace here would replace the
+            // diagnosis with a different, wronger one.
+            const report = fs.existsSync('probe-report.txt')
+              ? fs.readFileSync('probe-report.txt', 'utf8').trim()
+              : '(no report file — the probe step did not run)';
+            const code = ${{ toJSON(steps.probe.outputs.exit_code) }} || '(step did not run)';
+            const body = [
+              '## Render SLO probe: could not measure',
+              '',
+              `The probe exited \`${code}\`. **This is not a latency or payload size finding.**`,
+              'Nothing was asserted about this PR, in either direction — a green probe and this',
+              'are equally uninformative about whether the render path got slower or heavier.',
+              '',
+              '**Do not update a baseline in response to this comment.** Likely causes, in',
+              'the order they actually happen:',
+              '',
+              '- the container never became healthy (see `server.log` in the run artifact);',
+              '- `/render` answered 401, meaning `AUTH_ENABLED` was not the literal `false`;',
+              '- the `X-Cache: miss` assertion tripped, meaning samples were served from the',
+              '  LRU and the measurement would have been a fiction.',
+              '',
+              'Runbook: `docs/analysis/render-slo.md` §6.',
+              '',
+              '<details><summary>Report, such as it is</summary>',
+              '',
+              '```',
+              report,
+              '```',
+              '',
+              '</details>',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      # The one green-run comment there is, and it is bounded: it only appears
+      # while a platform has no committed baseline, which is true exactly once
+      # per platform. It exists because the measurement is otherwise readable
+      # only inside an Actions log, and the person who has to commit the block
+      # is the reviewer of this PR. A number nobody can retrieve is the same
+      # problem as an alert nobody reads.
+      - name: Comment the baseline block while the platform is unseeded
+        if: github.event_name == 'pull_request' && steps.probe.outputs.exit_code == '0'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            if (!fs.existsSync('probe-report.txt')) return;
+            const report = fs.readFileSync('probe-report.txt', 'utf8');
+            // The probe prints this heading only when a case has no baseline to
+            // compare against (or when --emit-baselines was passed by hand).
+            if (!report.includes('Baseline block for')) {
+              core.info('Baselines present for this platform — no comment, by design.');
+              return;
+            }
+            const body = [
+              '## Render SLO probe: measured, gated nothing',
+              '',
+              'This platform has no committed baseline, so the probe measured the workload',
+              'and asserted **nothing**. The check is green because "I have no baseline" is',
+              'not a regression — it is not green because the numbers are fine.',
+              '',
+              'Commit the block below into `BASELINES` in `scripts/lib/render-slo.ts` in this',
+              'PR to start gating. Read the figures first: a baseline captured from a bad',
+              'build pins the regression as normal forever.',
+              '',
+              '```',
+              report.trim(),
+              '```',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
       # A scheduled run has no PR and no reviewer. A failed Actions schedule is
       # not a channel anybody reads, which is the exact failure mode this card
       # exists to end — so it becomes an issue, on one rolling thread so a
       # persistent breach appends instead of filing a new card every morning.
       # Same mechanism as reset-free-quotas-watchdog.yml.
       - name: File or append the rolling breach issue
-        if: github.event_name == 'schedule' && steps.probe.outputs.exit_code != '0'
+        if: github.event_name == 'schedule' && steps.probe.outputs.exit_code == '1'
         uses: actions/github-script@v8
         with:
           script: |
@@ -306,6 +417,60 @@ jobs:
               core.setFailed(`Render SLO breach — filed #${created.data.number}`);
             }
 
+      # The scheduled twin of the "could not measure" PR comment, on its own
+      # rolling thread rather than appended to the breach one. Same label, so it
+      # is one channel to watch; different title, so "the numbers moved" and
+      # "the probe stopped working" do not interleave in a single thread where
+      # the second reads as more of the first. A silently broken daily probe is
+      # the exact shape of the failure ATY-490 exists to end, so it gets a card.
+      - name: File or append the rolling could-not-measure issue
+        if: github.event_name == 'schedule' && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const LABEL = 'render-slo';
+            const TITLE = 'Render SLO probe could not take a measurement';
+            const { owner, repo } = context.repo;
+            const report = fs.existsSync('probe-report.txt')
+              ? fs.readFileSync('probe-report.txt', 'utf8').trim()
+              : '(no report file — the probe step did not run)';
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const code = ${{ toJSON(steps.probe.outputs.exit_code) }} || '(step did not run)';
+
+            const body = [
+              `**Probed \`${context.sha}\` on \`linux/amd64\`.** Exit \`${code}\`. Run: ${runUrl}`,
+              '',
+              '**This is not a latency or payload size finding, and no baseline should be',
+              'updated in response to it.** The daily probe asserted nothing, which means',
+              'render latency and payload size are currently unwatched — the state this',
+              'check exists to end.',
+              '',
+              'What to check, in order:',
+              '',
+              '1. `server.log` in the run artifact — did the container become healthy at all?',
+              '2. Did `/render` answer 401? `AUTH_ENABLED` must be the literal string `false`.',
+              '3. Did the `X-Cache: miss` assertion trip? Samples served from the LRU would',
+              '   have reported a ~0 ms P50 and a green check, so the probe refuses to.',
+              '',
+              'Escalation and suppression rules: `docs/analysis/render-slo.md`.',
+              '',
+              '```',
+              report,
+              '```',
+            ].join('\n');
+
+            const open = await github.rest.issues.listForRepo({ owner, repo, state: 'open', labels: LABEL });
+            const existing = open.data.find((i) => i.title === TITLE);
+
+            if (existing) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: existing.number, body });
+              core.setFailed(`Render SLO probe could not measure — appended to #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({ owner, repo, title: TITLE, body, labels: [LABEL] });
+              core.setFailed(`Render SLO probe could not measure — filed #${created.data.number}`);
+            }
+
       # The probe step swallowed its exit code so the reporting steps could run.
       # Restore the verdict here, and keep the three outcomes distinguishable:
       # 0 measured and fine, 1 measured and bad, 2 could not measure. Conflating
@@ -325,6 +490,14 @@ jobs:
               ;;
             2)
               echo "::error::The render SLO probe could not take a measurement at all (target unreachable, auth required, or the cache assertion tripped). This is NOT a latency or size finding — do not update a baseline in response to it. See the job summary."
+              exit 1
+              ;;
+            "")
+              # The probe step never ran, so an earlier step failed — almost
+              # always `Start the image`, which prints its own ::error:: first.
+              # Named rather than left to the catch-all so the log does not read
+              # "the probe exited , which this workflow has no diagnosis for".
+              echo "::error::The render SLO probe never ran, so nothing was measured. An earlier step failed — see above, and server.log in the artifact. This is NOT a latency or size finding."
               exit 1
               ;;
             *)

@@ -159,6 +159,24 @@ it turns out too tight. A flag is reversible in one edit.
 | **Daily schedule** (05:17 UTC) | **One rolling GitHub issue** labelled `render-slo` | Nobody reads a failed scheduled Actions run. An issue is the channel this team actually works from. Same mechanism as `reset-free-quotas-watchdog.yml`. |
 | **`workflow_dispatch`** | Job summary + artifact | On-demand, no alert. |
 
+### Three outcomes, three messages
+
+The destination is the same; the words are not. Conflating them is how a probe
+teaches people to ignore it.
+
+| Exit | What it means | Channel | Correct response |
+|---|---|---|---|
+| **1** | Measured, and a signal moved past baseline | PR: *"breach"* comment. Schedule: rolling issue **"Render SLO breach: latency or payload size moved"** | Fix/pin it, or move the baseline in that PR and say why |
+| **2** (or the step never ran) | **Nothing was asserted.** Target unreachable, `/render` answered 401, or the `X-Cache: miss` assertion tripped | PR: *"could not measure"* comment. Schedule: rolling issue **"Render SLO probe could not take a measurement"**, same `render-slo` label, separate thread | Fix the probe or the target. **Never update a baseline in response to this.** |
+| **0**, platform unseeded | Measured, gated nothing | PR comment carrying the baseline block | Read the figures, then commit the block |
+
+Exit 2 is deliberately **not** reported as a breach. A reviewer told *"payload
+size moved past its baseline"* when the truth is *"the container never came up"*
+will reasonably update a baseline, which pins a fiction. The exit-2 thread is
+separate from the breach thread for the same reason: a silently broken daily
+probe is the exact failure shape ATY-490 exists to end, so it gets its own card
+rather than reading as more of an ongoing regression.
+
 `bun.lock` is the **first** path trigger because that is how the regression
 arrived. A render-path probe that does not trigger on dependency changes would
 have watched that exact PR go by.
@@ -174,12 +192,25 @@ live for eight days; daily caps that exposure at about one.
   to the open `render-slo` issue if one exists, and only files a new one if
   none does. A breach that persists for a week is one thread with seven
   comments, not seven cards.
-- **PR comments only on breach.** No success comment, ever.
+- **PR comments only on breach, with one bounded exception.** While a platform
+  has no committed baseline, a green run comments the baseline block — because
+  the measurement is otherwise readable only inside an Actions log, and the
+  person who must commit it is that PR's reviewer. It stops the moment the
+  block lands, so it fires once per platform, not once per PR.
 - **No baseline is not a breach.** A platform with no committed baseline
   reports, prints the block to commit, and exits 0. This follows the house
   posture for probes (`container-memory-probe.yml`, `stripe-price-probe.yml`):
   fail only when the probe could not be taken, because a green check meaning
   "I measured nothing" is the lie to avoid.
+
+### Standing owner
+
+**The Growth Engineer owns this probe's own failure modes**, indefinitely and
+not just until ATY-490 closes. That means: an exit-2 rolling issue, a probe that
+has gone quiet, a baseline that has drifted into meaninglessness, and the daily
+run's build cost. A forever-running check with no named owner becomes a muted
+check — see ATY-178 for the shape to avoid. If that ownership needs to move, it
+moves to a named agent in this file, not to nobody.
 
 ### Escalation
 
