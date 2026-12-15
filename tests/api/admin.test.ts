@@ -21,13 +21,32 @@ const stripePrices = vi.hoisted(() => {
   return {
     StripeError,
     retrieve: null as ((id: string) => Promise<unknown>) | null,
-    /** Payment Links on the account, newest first, as `paymentLinks.list` returns them. */
-    links: [] as { id: string; url: string; active: boolean }[],
-    /** Line-item price ids per Payment Link id. */
-    lineItems: {} as Record<string, (string | null)[]>,
-    listLinksError: null as (() => never) | null,
   };
 });
+
+/**
+ * The Payment Link side of the same mocked account — the single fixture for
+ * every `paymentLinks.*` call, read and write. `created` records every
+ * `paymentLinks.create` call so a test can assert on the price id that was
+ * actually sent — the one thing ATY-400 had to get right.
+ */
+const stripeLinks = vi.hoisted(() => ({
+  /** Payment Links on the account, newest first, as `paymentLinks.list` returns them. */
+  list: [] as unknown[],
+  /** Line items per Payment Link id, already in Stripe's `{ price: { id } }` shape. */
+  lineItems: new Map<string, unknown[]>(),
+  /** `has_more` on the link page; `true` is what makes a `link_not_found` inconclusive. */
+  hasMore: false,
+  /** Makes `paymentLinks.list` throw, to separate an unprovable linkage from a broken one. */
+  listError: null as (() => never) | null,
+  created: [] as { params: Record<string, unknown>; options: Record<string, unknown> | undefined }[],
+  createRejectsWith: null as Error | null,
+}));
+
+/** A line item charging `priceId`, as `listLineItems` returns it. `null` is an item with no price. */
+function lineItem(priceId: string | null) {
+  return priceId === null ? {} : { price: { id: priceId } };
+}
 
 vi.mock('stripe', () => {
   // biome-ignore lint/complexity/useArrowFunction: function keyword required for `new Stripe()` constructor mock
@@ -38,15 +57,24 @@ vi.mock('stripe', () => {
       },
       paymentLinks: {
         list: vi.fn().mockImplementation(async () => {
-          stripePrices.listLinksError?.();
-          return { data: stripePrices.links, has_more: false };
+          stripeLinks.listError?.();
+          return { data: stripeLinks.list, has_more: stripeLinks.hasMore };
         }),
-        listLineItems: vi.fn().mockImplementation(async (linkId: string) => ({
-          data: (stripePrices.lineItems[linkId] ?? []).map((priceId) =>
-            priceId === null ? {} : { price: { id: priceId } },
-          ),
+        listLineItems: vi.fn().mockImplementation(async (id: string) => ({
+          data: stripeLinks.lineItems.get(id) ?? [],
           has_more: false,
         })),
+        create: vi
+          .fn()
+          .mockImplementation(async (params: Record<string, unknown>, options?: Record<string, unknown>) => {
+            if (stripeLinks.createRejectsWith) throw stripeLinks.createRejectsWith;
+            stripeLinks.created.push({ params, options });
+            const id = `plink_${stripeLinks.created.length}`;
+            // Stripe echoes the created object back, which is what the route
+            // reads its `settings` off; mirroring that here keeps the response
+            // body in the tests honest.
+            return { id, url: `https://buy.stripe.com/${id}`, ...params };
+          }),
       },
     };
   });
@@ -84,14 +112,12 @@ beforeEach(() => {
     if (id === 'price_scale') return livePrice(id, 9900);
     throw resourceMissing(id);
   };
-  // The healthy world: one live Payment Link per buyable tier, each charging the
-  // Price its tier provisions from. Scale has no link, as in production.
-  stripePrices.links = [
-    { id: 'plink_starter', url: STARTER_LINK, active: true },
-    { id: 'plink_pro', url: PRO_LINK, active: true },
-  ];
-  stripePrices.lineItems = { plink_starter: ['price_starter'], plink_pro: ['price_pro'] };
-  stripePrices.listLinksError = null;
+  stripeLinks.list = [];
+  stripeLinks.lineItems = new Map();
+  stripeLinks.hasMore = false;
+  stripeLinks.listError = null;
+  stripeLinks.created = [];
+  stripeLinks.createRejectsWith = null;
   delete process.env.STRIPE_PAYMENT_LINK_STARTER;
   delete process.env.STRIPE_PAYMENT_LINK_PRO;
   delete process.env.STRIPE_PAYMENT_LINK_SCALE;
@@ -131,9 +157,249 @@ function getStats(app: Hono, secret?: string) {
   return app.request('/admin/stats', { method: 'GET', headers });
 }
 
+function postPaymentLink(app: Hono, plan: string, secret?: string) {
+  const headers: Record<string, string> = {};
+  if (secret) headers.Authorization = `Bearer ${secret}`;
+  return app.request(`/admin/payment-links/${plan}`, { method: 'POST', headers });
+}
+
 function hoursAgo(hours: number): Date {
   return new Date(Date.now() - hours * 60 * 60 * 1000);
 }
+
+describe('POST /admin/payment-links/:plan', () => {
+  it('creates the link against the configured Price id, never a new price', async () => {
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({
+      plan: 'scale',
+      priceId: 'price_scale',
+      envVar: 'STRIPE_PAYMENT_LINK_SCALE',
+      url: 'https://buy.stripe.com/plink_1',
+      created: true,
+    });
+
+    // The whole failure this route exists to prevent: a second €99 price that
+    // charges the card and maps to no plan. There is no `price_data` here, only
+    // the id STRIPE_PRICE_SCALE already names.
+    expect(stripeLinks.created).toHaveLength(1);
+    expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
+    expect(stripeLinks.created[0].options).toMatchObject({
+      idempotencyKey: 'og-engine:payment-link:scale:price_scale',
+    });
+  });
+
+  it('reuses an existing active link on the same price instead of making a second one', async () => {
+    stripeLinks.list = [{ id: 'plink_live', url: 'https://buy.stripe.com/plink_live', line_items: null }];
+    stripeLinks.lineItems.set('plink_live', [{ price: { id: 'price_scale' } }]);
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      paymentLinkId: 'plink_live',
+      url: 'https://buy.stripe.com/plink_live',
+      created: false,
+    });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('matches an expanded link without a second round trip', async () => {
+    stripeLinks.list = [
+      {
+        id: 'plink_expanded',
+        url: 'https://buy.stripe.com/plink_expanded',
+        line_items: { data: [{ price: { id: 'price_scale' } }] },
+      },
+    ];
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ paymentLinkId: 'plink_expanded', created: false });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('ignores an active link for a different tier', async () => {
+    stripeLinks.list = [
+      {
+        id: 'plink_pro',
+        url: 'https://buy.stripe.com/plink_pro',
+        line_items: { data: [{ price: { id: 'price_pro' } }] },
+      },
+    ];
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(201);
+    expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
+  });
+
+  // The quiet half of ATY-400. A link made from Stripe's defaults collects no
+  // VAT, no tax id and no billing address, so Scale would invoice differently
+  // from the hand-made Pro link at the same amount. Same price, different total.
+  describe('settings parity with the tier we already sell', () => {
+    /** The live Pro link, at the URL `DEFAULT_PAYMENT_LINKS.pro` sends buyers to. */
+    function proLink() {
+      return {
+        id: 'plink_pro_live',
+        url: 'https://buy.stripe.com/7sY5kDcH26sI73IafFfAc01',
+        line_items: { data: [{ price: { id: 'price_pro' } }] },
+        allow_promotion_codes: true,
+        automatic_tax: { enabled: true, liability: null },
+        billing_address_collection: 'required',
+        customer_creation: 'always',
+        phone_number_collection: { enabled: false },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+        after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        // A commercial term of Pro, not a presentation setting. Must not travel.
+        subscription_data: { trial_period_days: 14 },
+      };
+    }
+
+    it('copies tax, promotion codes and address collection from the Pro link', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(201);
+      expect(stripeLinks.created[0].params).toEqual({
+        allow_promotion_codes: true,
+        automatic_tax: { enabled: true },
+        billing_address_collection: 'required',
+        customer_creation: 'always',
+        phone_number_collection: { enabled: false },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+        after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        line_items: [{ price: 'price_scale', quantity: 1 }],
+      });
+
+      const body = await res.json();
+      expect(body.settingsMirroredFrom).toEqual({ plan: 'pro', paymentLinkId: 'plink_pro_live' });
+      expect(body.settings).toEqual({
+        allowPromotionCodes: true,
+        automaticTax: true,
+        taxIdCollection: 'if_supported',
+        billingAddressCollection: 'required',
+        customerCreation: 'always',
+        phoneNumberCollection: false,
+        afterCompletion: 'redirect',
+      });
+      expect(body.warnings).toEqual([]);
+    });
+
+    it('never copies subscription_data — a trial is a commercial term of its own tier', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0].params).not.toHaveProperty('subscription_data');
+    });
+
+    it('keys the create call on the reference link, so a later reference is not refused as a reused key', async () => {
+      stripeLinks.list = [proLink()];
+
+      const app = await createApp();
+      await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(stripeLinks.created[0].options).toMatchObject({
+        idempotencyKey: 'og-engine:payment-link:scale:price_scale:plink_pro_live',
+      });
+    });
+
+    it('says so loudly when there is no tier to copy from, instead of quietly shipping Stripe defaults', async () => {
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      const body = await res.json();
+      expect(body.settingsMirroredFrom).toBeNull();
+      expect(body.warnings).toHaveLength(1);
+      expect(body.warnings[0]).toContain('no automatic tax');
+    });
+
+    it('reports drift on a link that already exists rather than calling it done', async () => {
+      stripeLinks.list = [
+        proLink(),
+        {
+          id: 'plink_scale_handmade',
+          url: 'https://buy.stripe.com/plink_scale_handmade',
+          line_items: { data: [{ price: { id: 'price_scale' } }] },
+          // Made by hand with the boxes left unticked.
+          allow_promotion_codes: false,
+          automatic_tax: { enabled: false, liability: null },
+          billing_address_collection: 'auto',
+          customer_creation: 'always',
+          phone_number_collection: { enabled: false },
+          tax_id_collection: { enabled: false, required: 'never' },
+          after_completion: { type: 'redirect', redirect: { url: 'https://og-engine.com/dashboard?welcome=1' } },
+        },
+      ];
+
+      const app = await createApp();
+      const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.created).toBe(false);
+      expect(body.warnings).toEqual([
+        'allowPromotionCodes is false here and true on pro.',
+        'automaticTax is false here and true on pro.',
+        'taxIdCollection is "disabled" here and "if_supported" on pro.',
+        'billingAddressCollection is "auto" here and "required" on pro.',
+      ]);
+      expect(stripeLinks.created).toHaveLength(0);
+    });
+  });
+
+  it('refuses a tier whose Price id is not configured rather than guessing one', async () => {
+    delete process.env.STRIPE_PRICE_SCALE;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: 'price_not_configured' });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('rejects an unknown tier', async () => {
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'enterprise', 'test_admin_secret');
+
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: 'unknown_plan' });
+  });
+
+  it('requires the cron secret — the stats token must not reach a Stripe write', async () => {
+    process.env.ADMIN_STATS_TOKEN = 'stats_only';
+    const app = await createApp();
+
+    expect((await postPaymentLink(app, 'scale')).status).toBe(401);
+    expect((await postPaymentLink(app, 'scale', 'stats_only')).status).toBe(401);
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('never echoes a Stripe error message back to the caller', async () => {
+    const err = new stripePrices.StripeError('Invalid API Key provided: sk_live_***************1234');
+    err.code = 'api_key_expired';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    const body = await res.text();
+    expect(body).toContain('api_key_expired');
+    expect(body).not.toContain('1234');
+  });
+});
 
 /** Signup written the way production writes it: ISO-8601 with a `Z` suffix. */
 function seedUser(email: string, plan: Plan, signupHoursAgo: number, stripeCustomerId?: string) {
@@ -470,6 +736,19 @@ describe('GET /admin/stripe-price-check', () => {
  * that if the two ever come apart, something fails before a card does.
  */
 describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
+  // The healthy world: one live Payment Link per buyable tier, each charging the
+  // Price its tier provisions from. Scale has no link, as in production.
+  beforeEach(() => {
+    stripeLinks.list = [
+      { id: 'plink_starter', url: STARTER_LINK, active: true },
+      { id: 'plink_pro', url: PRO_LINK, active: true },
+    ];
+    stripeLinks.lineItems = new Map([
+      ['plink_starter', [lineItem('price_starter')]],
+      ['plink_pro', [lineItem('price_pro')]],
+    ]);
+  });
+
   async function linkage(plan: string) {
     const res = await getPriceCheck(await createApp(), 'test_admin_secret');
     const body = await res.json();
@@ -515,7 +794,7 @@ describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
         : id === 'price_pro'
           ? livePrice(id, 3900)
           : livePrice(id, 9900);
-    stripePrices.lineItems = { plink_starter: ['price_starter_old'], plink_pro: ['price_pro'] };
+    stripeLinks.lineItems.set('plink_starter', [lineItem('price_starter_old')]);
 
     const { body, tier } = await linkage('starter');
     expect(body.ok).toBe(true); // the Price config itself is still perfect
@@ -530,7 +809,7 @@ describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
   });
 
   it('reports a deactivated link as found but not live', async () => {
-    stripePrices.links = [{ id: 'plink_pro', url: PRO_LINK, active: false }];
+    stripeLinks.list = [{ id: 'plink_pro', url: PRO_LINK, active: false }];
 
     const { tier } = await linkage('pro');
     expect(tier).toMatchObject({
@@ -542,7 +821,7 @@ describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
   });
 
   it('reports a link with no line items as unmatched rather than vacuously matched', async () => {
-    stripePrices.lineItems = { plink_starter: [], plink_pro: ['price_pro'] };
+    stripeLinks.lineItems.set('plink_starter', []);
 
     const { tier } = await linkage('starter');
     expect(tier.lineItemCount).toBe(0);
@@ -559,7 +838,7 @@ describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
   });
 
   it('separates an unprovable linkage from a broken one when Stripe cannot be reached', async () => {
-    stripePrices.listLinksError = () => {
+    stripeLinks.listError = () => {
       throw new stripePrices.StripeError('network');
     };
 
