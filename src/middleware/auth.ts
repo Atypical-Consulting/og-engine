@@ -15,9 +15,12 @@ import { getRenderAudit, UNATTRIBUTED_FORMAT } from './render-audit';
 // Plan feature access per DECISIONS.md
 // Output formats are never gated: png, webp and pdf all cost one render on every
 // plan, including Free (ATY-188). Do not add `webp` back without a ruling.
+// The `cdn` gate was removed as unimplemented (ATY-367): no route called
+// planGate('cdn'), nothing emitted Cache-Control/ETag, and there is no CDN in
+// front of the API. Response caching is the in-process LRU in
+// src/engine/image-cache.ts, which runs on every plan.
 const FEATURE_GATES: Record<string, Plan[]> = {
   batch: ['pro', 'scale'],
-  cdn: ['pro', 'scale'],
   custom_templates: ['scale'],
 };
 

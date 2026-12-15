@@ -197,7 +197,7 @@ A request-based `hard_limit` is therefore a floor on safety, not a guarantee. If
 - **Caching:** Place a CDN (Cloudflare, Fastly) in front of the API if you serve the same OG images repeatedly. Cache on the full request URL + body hash with a 24h TTL.
 - **Rate limiting:** The self-hosted image has no built-in rate limiting. Add Nginx or Traefik rate limiting in front if needed.
 
-For managed hosting with automatic scaling, CDN, and zero infrastructure work, see [Pricing](/pricing/).
+For managed hosting with zero infrastructure work — we run the machine, the quota, and the uptime checks — see [Pricing](/pricing/). The CDN above stays your call either way: the hosted API caches rendered images in process (`X-Cache: hit`, 200 entries) and does not sit behind one.
 
 ## Next Steps
 
