@@ -32,6 +32,13 @@ on:
       - 'Dockerfile'
       - 'scripts/probe-batch-oom.sh'
       - '.github/workflows/batch-oom-probe.yml'
+      # A dependency bump can move this measurement as far as a code change can:
+      # `@napi-rs/canvas` 1.2.1 encodes a Story PNG to ~865 KB where 1.0.11
+      # encodes it to ~135 KB, and the render gate's budget is derived against
+      # the retained-output floor that number sets. So the encoder gets measured
+      # when it changes, rather than inheriting a ladder run on the old one.
+      - 'package.json'
+      - 'bun.lock'
   workflow_dispatch:
     inputs:
       refs:

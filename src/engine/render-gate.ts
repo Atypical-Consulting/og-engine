@@ -69,17 +69,19 @@
  *
  *   [[vm]] memory in fly.toml                        512 MB
  *   − warm floor, service up and idle               − 92 MB  measured, ATY-235/241
- *   − image cache when full                         − 73 MB  IMAGE_CACHE_MAX (200)
- *                                                            x ~374 KB measured per
- *                                                            entry; a long-running
- *                                                            machine runs with a full
- *                                                            cache, so this is spent
+ *   − image cache ceiling                           − 64 MB  `imageCacheMaxBytes()`;
+ *                                                            a byte ceiling, so this
+ *                                                            term is exact whatever
+ *                                                            the format mix and the
+ *                                                            encoder do, and a
+ *                                                            long-running machine
+ *                                                            runs with it full
  *   − batch response floor                          −196 MB  BATCH_RESPONSE_MB below
  *   − headroom, docs site + fit error               − 88 MB  HEADROOM_MB below
  *   ----------------------------------------------------------------------
- *   =  63 MB available for unreclaimed framebuffer
+ *   =  72 MB available for unreclaimed framebuffer
  *   ÷ 2.56 MB per OG-equivalent unit                         measured, below
- *   =  24 units   (24 OG renders, or 8 Story, before anything queues)
+ *   =  28 units   (28 OG renders, or 10 Story, before anything queues)
  *
  * The sweep it is read against — 50-item Story batch, peak RSS above the warm
  * floor, one event-loop turn per admitted render, same wall clock throughout:
@@ -89,21 +91,49 @@
  *
  * 196 MB is the asymptote: the retained encoded output plus `buildZip`'s
  * concatenation, which no budget can reduce. 2.56 MB/unit is the slope,
- * (347 - 196) / (65 - 6). The 512 MB machine has 347 MB above its 92 MB floor
- * and a full 73 MB cache, so the measured 237 MB at 24-25 units leaves 110 MB
- * (21%) unspent, where 33 units left 55 MB (11%) and 65 units left none.
+ * (347 - 196) / (65 - 6).
  *
- * Two things this derivation deliberately makes visible:
+ * ── Which of these numbers depend on the PNG encoder, and which do not ───────
+ *
+ * Every figure above was measured on **`@napi-rs/canvas` 1.2.1** (`bun.lock` at
+ * `dev` 620e6c3), whose PNG encoder emits several times more bytes than 1.0.11
+ * does. Measured on darwin/arm64, default template, same two renders:
+ *
+ *                        1.2.1      1.0.11     ratio
+ *   OG 1200x630        472 KB      83 KB       5.7x
+ *   Story 1080x1920    865 KB     135 KB       6.4x
+ *   50-item Story ZIP   41 MB     5.9 MB       7.0x
+ *
+ * That splits the derivation in two:
+ *
+ *  - **Encoder-independent.** `MB_PER_UNIT` is unreclaimed *framebuffer*: RGBA
+ *    at 4 bytes per pixel, which no encoder touches. Measured slope on the same
+ *    host was 2.27 MB/unit on 1.2.1 and 2.19 on 1.0.11 — a 3% difference, i.e.
+ *    noise. `FLOOR_MB` and `HEADROOM_MB` likewise.
+ *  - **Encoder-dependent.** `BATCH_RESPONSE_MB` is retained *encoded* output.
+ *    The same host measured its asymptote at ~170 MB on 1.2.1 and ~48 MB on
+ *    1.0.11. Pinning to 1.0.11 (ATY-397) therefore makes 196 MB an
+ *    over-estimate and this budget conservative by roughly a factor of three:
+ *    the same arithmetic with a ~56 MB batch floor derives ~82 units.
+ *
+ * 196 MB is what ships because 1.2.1 is what is deployed, and because the ~56 MB
+ * figure is measured on this host rather than in the 512 MB container. The
+ * re-derivation is not a code change waiting to be remembered: the batch-OOM
+ * probe now also triggers on `package.json` and `bun.lock`, so the PR that pins
+ * the encoder re-measures this in-container by itself, and
+ * `RENDER_CONCURRENCY_BUDGET` applies the result without a deploy.
+ *
+ * Two more things this derivation deliberately makes visible:
  *
  *  - The slope is calibrated at 512 MB with 50-item batches. Raising
  *    `MACHINE_MEMORY_MB` extrapolates it and the extrapolation is not measured —
  *    re-run `scripts/probe-batch-oom.sh` against the new size before trusting
  *    the number it produces. That is ATY-241's decision, not this file's.
- *  - `IMAGE_CACHE_MAX` is spent before any render budget. At the code default of
- *    500 entries the cache alone is 183 MB and the derivation collapses to one
- *    render at a time on a 512 MB machine — correctly, because at that setting
- *    there genuinely is no room. `fly.toml` ships 200, which is why production
- *    gets 33. If someone raises the cache, the budget is supposed to fall.
+ *  - The image cache is spent before any render budget, so raising
+ *    `IMAGE_CACHE_MAX_BYTES` lowers the render budget by the same memory, by
+ *    construction. At a 256 MB cache ceiling the budget collapses to one render
+ *    at a time on a 512 MB machine — correctly, because at that setting there
+ *    genuinely is no room.
  *
  * Retune without shipping code: `RENDER_CONCURRENCY_BUDGET` overrides the
  * result outright, and `MACHINE_MEMORY_MB` re-runs the derivation above for a
@@ -123,6 +153,7 @@
  */
 
 import { FORMATS, type FormatKey } from './formats';
+import { imageCacheMaxBytes } from './image-cache';
 
 /** Released exactly once, by `renderCard`'s `finally`. */
 export type RenderSlot = () => void;
@@ -156,18 +187,22 @@ export function renderCost(format: string): number {
 
 /** Measured warm RSS of the service with no render in flight. */
 const FLOOR_MB = 92;
-/** Measured bytes held per `image-cache.ts` LRU entry (a whole encoded PNG). */
-const CACHE_ENTRY_KB = 374;
 /**
  * Measured floor of the batch response path itself: the retained encoded output
  * of a worst-case 50-item Story batch plus the concatenation `buildZip` makes
  * of all of it. The gate cannot reduce this — that is the ZIP-streaming work,
  * deliberately still open — so it is spent before any render budget is.
+ *
+ * This is the one encoder-dependent term in the derivation: it is encoded PNG
+ * bytes, and 196 MB is the 1.2.1 encoder. See the header for the 1.0.11 figure
+ * and why it is not what ships.
  */
 const BATCH_RESPONSE_MB = 196;
 /**
  * Measured MB of unreclaimed framebuffer per OG-equivalent unit, read off the
- * sweep in the header: (347 - 196) / (65 - 6).
+ * sweep in the header: (347 - 196) / (65 - 6). RGBA at 4 bytes per pixel, so
+ * this term does not move with the PNG encoder — measured 2.27 (1.2.1) against
+ * 2.19 (1.0.11) on the same host.
  */
 const MB_PER_UNIT = 2.56;
 /**
@@ -184,16 +219,16 @@ const MB_PER_UNIT = 2.56;
  *    means there is nothing to fail over to.
  */
 const HEADROOM_MB = 88;
-/** `src/engine/image-cache.ts` uses the same default when the env var is unset. */
-const IMAGE_CACHE_MAX_DEFAULT = 500;
 
 export function deriveBudget(env: NodeJS.ProcessEnv = process.env): number {
   const override = Number(env.RENDER_CONCURRENCY_BUDGET);
   if (Number.isFinite(override) && override > 0) return override;
 
   const machineMb = Number(env.MACHINE_MEMORY_MB) || 512;
-  const cacheEntries = Number(env.IMAGE_CACHE_MAX) || IMAGE_CACHE_MAX_DEFAULT;
-  const cacheMb = (cacheEntries * CACHE_ENTRY_KB) / 1024;
+  // The response cache's own ceiling, in bytes — not an entry count times a
+  // measured average, which is what this used to be and which moved by 6x with
+  // the encoder version and by 2x with the format mix.
+  const cacheMb = imageCacheMaxBytes(env) / (1024 * 1024);
 
   const spendableMb = machineMb - FLOOR_MB - cacheMb - BATCH_RESPONSE_MB - HEADROOM_MB;
 

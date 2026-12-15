@@ -42,24 +42,32 @@ describe('renderCost', () => {
 });
 
 describe('deriveBudget', () => {
-  it('derives 24 OG-equivalent units for the 512 MB machine fly.toml ships', () => {
-    expect(deriveBudget({ MACHINE_MEMORY_MB: '512', IMAGE_CACHE_MAX: '200' })).toBe(24);
+  it('derives 28 OG-equivalent units for the 512 MB machine fly.toml ships', () => {
+    expect(deriveBudget({ MACHINE_MEMORY_MB: '512' })).toBe(28);
   });
 
   it('follows a resized machine without a code change', () => {
-    expect(deriveBudget({ MACHINE_MEMORY_MB: '1024', IMAGE_CACHE_MAX: '200' })).toBeGreaterThan(
-      deriveBudget({ MACHINE_MEMORY_MB: '512', IMAGE_CACHE_MAX: '200' }),
-    );
+    expect(deriveBudget({ MACHINE_MEMORY_MB: '1024' })).toBeGreaterThan(deriveBudget({ MACHINE_MEMORY_MB: '512' }));
   });
 
   it('spends the image cache before the renders, so a bigger cache buys less concurrency', () => {
-    expect(deriveBudget({ MACHINE_MEMORY_MB: '512', IMAGE_CACHE_MAX: '1000' })).toBeLessThan(
-      deriveBudget({ MACHINE_MEMORY_MB: '512', IMAGE_CACHE_MAX: '200' }),
+    expect(deriveBudget({ MACHINE_MEMORY_MB: '512', IMAGE_CACHE_MAX_BYTES: String(128 * 1024 * 1024) })).toBeLessThan(
+      deriveBudget({ MACHINE_MEMORY_MB: '512' }),
+    );
+  });
+
+  it('reads the cache as bytes, not as an entry count', () => {
+    // The entry count cannot bound memory here: one entry is a whole encoded
+    // PNG, ~83 KB on `@napi-rs/canvas` 1.0.11 and ~865 KB on 1.2.1 for the two
+    // ends of our format range. 200 entries is anywhere from 17 MB to 173 MB,
+    // so a budget derived from the count is derived from nothing.
+    expect(deriveBudget({ MACHINE_MEMORY_MB: '512', IMAGE_CACHE_MAX: '5000' })).toBe(
+      deriveBudget({ MACHINE_MEMORY_MB: '512', IMAGE_CACHE_MAX: '1' }),
     );
   });
 
   it('never derives zero — a machine too small to render still has to render', () => {
-    expect(deriveBudget({ MACHINE_MEMORY_MB: '64', IMAGE_CACHE_MAX: '1000' })).toBe(1);
+    expect(deriveBudget({ MACHINE_MEMORY_MB: '64' })).toBe(1);
   });
 
   it('honours an explicit override so the number can be retuned without a deploy', () => {
@@ -79,12 +87,12 @@ describe('RenderGate', () => {
 
   it('bounds a 50-item Story batch to the budget, not to 50', async () => {
     // The exact shape of the request that OOM-killed the machine.
-    const gate = new RenderGate(24, 5_000);
+    const gate = new RenderGate(28, 5_000);
     const peak = { units: 0 };
     await Promise.all(Array.from({ length: 50 }, () => run(gate, renderCost('story'), peak)));
-    expect(peak.units).toBeLessThanOrEqual(24);
+    expect(peak.units).toBeLessThanOrEqual(28);
     // 50 Story renders unbounded would have been 137 units.
-    expect(50 * renderCost('story')).toBeGreaterThan(24);
+    expect(50 * renderCost('story')).toBeGreaterThan(28);
     expect(gate.inFlightUnits).toBe(0);
   });
 
