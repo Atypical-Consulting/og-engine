@@ -104,7 +104,27 @@ jobs:
     # putting `scan` in `needs` would let a `github/codeql-action/upload-sarif`
     # outage block a production deploy. The "obvious" completion of this set is
     # worse than the gap it closes.
-    needs: [check, docs]
+    #
+    # `deploy` is in `needs` because in a release pipeline the irreversible step
+    # goes last — not "also gated", last (ATY-342). Gating both on the same green
+    # set still left these two as siblings running in parallel, so a push to
+    # `dev` that bumped `sdk/package.json` published the version whether or not
+    # the deploy meant to accompany it survived its volume snapshot, `flyctl
+    # deploy`, /health commit check or admin-token probes. A failed deploy is
+    # recoverable — prod keeps serving the previous image and you re-run or
+    # revert. A publish is not: GitHub Packages will not take a version back, so
+    # a revert leaves the registry advertising code that is no longer on `dev`.
+    # The intended trade: a flaky /health or admin probe now SKIPS the publish.
+    # Recovery is a workflow re-run — the version-check step below calls
+    # `npm view` and skips anything already published, so re-running is
+    # idempotent. Do not "fix" the skip by loosening this.
+    #
+    # `needs: deploy` is safe only on a job whose `if:` gate is identical to
+    # `deploy`'s. This job qualifies — byte-identical `dev && push` expression,
+    # so on a pull_request run both are skipped and a skipped dependency does
+    # not block a skipped dependant. `publish-image` does NOT qualify, because
+    # it also fires on `v*` tags where `deploy` is skipped; see the note there.
+    needs: [check, docs, deploy]
     if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
     permissions:
       contents: read
