@@ -31,7 +31,7 @@
 We built a working browser-based prototype that demonstrates:
 
 - **Canvas-based text measurement** (Pretext's core principle) computes exact line breaks, heights, and overflow for any text — including CJK, Arabic, emoji — without DOM
-- **~22ms renders** vs Puppeteer (~130ms warm, ~660ms cold) = **6-30x speedup** ([benchmarked](/benchmarks/))
+- **~22ms renders** vs Puppeteer (~130ms warm browser, ~660ms relaunched per render) = **6-30x speedup depending on browser reuse** ([benchmarked](/benchmarks/))
 - **Multi-format output** (OG 1200×630, Twitter, Square, LinkedIn, Story)
 - **Google Fonts integration** with dynamic loading
 - **Background image compositing** with overlay controls
@@ -57,7 +57,7 @@ An API service that generates images with perfectly laid-out text. Send JSON, ge
 ### Why it wins
 | | Puppeteer | OG Engine |
 |---|---|---|
-| Render time | ~130ms (warm) / ~660ms (cold) | ~22ms ([benchmarked](/benchmarks/)) |
+| Render time | ~130ms (warm browser) / ~660ms (relaunched per render) | ~22ms ([benchmarked](/benchmarks/)) |
 | Memory per render | ~200-500MB | ~10MB |
 | Infrastructure | Chrome binary, Xvfb, sandboxing | Node.js process |
 | Concurrency | ~5-10 per instance | ~500+ per instance |

@@ -225,13 +225,13 @@ curl -X POST https://og-engine.com/validate \
 ```
 
 ```json
-{"fits":false,"title":{"lines":4,"maxLines":3,"overflow":true},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":0.56}
+{"fits":false,"format":"og","title":{"lines":4,"maxLines":3,"overflow":true},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":1.09}
 ```
 
 Add `"autoFit": true` and it tells you the type sizes that would fit instead:
 
 ```json
-{"fits":true,"autoFit":{"titleSize":38,"descSize":22},"title":{"lines":3,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":2.76}
+{"fits":true,"format":"og","autoFit":{"titleSize":38,"descSize":22},"title":{"lines":3,"maxLines":3,"overflow":false},"description":{"lines":1,"maxLines":4,"overflow":false},"computeTimeMs":6.01}
 ```
 
 One measured caveat, and it is no longer about CJK: `/validate` counts lines through exactly the same code path the renderer uses, so its answer is as reliable for Japanese, Chinese, Korean and Thai as it is for Latin, Cyrillic, Greek and Arabic. The one title it still reports as `"fits": true` while the text overruns the card is a single unbroken Latin word — OG Engine never breaks inside a Latin token, so a 59-character Latin word comes back as `lines: 1`.

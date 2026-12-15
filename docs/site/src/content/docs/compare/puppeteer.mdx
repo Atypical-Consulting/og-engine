@@ -1,6 +1,6 @@
 ---
 title: OG Engine vs Puppeteer — Performance Comparison
-description: OG Engine renders images 6-30x faster than Puppeteer with 20-50x less memory. Compare architecture, cost, and performance with migration guide included.
+description: OG Engine renders images 6-30x faster than Puppeteer depending on browser reuse, with 20-50x less memory. Compare architecture, cost and performance.
 ---
 
 If you're using Puppeteer, Playwright, or any headless browser to generate OG images, social cards, or email banners — this page is for you.
@@ -24,7 +24,7 @@ baseline on [the benchmarks page](/benchmarks/).
 
 | Metric | Puppeteer | OG Engine | Improvement |
 |---|---|---|---|
-| **Render time** | ~130ms (warm) / ~660ms (cold) | **~22ms** | 6x faster (warm) / 30x faster (cold) |
+| **Render time** | ~130ms (browser reused) / ~660ms (fresh browser per render) | **~22ms** (no browser either way) | 6x faster than a reused browser / 30x faster than a relaunched one |
 | **Memory per render** | 200–500 MB | **+~4.3 MB** per concurrent `og` render, **+~11.3 MB** per `story`, on a ~90 MB idle floor | ~46–116x less (`og`) / ~18–44x less (`story`) |
 | **Concurrency per instance** | One Chrome process per parallel render | One Node.js process serves all of them — **250** concurrent `og` renders on a 2 GB machine, **100** on 512 MB; `story` is heavier, at **150** and **35**. [Measured per machine size](/self-hosting/docker/) | Architectural — see below |
 
@@ -107,7 +107,7 @@ Two text-rendering limits are worth knowing before you migrate:
   unbroken Latin word. OG Engine never breaks inside a Latin token — a
   59-character Latin word comes back as `lines: 1` and overruns its box.
 
-If you need full HTML rendering, keep Puppeteer. If you need **text-on-image generation** (OG cards, social images, email banners), OG Engine is 6-30x faster and dramatically simpler.
+If you need full HTML rendering, keep Puppeteer. If you need **text-on-image generation** (OG cards, social images, email banners), OG Engine is 6-30x faster depending on browser reuse, and dramatically simpler.
 
 ## Migration Guide
 

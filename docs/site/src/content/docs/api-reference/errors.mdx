@@ -185,10 +185,9 @@ Features gated by plan. `details.feature` carries the key in the left column ver
 | `details.feature` | Feature | Minimum Plan |
 |---|---|---|
 | `batch` | Batch rendering | Pro |
-| `cdn` | CDN caching | Pro |
 | `custom_templates` | Custom JSON templates | Scale |
 
-Output format is not in that list. `png`, `webp` and `pdf` all render on every plan, including Free — asking for WebP never returns `plan_required`.
+Those two are the only features that can return `plan_required`. Output format is not one of them: `png`, `webp` and `pdf` all render on every plan, including Free — asking for WebP never returns `plan_required`. Response caching is not one of them either — the in-process image cache that sets `X-Cache: hit` runs on every plan, including Free, and OG Engine does not put a CDN in front of the API.
 
 ---
 
