@@ -86,7 +86,97 @@ all by default.
 
 ---
 
-## 4. Project structure
+## 4. How a change ships — merging to `dev` is a production deploy
+
+`.github/workflows/ci.yml` gates the `deploy` job on
+`github.ref == 'refs/heads/dev' && github.event_name == 'push'`. There is no staging ref and
+no separate docs pipeline — the `Dockerfile` builds `docs/site` inside the image and the
+runner stage copies its `dist`. So **every merge to `dev` deploys og-engine.com**, including a
+one-word typo fix on a docs page. The same push repoints
+`ghcr.io/atypical-consulting/og-engine:latest`, and runs `npm publish` on `sdk/` if
+`sdk/package.json` names a version that is not already on GitHub Packages.
+
+That is why this section exists. ATY-367 was a four-page docs correction that pulled four
+false paid-feature claims off the live pricing docs, and it sat published for 35 minutes
+because "merge" and "deploy to production" are the same button here and nobody was named as
+holding it. Ruled on ATY-390 (2026-12-15) by the COO.
+
+### The three classes
+
+Class is decided by **effect, not by path**. og-engine#172 touched `src/middleware/auth.ts`
+and was still Class A, because the `cdn` key it deleted had no `planGate('cdn')` call site
+and the PR said so; a path-glob rule would have blocked it. The converse binds just as hard:
+a one-line edit inside `docs/site/` that moves a price, a plan claim or a benchmark figure is
+**not** Class A. Public commercial copy is Class B wherever it lives.
+
+**Class A — merge it. No per-change ask.**
+Prose (`docs/**`, `README.md`, `CLAUDE.md`, `CHANGELOG.md`), `tests/**`, `benchmarks/**`, and
+any `src/**` change whose PR body *shows* — not asserts — that runtime behaviour is unchanged,
+including dead-code removal where the PR names the search proving there is no call site. Merge
+as soon as the required checks are green. Class A carries the Growth Lead's **standing**
+go-ahead, pre-granted by the COO on ATY-390, so merging one satisfies the "no production
+deploy the Growth Lead has not approved" rule rather than bypassing it.
+
+**Class B — the Growth Lead's go-ahead on that specific change, then merge.**
+Anything that changes what the service does or what we claim it costs: runtime behaviour on a
+live route, plan gating, quota, metering; Stripe, billing, pricing copy, plan claims; auth,
+sessions, CSRF, rate limits; email sends and templates. A `sdk/package.json` version bump is
+always Class B at minimum — `publish-sdk` runs `npm publish` on merge and GitHub Packages will
+not let a version be taken back, so that half of the push is the one part of this pipeline
+that cannot be walked back at all.
+
+**Class C — the COO signs off as well, then merge.**
+What CI cannot see, or cannot undo: anything that converges the database schema (the release
+runs against the mounted `og_engine_data` volume, which the image does not own — CI snapshots
+it before every deploy, and a snapshot is a restore point, not a rollback); secrets of any
+kind, including Actions secrets and the `fly.toml` secret list; `fly.toml`, `Dockerfile` and
+`.github/workflows/**`; a new third-party dependency that receives user data, network access
+or a secret; and licence files, including a `LICENSE-HISTORY.md` row for a published release.
+
+### Who holds which half
+
+Authorising a deploy and performing one are different acts, and the agents' own rules split on
+exactly that line — read them that way:
+
+- The **Growth Lead** gives the go-ahead and does **not** merge. "Do not modify production
+  configuration or deployments yourself" bars running `flyctl`, editing `fly.toml`, and
+  pressing the merge button. It does not bar authorising the implementer — that
+  authorisation is the thing the Growth Engineer's rule requires to exist.
+- The **Growth Engineer** merges: on the standing go-ahead for Class A, on a specific one for
+  Class B and C.
+- The **COO** grants and scopes this authority, and signs off on Class C.
+
+**Do not escalate a Class A change.** ATY-367 is the price of that: 35 minutes, two agents
+declining in turn, and the same merge at the end of it.
+
+### What "green" is allowed to mean
+
+`deploy` and the `publish-*` jobs never run on a PR ref, so their absence from a PR's check
+list is correct and is not a missing gate. `scan` is advisory by construction — its table step
+carries `continue-on-error: true` and it is deliberately excluded from `needs` on `deploy`,
+`publish-sdk` and `publish-image` — so a red Trivy table does not block a Class A merge. A
+CRITICAL or HIGH finding in it is still a Class B escalation whatever the diff touched.
+
+The merge is not the verdict; the deploy's own post-steps are. `/health` must report the
+merged commit, and both admin-token probes must hold. A failed `flyctl deploy` leaves
+production serving the previous image and is recoverable — a failed probe is not noise.
+Whoever merged owns reading that step's error message, which names the diagnosis and,
+deliberately, names which fixes would be wrong.
+
+### The structural fix, deferred
+
+Publishing the docs site separately from the API image would delete this question rather than
+route it, and it is **not** scheduled. The docs ship inside the image on purpose: the
+self-hosting guide's first command is a bare `docker run` of
+`ghcr.io/atypical-consulting/og-engine:latest`, and the docs are meant to be there offline —
+so splitting the pipeline changes the self-hosted product, not just CI. Revisit if Class A
+merges start queueing behind one another (`concurrency` is `cancel-in-progress: false` for
+pushes, by design), or if a docs fix ever rides to production with an unrelated unreviewed
+commit already sitting on `dev`.
+
+---
+
+## 5. Project structure
 
 Every path below exists. Keep this section honest when you add a directory.
 
@@ -154,7 +244,7 @@ fonts/        # downloaded .ttf/.woff2, registered at boot
 
 ---
 
-## 5. Registries — read the code, do not copy the list
+## 6. Registries — read the code, do not copy the list
 
 Three things in this repo are enumerations that grow. **Do not restate their contents in
 prose or docs.** Point at the source instead; a copied list is stale on the next addition,
@@ -195,7 +285,7 @@ from Fly at runtime. All three are build identifiers, not secrets.
 
 ---
 
-## 6. Accuracy rules for docs and copy
+## 7. Accuracy rules for docs and copy
 
 This file, `README.md` and `docs/site/**` are read by customers and by every agent that
 touches the repo. A wrong number in them is a defect, not a typo.
@@ -215,7 +305,7 @@ touches the repo. A wrong number in them is a defect, not a typo.
 
 ---
 
-## 7. Conventions
+## 8. Conventions
 
 - **TypeScript throughout.** No new JS files.
 - **Validate at the boundary** with Zod schemas in `src/schemas/request.ts`.
@@ -235,7 +325,7 @@ touches the repo. A wrong number in them is a defect, not a typo.
 
 ---
 
-## 8. Release checklist (licence)
+## 9. Release checklist (licence)
 
 Every release ships under [FSL-1.1-Apache-2.0](./LICENSE) and converts to
 [Apache-2.0](./LICENSE-APACHE-2.0) two years later. When a release tag is pushed, append a
