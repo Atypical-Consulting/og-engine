@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { FORMAT_KEYS } from '../../src/engine/formats';
 import { createOpenApiSpec } from '../../src/openapi/spec';
 import { openapiRoutes } from '../../src/openapi/swagger';
-import { renderSchema } from '../../src/schemas/request';
+import { renderSchema, validateSchema } from '../../src/schemas/request';
 
 describe('OpenAPI spec and Swagger UI', () => {
   const app = new Hono();
@@ -101,5 +101,59 @@ describe('OpenAPI spec matches the request schema it documents', () => {
 
   it('advertises pdf output, which pricing promises on every plan', () => {
     expect(renderRequest.output.properties.format.enum).toContain('pdf');
+  });
+});
+
+/**
+ * The same hand-written spec also drifted on which fields are *required*.
+ * Both `ValidateRequest` and `RenderRequest` listed only `title` and gave
+ * `format` a `default: "og"` that neither schema honoured, so both endpoints
+ * 400d on `{"title":"..."}`. An SDK generator, Postman import or MCP tool
+ * definition built from the spec emits the no-format body and fails on its
+ * very first call.
+ *
+ * The two halves were then reconciled in opposite directions, on purpose:
+ * `/validate` is free, unauthenticated and unmetered, so the *server* widened
+ * to honour the promise (`validateSchema.format` defaults to `og`), while
+ * `/render` debits quota and returns a real asset, so the *spec* moved and
+ * `format` is genuinely required there.
+ *
+ * A field is required exactly when its schema rejects `undefined` — a
+ * `.default()` or `.optional()` accepts it. Asserting that against the spec's
+ * `required` array catches drift in both directions, for either reconciliation.
+ */
+describe('OpenAPI spec agrees with the schema about required fields', () => {
+  const app = new Hono();
+  app.route('/', openapiRoutes);
+
+  /** The published JSON, which is what an SDK generator or Postman import reads. */
+  const published = async () => {
+    const res = await app.request('/openapi.json');
+    return (await res.json()).components.schemas;
+  };
+
+  const requiredBySchema = (shape: Record<string, { safeParse: (value: unknown) => { success: boolean } }>) =>
+    Object.keys(shape)
+      .filter((field) => !shape[field].safeParse(undefined).success)
+      .sort();
+
+  it.each([
+    ['RenderRequest', renderSchema],
+    ['ValidateRequest', validateSchema],
+  ])('%s requires exactly the fields the schema requires', async (name, schema) => {
+    const schemas = await published();
+    expect([...schemas[name].required].sort()).toEqual(requiredBySchema(schema.shape));
+  });
+
+  it('RenderRequest advertises no default for its required format', async () => {
+    const schemas = await published();
+    expect(schemas.RenderRequest.required).toContain('format');
+    expect(schemas.RenderRequest.properties.format.default).toBeUndefined();
+  });
+
+  it('ValidateRequest advertises the default the schema actually applies', async () => {
+    const schemas = await published();
+    expect(schemas.ValidateRequest.required).not.toContain('format');
+    expect(schemas.ValidateRequest.properties.format.default).toBe(validateSchema.shape.format.parse(undefined));
   });
 });

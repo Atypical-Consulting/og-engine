@@ -46,7 +46,7 @@ need a CSS engine, and the only production-grade CSS engines are browsers.
 
 OG Engine does not accept arbitrary HTML, so it does not need a browser. Text is measured with a
 Unicode segmentation engine and composited straight onto a server-side Canvas — no browser process,
-no DOM, no paint cycle, no cold start.
+no DOM, no paint cycle, no browser to launch.
 
 On our own reproducible benchmark the full pipeline is **21.57ms P50** for a baseline 1200×630 card
 (Apple M2, 24 GB, macOS), of which PNG encoding is about 21ms — the layout and compositing that
@@ -55,7 +55,12 @@ own hardware; the numbers and the harness are both on [the benchmarks page](/ben
 
 **We have not benchmarked HCTI and we are not going to publish a number for it.** We do not have an
 account on their service, so any latency figure we quoted would be invented. The architectural point
-stands without one: a browser has to start, lay out and paint; we do not.
+stands without one: a browser has to start, lay out and paint, and we do none of those three.
+
+We do still start a process. On a cold process we take **349.28ms** to a first image, against
+Puppeteer's 696.99ms ([measured](/benchmarks/#process-cold-start)) — and most of our share of that is
+our own first render warming up, not a browser. So the claim is "no browser launch", not "no cold
+start"; we have no HCTI figure to set either against.
 
 ## Price, as each vendor publishes it
 
@@ -111,7 +116,7 @@ the price, and it should be. The question this page is asking is whether your im
 | Batch | Up to 25 per request ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | Batch endpoint available |
 | URL screenshots | **Yes** ([pricing](https://htmlcsstoimage.com/pricing), 2026-10-01) | **No.** |
 | Visual template editor | **Yes** ([pricing](https://htmlcsstoimage.com/pricing), 2026-10-01) | **No.** Templates are named presets plus `custom:<name>`. |
-| Fonts | Whatever your CSS loads | **53 font families bundled**, including Noto Sans JP / SC / KR and Noto Sans Arabic — verified from the server's own startup log |
+| Fonts | Whatever your CSS loads, with browser fallback across all of them | **53 font families bundled**, including Noto Sans JP / SC / KR and Noto Sans Arabic — verified from the server's own startup log. One family per render, named in `style.font`: bundled is not the same as automatic, so non-Latin text needs its Noto family [asked for by name](/guides/customizing-styles/#non-latin-scripts-you-have-to-name-the-family) |
 | Preset sizes | `width`/`height` query params, max 5000 ([docs](https://docs.htmlcsstoimage.com/getting-started/using-the-api/), 2026-10-01) | Named formats: `og` 1200×630, `twitter` 1200×675, `square` 1080×1080, `linkedin` 1200×627, `story` 1080×1920, `readme` 1280×640 |
 | Self-hosting | Not offered | **Yes** — see the self-hosting docs |
 

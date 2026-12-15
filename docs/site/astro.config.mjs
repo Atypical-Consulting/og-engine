@@ -4,10 +4,17 @@ import react from '@astrojs/react';
 
 export default defineConfig({
   site: 'https://og-engine.com',
+  // The text-layout deep-dive used to live at /blog/how-pretext-measures-text/,
+  // a slug naming a library this product never depended on (ATY-98 option 2).
+  // The post was rewritten around the real implementation and moved; the old
+  // URL is indexed, so it redirects instead of 404ing.
+  redirects: {
+    '/blog/how-pretext-measures-text': '/blog/how-og-engine-measures-text/',
+  },
   integrations: [
     starlight({
       title: 'OG Engine',
-      description: 'Generate images in ~22ms — 6-30x faster than Puppeteer. No browser required.',
+      description: 'Generate images in ~22ms — 6-30x faster than Puppeteer depending on browser reuse. No browser required.',
       logo: {
         src: './src/assets/logo.svg',
         alt: 'OG Engine logo',
@@ -35,7 +42,7 @@ export default defineConfig({
         },
         {
           tag: 'meta',
-          attrs: { property: 'og:image:alt', content: 'OG Engine — Generate images in ~22ms, 6-30x faster than Puppeteer' },
+          attrs: { property: 'og:image:alt', content: 'OG Engine — Generate images in ~22ms, 6-30x faster than Puppeteer depending on browser reuse' },
         },
         // Twitter meta
         {
@@ -65,7 +72,7 @@ export default defineConfig({
               '@type': 'WebSite',
               name: 'OG Engine',
               url: 'https://og-engine.com',
-              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms — 6-30x faster than Puppeteer, no browser required.',
+              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms — 6-30x faster than Puppeteer depending on browser reuse, no browser required.',
               potentialAction: {
                 '@type': 'SearchAction',
                 target: 'https://og-engine.com/?q={search_term_string}',
@@ -79,7 +86,7 @@ export default defineConfig({
               applicationCategory: 'DeveloperApplication',
               operatingSystem: 'Any',
               url: 'https://og-engine.com',
-              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms with @napi-rs/canvas — 6-30x faster than Puppeteer, zero browser dependencies.',
+              description: 'Server-side image generation API. Generate OG images, social cards, and email banners in ~22ms with @napi-rs/canvas — 6-30x faster than Puppeteer depending on browser reuse, zero browser dependencies.',
               offers: [
                 {
                   '@type': 'Offer',
@@ -111,10 +118,11 @@ export default defineConfig({
                 },
               ],
               featureList: [
-                '~22ms render time (6-30x faster than Puppeteer)',
+                '~22ms render time (6-30x faster than Puppeteer, depending on browser reuse)',
                 'Zero browser dependencies',
-                '500+ concurrent renders per instance',
-                'CJK and Arabic glyph support with right-to-left Arabic shaping (no emoji glyphs)',
+                '250 concurrent OG renders on a 2 GB instance, 150 Story (measured)',
+                'CJK and Arabic glyph support, selected per request via style.font (Noto Sans JP, SC, KR, Arabic), with right-to-left Arabic shaping',
+                'Emoji render automatically in full colour from a bundled emoji font, with no font selection required',
                 'PNG, WebP and PDF output',
                 '6 image formats (OG, Twitter, Square, LinkedIn, Story, README)',
                 '13 built-in templates',
@@ -190,7 +198,7 @@ export default defineConfig({
           items: [
             { label: 'All Posts', link: '/blog/' },
             { label: 'Why We Built OG Engine', link: '/blog/why-we-built-og-engine/' },
-            { label: 'How Pretext Measures Text', link: '/blog/how-pretext-measures-text/' },
+            { label: 'How OG Engine Measures Text', link: '/blog/how-og-engine-measures-text/' },
             { label: 'Multilingual OG Images', link: '/blog/multilingual-og-images/' },
           ],
         },
