@@ -112,6 +112,21 @@ export function analyticsDb(): SqliteDatabase {
 
     CREATE INDEX IF NOT EXISTS idx_plan_gate_rejections_created_at ON plan_gate_rejections(created_at);
     CREATE INDEX IF NOT EXISTS idx_plan_gate_rejections_feature ON plan_gate_rejections(feature, created_at);
+
+    CREATE TABLE IF NOT EXISTS upgrade_clicks (
+      id TEXT PRIMARY KEY,
+      plan TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      user_id TEXT,
+      visitor_hash TEXT NOT NULL,
+      source TEXT NOT NULL,
+      referrer_host TEXT,
+      referrer_path TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_upgrade_clicks_created_at ON upgrade_clicks(created_at);
+    CREATE INDEX IF NOT EXISTS idx_upgrade_clicks_plan ON upgrade_clicks(plan, outcome, created_at);
   `);
 
   migrated.add(d);
@@ -525,14 +540,215 @@ export function getPlanGateRejections(days: number, feature?: string): PlanGateR
     .all(...params) as PlanGateRejectionRow[];
 }
 
+// ─── Upgrade clicks ──────────────────────────────────────────
+
+/**
+ * What happened to the buyer after they clicked. Stable event-schema values —
+ * do not rename, a renamed outcome silently destroys the historical funnel.
+ *
+ *  - `to_stripe`           — we handed them a real Payment Link. The sale is live.
+ *  - `bounced_no_link`     — the plan is sellable in principle but its Payment
+ *                            Link is unset, so they were returned to /pricing/.
+ *                            A non-zero count here is a revenue outage.
+ *  - `bounced_unknown_plan` — the URL named a plan that does not exist, i.e. a
+ *                            broken CTA somewhere in published content.
+ */
+export type UpgradeClickOutcome = 'to_stripe' | 'bounced_no_link' | 'bounced_unknown_plan';
+
+export interface UpgradeClickRecord {
+  id: string;
+  plan: string;
+  outcome: UpgradeClickOutcome;
+  user_id: string | null;
+  visitor_hash: string;
+  source: string;
+  referrer_host: string | null;
+  referrer_path: string | null;
+  created_at: string;
+}
+
+export interface RecordUpgradeClickInput {
+  /** A known plan slug, or the sanitised segment for `bounced_unknown_plan`. */
+  plan: string;
+  outcome: UpgradeClickOutcome;
+  /** `users.id` when `oge_session` resolved, else null for an anonymous click. */
+  userId: string | null;
+  visitorHash: string;
+  /** Classified source, or null when the referrer is our own site. */
+  source: string | null;
+  referrerHost: string | null;
+  /** Normalised path of the referring page, same-origin only — the CTA surface. */
+  referrerPath: string | null;
+}
+
+/**
+ * Append one upgrade click (ATY-497).
+ *
+ * This is the only row written anywhere for the highest-intent event in the
+ * funnel: `GET /upgrade/:plan` answers a 302, so `pageViewTracking()` cannot see
+ * it — it is mounted below the route and records successful HTML GETs only.
+ *
+ * Nothing identifying is stored. The visitor hash is the daily-salted one from
+ * identifyVisitor(), never a raw IP or user agent; `referrer_path` is the same
+ * query-stripped path shape that `page_views.path` already holds; and no Stripe
+ * `price_`/Payment Link id is stored, so the published-output grep stays at 0.
+ */
+export function recordUpgradeClick(input: RecordUpgradeClickInput): UpgradeClickRecord {
+  const d = analyticsDb();
+
+  // Clicking Upgrade on our own /pricing/ page is internal navigation, so
+  // classifySource() returns null. Inherit the source that brought the visitor
+  // to the site instead — "which channel buys" is the question being asked.
+  const inherited = input.source ? null : findLastPageViewByVisitor(input.visitorHash);
+
+  const row: UpgradeClickRecord = {
+    id: crypto.randomUUID(),
+    plan: input.plan,
+    outcome: input.outcome,
+    user_id: input.userId,
+    visitor_hash: input.visitorHash,
+    source: input.source ?? inherited?.source ?? 'direct',
+    referrer_host: input.referrerHost,
+    referrer_path: input.referrerPath,
+    created_at: nowIso(),
+  };
+
+  d.prepare(`
+    INSERT INTO upgrade_clicks (id, plan, outcome, user_id, visitor_hash, source, referrer_host, referrer_path, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    row.id,
+    row.plan,
+    row.outcome,
+    row.user_id,
+    row.visitor_hash,
+    row.source,
+    row.referrer_host,
+    row.referrer_path,
+    row.created_at,
+  );
+
+  return row;
+}
+
+export interface UpgradeClickRow {
+  plan: string;
+  outcome: UpgradeClickOutcome;
+  clicks: number;
+  visitors: number;
+  signedIn: number;
+  anonymous: number;
+}
+
+export interface UpgradeClickSurfaceRow {
+  /** Same-origin referring page, or `unknown` when the browser sent no referrer. */
+  surface: string;
+  clicks: number;
+  toStripe: number;
+}
+
+export interface UpgradeClickStats {
+  clicks: number;
+  toStripe: number;
+  bouncedNoLink: number;
+  bouncedUnknownPlan: number;
+  byPlanAndOutcome: UpgradeClickRow[];
+  bySource: Record<string, number>;
+  bySurface: UpgradeClickSurfaceRow[];
+}
+
+/**
+ * Upgrade clicks in the window, split by plan and outcome.
+ *
+ * The outcome split is the point: `clicks` alone cannot tell a healthy funnel
+ * from one where every €99 buyer is being bounced back to the pricing page.
+ */
+export function getUpgradeClicks(days: number): UpgradeClickStats {
+  const d = analyticsDb();
+  const since = `-${days} days`;
+
+  const byPlanAndOutcome = d
+    .prepare(
+      `SELECT plan,
+              outcome,
+              COUNT(*) AS clicks,
+              COUNT(DISTINCT visitor_hash) AS visitors,
+              SUM(CASE WHEN user_id IS NULL THEN 0 ELSE 1 END) AS signedIn
+       FROM upgrade_clicks
+       WHERE created_at >= datetime('now', ?)
+       GROUP BY plan, outcome
+       ORDER BY clicks DESC, plan, outcome`,
+    )
+    .all(since) as { plan: string; outcome: UpgradeClickOutcome; clicks: number; visitors: number; signedIn: number }[];
+
+  const bySource = d
+    .prepare(
+      `SELECT source, COUNT(*) AS clicks
+       FROM upgrade_clicks
+       WHERE created_at >= datetime('now', ?)
+       GROUP BY source
+       ORDER BY clicks DESC`,
+    )
+    .all(since) as { source: string; clicks: number }[];
+
+  const bySurface = d
+    .prepare(
+      `SELECT COALESCE(referrer_path, 'unknown') AS surface,
+              COUNT(*) AS clicks,
+              SUM(CASE WHEN outcome = 'to_stripe' THEN 1 ELSE 0 END) AS toStripe
+       FROM upgrade_clicks
+       WHERE created_at >= datetime('now', ?)
+       GROUP BY surface
+       ORDER BY clicks DESC, surface`,
+    )
+    .all(since) as UpgradeClickSurfaceRow[];
+
+  const rows: UpgradeClickRow[] = byPlanAndOutcome.map((r) => ({
+    plan: r.plan,
+    outcome: r.outcome,
+    clicks: r.clicks,
+    visitors: r.visitors,
+    signedIn: r.signedIn ?? 0,
+    anonymous: r.clicks - (r.signedIn ?? 0),
+  }));
+
+  const totalFor = (outcome: UpgradeClickOutcome) =>
+    rows.filter((r) => r.outcome === outcome).reduce((sum, r) => sum + r.clicks, 0);
+
+  return {
+    clicks: rows.reduce((sum, r) => sum + r.clicks, 0),
+    toStripe: totalFor('to_stripe'),
+    bouncedNoLink: totalFor('bounced_no_link'),
+    bouncedUnknownPlan: totalFor('bounced_unknown_plan'),
+    byPlanAndOutcome: rows,
+    bySource: Object.fromEntries(bySource.map((r) => [r.source, r.clicks])),
+    bySurface: bySurface.map((r) => ({ surface: r.surface, clicks: r.clicks, toStripe: r.toStripe ?? 0 })),
+  };
+}
+
 // ─── Retention ───────────────────────────────────────────────
 
-/** Drop page views past the retention window and salts we can no longer use. */
-export function purgeOldAnalytics(retentionDays = PAGE_VIEW_RETENTION_DAYS): { pageViews: number; salts: number } {
+/**
+ * Drop page views and upgrade clicks past the retention window, plus salts we
+ * can no longer use.
+ *
+ * Upgrade clicks follow the same window as page views rather than being kept
+ * forever: both carry a visitor hash, so one rule covers both and there is no
+ * second retention promise to keep straight. The weekly report reads a 30-day
+ * window, so 180 days is far more history than it consumes.
+ */
+export function purgeOldAnalytics(retentionDays = PAGE_VIEW_RETENTION_DAYS): {
+  pageViews: number;
+  upgradeClicks: number;
+  salts: number;
+} {
   const d = analyticsDb();
   const pageViews = d
     .prepare(`DELETE FROM page_views WHERE created_at < datetime('now', ?)`)
     .run(`-${retentionDays} days`).changes;
+  const upgradeClicks = d
+    .prepare(`DELETE FROM upgrade_clicks WHERE created_at < datetime('now', ?)`)
+    .run(`-${retentionDays} days`).changes;
   const salts = d.prepare(`DELETE FROM analytics_salts WHERE day < date('now', '-2 days')`).run().changes;
-  return { pageViews, salts };
+  return { pageViews, upgradeClicks, salts };
 }
