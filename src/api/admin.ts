@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import Stripe from 'stripe';
-import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS } from '../billing/prices';
+import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS, type PaidPlan } from '../billing/prices';
 import {
   countErrors,
   ERROR_LOG_MAX_ROWS,
@@ -11,6 +11,7 @@ import {
   resetFreeQuotas,
 } from '../db';
 import { requireAdminBearer } from '../middleware/admin-auth';
+import { PAYMENT_LINK_ENV_KEYS } from '../utils/checkout-link';
 
 export const adminRoute = new Hono();
 
@@ -175,6 +176,140 @@ adminRoute.get('/admin/stripe-price-check', async (c) => {
     },
     ok ? 200 : 503,
   );
+});
+
+/** Narrows a path segment to a tier we sell. */
+function isPaidPlan(value: string): value is PaidPlan {
+  return (PAID_PLANS as readonly string[]).includes(value);
+}
+
+/**
+ * The line items of a Payment Link, whether or not the list call expanded them.
+ *
+ * `paymentLinks.list` only returns `line_items` when asked to expand them, and
+ * Stripe silently drops the expansion once a page is large enough. Falling back
+ * to the per-link call matters: an unexpanded link is a link we cannot match,
+ * and an unmatched link is a *second* Payment Link for a price that already has
+ * one.
+ */
+async function paymentLinkPriceIds(stripe: Stripe, link: Stripe.PaymentLink): Promise<string[]> {
+  const expanded = link.line_items?.data;
+  const items = expanded ?? (await stripe.paymentLinks.listLineItems(link.id, { limit: 10 })).data;
+  return items.map((item) => item.price?.id).filter((id): id is string => !!id);
+}
+
+/**
+ * `POST /admin/payment-links/:plan` — creates the Payment Link for a tier
+ * against the Price id that tier is already configured to provision.
+ *
+ * Both halves of the money path already existed for Scale and neither one
+ * reached the other: `STRIPE_PRICE_SCALE` names a live €99 Price that
+ * `getPlanFromPriceId` maps to the `scale` entitlement, and no URL anywhere
+ * pointed at it, so `GET /upgrade/scale` bounced every buyer to `/pricing/`
+ * (ATY-400). The missing artifact was one Payment Link.
+ *
+ * Creating it by hand in the dashboard has exactly one way to go wrong, and it
+ * is the expensive one: Stripe's flow offers to make a *new* price inline, and a
+ * second €99/mo price charges the card and maps to no plan — the "charged card
+ * and no account" failure `src/billing/prices.ts` was written to prevent. This
+ * route cannot make that mistake. It reads `configuredPriceId(plan)` and sends
+ * that id; there is no field through which a different price could arrive.
+ *
+ * Idempotent in the way that matters. Stripe has no unique constraint on
+ * Payment Links, so a retry would happily make a second one and leave two live
+ * URLs for the same tier. The route therefore looks for an existing active link
+ * on the same price first and returns it with `created: false`; the
+ * `Idempotency-Key` on the create call only covers Stripe's own 24h retry
+ * window, which is the narrower problem.
+ *
+ * Deliberately *not* a deploy: the response hands back the URL and the env var
+ * to put it in. Charging stays one reversible config value
+ * (`STRIPE_PAYMENT_LINK_SCALE`), so turning a tier off is `fly secrets unset`
+ * rather than a rollback.
+ */
+adminRoute.post('/admin/payment-links/:plan', async (c) => {
+  // Mutates live Stripe. Same credential as the other write route here.
+  const denied = requireAdminBearer(c, ['ADMIN_CRON_SECRET']);
+  if (denied) return denied;
+
+  const plan = c.req.param('plan').toLowerCase();
+  if (!isPaidPlan(plan)) {
+    return c.json({ error: 'unknown_plan', message: `No paid tier named "${plan}".` }, 400);
+  }
+
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+  if (!stripeSecretKey) {
+    return c.json({ error: 'server_error', message: 'Stripe is not configured.' }, 500);
+  }
+
+  const spec = PAID_PLAN_SPECS[plan];
+  const priceId = configuredPriceId(plan);
+  if (!priceId) {
+    // Refusing here is the whole point: creating a link without a configured
+    // price id is how you end up charging for an entitlement nothing grants.
+    return c.json(
+      {
+        error: 'price_not_configured',
+        message: `${spec.envVar} is not set, so there is no Price to point a Payment Link at.`,
+      },
+      409,
+    );
+  }
+
+  const stripe = new Stripe(stripeSecretKey);
+
+  try {
+    const existing = await stripe.paymentLinks.list({ active: true, limit: 100, expand: ['data.line_items'] });
+    for (const link of existing.data) {
+      const priceIds = await paymentLinkPriceIds(stripe, link);
+      if (priceIds.includes(priceId)) {
+        return c.json({
+          plan,
+          priceId,
+          envVar: PAYMENT_LINK_ENV_KEYS[plan],
+          paymentLinkId: link.id,
+          url: link.url,
+          created: false,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
+
+    const link = await stripe.paymentLinks.create(
+      { line_items: [{ price: priceId, quantity: 1 }] },
+      // Scoped to the price, not just the plan: repointing a tier at a new
+      // Price must be allowed to create a new link.
+      { idempotencyKey: `og-engine:payment-link:${plan}:${priceId}` },
+    );
+
+    return c.json(
+      {
+        plan,
+        priceId,
+        envVar: PAYMENT_LINK_ENV_KEYS[plan],
+        paymentLinkId: link.id,
+        url: link.url,
+        created: true,
+        timestamp: new Date().toISOString(),
+      },
+      201,
+    );
+  } catch (err) {
+    // Same disclosure rule as the price check above: echo Stripe's code or
+    // type, never its message — the authentication error quotes the key back.
+    const stripeErr = err instanceof Stripe.errors.StripeError ? err : null;
+    console.error(
+      `[admin] could not create the ${plan} Payment Link for price ${priceId} ` +
+        `(${stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed'}).`,
+    );
+    return c.json(
+      {
+        error: 'stripe_error',
+        message: `Stripe refused the request (${stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed'}).`,
+      },
+      502,
+    );
+  }
 });
 
 // Read-only tail of unhandled exceptions (ATY-128).

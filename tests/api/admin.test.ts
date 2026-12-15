@@ -23,12 +23,38 @@ const stripePrices = vi.hoisted(() => {
   };
 });
 
+/**
+ * The Payment Link side of the same mocked account. `created` records every
+ * `paymentLinks.create` call so a test can assert on the price id that was
+ * actually sent — the one thing ATY-400 had to get right.
+ */
+const stripeLinks = vi.hoisted(() => ({
+  list: [] as unknown[],
+  lineItems: new Map<string, unknown[]>(),
+  created: [] as { params: Record<string, unknown>; options: Record<string, unknown> | undefined }[],
+  createRejectsWith: null as Error | null,
+}));
+
 vi.mock('stripe', () => {
   // biome-ignore lint/complexity/useArrowFunction: function keyword required for `new Stripe()` constructor mock
   const Stripe = vi.fn().mockImplementation(function () {
     return {
       prices: {
         retrieve: vi.fn().mockImplementation(async (id: string) => stripePrices.retrieve?.(id)),
+      },
+      paymentLinks: {
+        list: vi.fn().mockImplementation(async () => ({ data: stripeLinks.list })),
+        listLineItems: vi
+          .fn()
+          .mockImplementation(async (id: string) => ({ data: stripeLinks.lineItems.get(id) ?? [] })),
+        create: vi
+          .fn()
+          .mockImplementation(async (params: Record<string, unknown>, options?: Record<string, unknown>) => {
+            if (stripeLinks.createRejectsWith) throw stripeLinks.createRejectsWith;
+            stripeLinks.created.push({ params, options });
+            const id = `plink_${stripeLinks.created.length}`;
+            return { id, url: `https://buy.stripe.com/${id}` };
+          }),
       },
     };
   });
@@ -62,6 +88,10 @@ beforeEach(() => {
     if (id === 'price_scale') return livePrice(id, 9900);
     throw resourceMissing(id);
   };
+  stripeLinks.list = [];
+  stripeLinks.lineItems = new Map();
+  stripeLinks.created = [];
+  stripeLinks.createRejectsWith = null;
   delete process.env.ADMIN_STATS_TOKEN;
 });
 
@@ -95,9 +125,131 @@ function getStats(app: Hono, secret?: string) {
   return app.request('/admin/stats', { method: 'GET', headers });
 }
 
+function postPaymentLink(app: Hono, plan: string, secret?: string) {
+  const headers: Record<string, string> = {};
+  if (secret) headers.Authorization = `Bearer ${secret}`;
+  return app.request(`/admin/payment-links/${plan}`, { method: 'POST', headers });
+}
+
 function hoursAgo(hours: number): Date {
   return new Date(Date.now() - hours * 60 * 60 * 1000);
 }
+
+describe('POST /admin/payment-links/:plan', () => {
+  it('creates the link against the configured Price id, never a new price', async () => {
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({
+      plan: 'scale',
+      priceId: 'price_scale',
+      envVar: 'STRIPE_PAYMENT_LINK_SCALE',
+      url: 'https://buy.stripe.com/plink_1',
+      created: true,
+    });
+
+    // The whole failure this route exists to prevent: a second €99 price that
+    // charges the card and maps to no plan. There is no `price_data` here, only
+    // the id STRIPE_PRICE_SCALE already names.
+    expect(stripeLinks.created).toHaveLength(1);
+    expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
+    expect(stripeLinks.created[0].options).toMatchObject({
+      idempotencyKey: 'og-engine:payment-link:scale:price_scale',
+    });
+  });
+
+  it('reuses an existing active link on the same price instead of making a second one', async () => {
+    stripeLinks.list = [{ id: 'plink_live', url: 'https://buy.stripe.com/plink_live', line_items: null }];
+    stripeLinks.lineItems.set('plink_live', [{ price: { id: 'price_scale' } }]);
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      paymentLinkId: 'plink_live',
+      url: 'https://buy.stripe.com/plink_live',
+      created: false,
+    });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('matches an expanded link without a second round trip', async () => {
+    stripeLinks.list = [
+      {
+        id: 'plink_expanded',
+        url: 'https://buy.stripe.com/plink_expanded',
+        line_items: { data: [{ price: { id: 'price_scale' } }] },
+      },
+    ];
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ paymentLinkId: 'plink_expanded', created: false });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('ignores an active link for a different tier', async () => {
+    stripeLinks.list = [
+      {
+        id: 'plink_pro',
+        url: 'https://buy.stripe.com/plink_pro',
+        line_items: { data: [{ price: { id: 'price_pro' } }] },
+      },
+    ];
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(201);
+    expect(stripeLinks.created[0].params).toEqual({ line_items: [{ price: 'price_scale', quantity: 1 }] });
+  });
+
+  it('refuses a tier whose Price id is not configured rather than guessing one', async () => {
+    delete process.env.STRIPE_PRICE_SCALE;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: 'price_not_configured' });
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('rejects an unknown tier', async () => {
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'enterprise', 'test_admin_secret');
+
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: 'unknown_plan' });
+  });
+
+  it('requires the cron secret — the stats token must not reach a Stripe write', async () => {
+    process.env.ADMIN_STATS_TOKEN = 'stats_only';
+    const app = await createApp();
+
+    expect((await postPaymentLink(app, 'scale')).status).toBe(401);
+    expect((await postPaymentLink(app, 'scale', 'stats_only')).status).toBe(401);
+    expect(stripeLinks.created).toHaveLength(0);
+  });
+
+  it('never echoes a Stripe error message back to the caller', async () => {
+    const err = new stripePrices.StripeError('Invalid API Key provided: sk_live_***************1234');
+    err.code = 'api_key_expired';
+    stripeLinks.createRejectsWith = err;
+
+    const app = await createApp();
+    const res = await postPaymentLink(app, 'scale', 'test_admin_secret');
+
+    expect(res.status).toBe(502);
+    const body = await res.text();
+    expect(body).toContain('api_key_expired');
+    expect(body).not.toContain('1234');
+  });
+});
 
 /** Signup written the way production writes it: ISO-8601 with a `Z` suffix. */
 function seedUser(email: string, plan: Plan, signupHoursAgo: number, stripeCustomerId?: string) {
