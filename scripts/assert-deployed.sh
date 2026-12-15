@@ -2,7 +2,7 @@
 #
 # assert-deployed.sh — is this artifact actually live in production?
 #
-#   scripts/assert-deployed.sh <artifact-sha> [<fix-file>...]
+#   scripts/assert-deployed.sh <artifact-sha> <fix-file> [<fix-file>...]
 #
 # Implements the "Deployed-claim verification rule (v3)" (document on ATY-308).
 # Hand-typing those steps got the artifact wrong twice in one night and the
@@ -17,7 +17,8 @@
 #                  target branch, every named fix file is in the artifact's own
 #                  diff, and nothing has touched those files since
 #   1  not deployed — one of those assertions failed
-#   2  cannot verify — /health unreachable, sha unknown locally, stale clone.
+#   2  cannot verify — no fix file named, /health unreachable, sha unknown
+#                  locally, stale clone.
 #                  Never reported as a failure: the claim is unproven, not false.
 
 set -uo pipefail
@@ -30,10 +31,15 @@ die_unverifiable() {
   exit 2
 }
 
-if [ $# -lt 1 ]; then
-  printf 'usage: %s <artifact-sha> [<fix-file>...]\n' "$0" >&2
+usage() {
+  printf 'usage: %s <artifact-sha> <fix-file> [<fix-file>...]\n' "$0" >&2
   printf '  <artifact-sha>  the PR merge_commit_sha, not a branch head\n' >&2
-  printf '  <fix-file>      a file the fix created or rewrote (repo-relative)\n' >&2
+  printf '  <fix-file>      a file the fix created or rewrote (repo-relative).\n' >&2
+  printf '                  At least one is required.\n' >&2
+}
+
+if [ $# -lt 1 ]; then
+  usage
   exit 2
 fi
 
@@ -50,6 +56,25 @@ if ! printf '%s' "$ARTIFACT_ARG" | grep -Eq '^[0-9a-f]{7,40}$'; then
   printf '  hash of 7-40 chars. A branch, a tag or HEAD moves; a claim made\n' >&2
   printf '  against a moving ref proves nothing.\n' >&2
   printf '  gh pr view <N> --json mergeCommit -q .mergeCommit.oid\n' >&2
+  exit 2
+fi
+
+# --- guard: refuse a verdict with nothing to verify --------------------------
+# Steps 4 and 5 are the only assertions that read the artifact's own content.
+# With no fix file the loop does not run, both are skipped in silence, and the
+# verdict rests on reachability alone — which is the weak claim this script
+# exists to replace, reachable from its laziest invocation. Refuse it the same
+# way a branch head is refused: an unprovable claim exits 2, not 0.
+if [ $# -eq 0 ]; then
+  printf 'REFUSED: no fix file named, so there is nothing to verify.\n' >&2
+  printf '  Reachability alone (steps 2-3) does not distinguish the artifact\n' >&2
+  printf '  from any other commit in its history. Name a file the fix created\n' >&2
+  printf '  or rewrote, so steps 4-5 can read the diff the artifact carried.\n' >&2
+  printf '  For a bare ancestry check during a deploy watch, this script is\n' >&2
+  printf '  the wrong tool — use:\n' >&2
+  printf '    git merge-base --is-ancestor %s "$(git rev-parse %s)"\n' \
+    "$ARTIFACT_ARG" "$TARGET_REF" >&2
+  usage
   exit 2
 fi
 
