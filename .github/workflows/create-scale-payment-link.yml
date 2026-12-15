@@ -53,10 +53,19 @@ jobs:
 
           echo "Status: $http_code"
           echo '--- response ---'
-          jq '.' response.json || cat response.json
+          # `priceId` is dropped before anything is printed. This repo is public,
+          # so an Actions log is a published log, and ATY-402 requires
+          # `grep -cE 'price_[A-Za-z0-9]{8,}'` over every published log to be 0.
+          # The gate below reads response.json from disk, not this transcript,
+          # so nothing downstream loses information.
+          jq 'del(.priceId)' response.json || echo '(response is not JSON; withheld — it may carry a price id)'
           echo '--- end response ---'
 
-          if [ "$http_code" != "200" ]; then
+          # 201 is the created-now path and 200 is the already-existed path
+          # (`created: false`). Both are successes and the gate tells them apart.
+          # Accepting only 200 would have failed this job on exactly the outcome
+          # it exists to produce.
+          if [ "$http_code" != "200" ] && [ "$http_code" != "201" ]; then
             echo "::error::Create failed with status $http_code. Nothing was published; stop here."
             exit 1
           fi
@@ -114,7 +123,7 @@ jobs:
             echo "| URL | \`$url\` |"
             echo "| Created by this run | \`$created\` |"
             echo "| Settings copied from | \`$mirrored\` |"
-            echo "| Price id | \`$(jq -r '.priceId' response.json)\` |"
+            echo "| Price | the configured \`STRIPE_PRICE_SCALE\` (id withheld — ATY-402) |"
             echo "| Payment Link id | \`$(jq -r '.paymentLinkId' response.json)\` |"
             echo "| Warnings | none |"
             echo
