@@ -20,7 +20,17 @@
 also declared **CDN caching** as Pro+ but that no route called `planGate('cdn')`, and
 tracked wiring it in ATY-195. The ruling on ATY-367 went the other way: cut the claim,
 do not build the feature. The `cdn` key is gone from `FEATURE_GATES`, so the two entries
-listed above are now the only plan gates in the code. Response caching is **not gated**
+listed above are the only keys left in it. Declared is not the same as enforced:
+only **batch** actually gates a request — `src/index.ts` wires
+`planGate('batch')` after `authMiddleware()` on `/render/batch`, so the gate sees the
+caller's plan. **Custom JSON templates is declared but not enforced.**
+`planGate('custom_templates')` is mounted path-wide on `/templates` and `/templates/*`,
+but the per-route `authMiddleware()` lives inside `src/api/templates.ts` and therefore
+runs *after* it, so the gate reads an empty `user` and falls through — verified on
+`dev`: a Free key creates a template successfully. That is the same declared-but-inert
+shape this amendment removed from the `cdn` key. og-engine#126 (ATY-252) is the fix.
+Until it lands, do not describe custom templates as an enforced gate anywhere.
+Response caching is **not gated**
 — `src/engine/image-cache.ts` is an in-process LRU consulted by `POST /render` on every
 plan, including Free, and it publishes its result as the `X-Cache: hit|miss` response
 header. OG Engine does not run a CDN in front of the API. Do not reintroduce a `cdn`
