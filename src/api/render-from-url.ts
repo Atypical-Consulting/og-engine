@@ -16,10 +16,15 @@ const formatEnum = z.enum(FORMAT_KEYS as [string, ...string[]]);
 export const renderFromUrlSchema = z.object({
   url: z.string().url('A valid URL is required.'),
   format: formatEnum.default('og'),
+  // `custom:<name>` is deliberately NOT accepted here (ATY-252). This endpoint
+  // never called findCustomTemplate, so the string reached the renderer
+  // unresolved and getTemplate() fell back to `default` — the caller got a
+  // silently wrong image with a 200. Rejecting the input is the honest
+  // behaviour; /render is where stored templates are resolved and gated.
   template: z
     .string()
-    .refine((v) => TEMPLATE_NAMES.includes(v) || v.startsWith('custom:'), {
-      message: `Template must be one of: ${TEMPLATE_NAMES.join(', ')}, or "custom:<name>"`,
+    .refine((v) => TEMPLATE_NAMES.includes(v), {
+      message: `Template must be one of: ${TEMPLATE_NAMES.join(', ')}. Custom templates ("custom:<name>") are only supported on POST /render.`,
     })
     .default('default'),
   style: z
