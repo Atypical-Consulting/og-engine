@@ -27,6 +27,7 @@ import { pageViewTracking } from './middleware/analytics';
 import { authMiddleware, optionalAuthMiddleware, planGate, usageTracking } from './middleware/auth';
 import { errorHandler } from './middleware/error-handler';
 import { rateLimit } from './middleware/rate-limit';
+import { permanentRedirects } from './middleware/redirects';
 import { openapiRoutes } from './openapi/swagger';
 
 const app = new Hono();
@@ -155,6 +156,11 @@ app.route('/', billingRoute);
 
 // ─── Static docs site (Astro build output) ─────────────────
 const DOCS_DIR = join(import.meta.dir, '..', 'docs-dist');
+
+// Retired docs URLs answer a real 301 here, above both the tracker and the
+// static handler — Astro's own `redirects` only emits a 200 meta-refresh stub,
+// and that stub is a file inside ./docs-dist.
+app.use('*', permanentRedirects());
 
 // Page-view tracking sits here on purpose: every API route above has already
 // claimed its requests, so this only ever wraps the docs handler. It records
