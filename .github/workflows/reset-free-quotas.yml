@@ -10,18 +10,41 @@ jobs:
   reset:
     runs-on: ubuntu-latest
     steps:
+      # NEVER echo the response body. This repo is public and Actions run logs
+      # are world-readable with no account (ATY-256), and the body of
+      # POST /admin/reset-free-quotas is `{ reset, sessionsPurged,
+      # magicLinksPurged, timestamp }` (src/api/admin.ts) — `reset` is the
+      # count of free-tier users whose quota was reset, i.e. our free-user
+      # headcount, and this job runs on the 1st of every month. Echoing it
+      # published a monthly time series of that headcount, plus a rough
+      # activity signal in `sessionsPurged`, to a permanent public URL. Same
+      # rule and same reason as the ERROR_LOG_TOKEN probe in ci.yml (ATY-178).
+      #
+      # The status code is the whole contract here: this job's job is to
+      # confirm the reset ran, and 200 proves that. The body is discarded by
+      # curl itself rather than captured into a variable, so there is nothing
+      # downstream that a later `echo`, `cat`, or `set -x` could leak. If a
+      # count is wanted for monitoring it belongs somewhere non-public, not in
+      # stdout.
       - name: Reset free-tier quotas
+        env:
+          # Through the env, never interpolated into a logged command line.
+          ADMIN_CRON_SECRET: ${{ secrets.ADMIN_CRON_SECRET }}
         run: |
-          response=$(curl -s -w "\n%{http_code}" -X POST \
-            https://og-engine.com/admin/reset-free-quotas \
-            -H "Authorization: Bearer ${{ secrets.ADMIN_CRON_SECRET }}" \
-            -H "Content-Type: application/json")
+          set -euo pipefail
 
-          http_code=$(echo "$response" | tail -1)
-          body=$(echo "$response" | head -n -1)
+          # `|| true` so a transport failure (DNS, refused connection, the
+          # 30s timeout) reaches the status check below instead of being
+          # killed bare by `set -e`. curl still writes `000` for %{http_code}
+          # in that case, so the check turns it into a visible ::error::
+          # annotation; without this the step dies with curl's exit code and
+          # an empty log, which is strictly harder to diagnose at 00:05 UTC.
+          http_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
+            -X POST https://og-engine.com/admin/reset-free-quotas \
+            -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+            -H "Content-Type: application/json" || true)
 
           echo "Status: $http_code"
-          echo "Response: $body"
 
           if [ "$http_code" != "200" ]; then
             echo "::error::Reset failed with status $http_code"
