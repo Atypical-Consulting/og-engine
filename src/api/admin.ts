@@ -451,6 +451,14 @@ function readLinkSettings(link: Stripe.PaymentLink): LinkSettings {
  * `tsc` passed and the fake Stripe in the tests accepted it; only the real API
  * says no. Nothing reachable from this route sells a one-off price, so there is
  * no mode in which copying this field would be correct.
+ *
+ * `tax_id_collection.required` is the same class, found the same way and worth
+ * naming as a pattern rather than a second coincidence: Stripe reports a field
+ * on a link that does not use it, and refuses it back. Here the sub-field is
+ * sendable only when its sibling `enabled` is true. Read a mirrored sub-field
+ * as conditional on whatever gates it, not as "present, therefore sendable" —
+ * `required` is an enum whose off value (`'never'`) is a truthy string, so a
+ * truthiness test passes it straight through.
  */
 function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentLinkCreateParams> {
   const params: Partial<Stripe.PaymentLinkCreateParams> = {};
@@ -460,10 +468,27 @@ function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentL
   if (link.billing_address_collection) params.billing_address_collection = link.billing_address_collection;
   if (link.phone_number_collection) params.phone_number_collection = { enabled: link.phone_number_collection.enabled };
   if (link.tax_id_collection) {
-    params.tax_id_collection = {
-      enabled: link.tax_id_collection.enabled,
-      ...(link.tax_id_collection.required ? { required: link.tax_id_collection.required } : {}),
-    };
+    // `required` is sendable only when `enabled` is true. Stripe: "You cannot
+    // pass `tax_id_collection[required]` when `tax_id_collection[enabled]:
+    // true` is not set." — the refusal on Actions run 49517591102
+    // (`req_D1y0FIfzrwEahq`), read out of the error log by the
+    // `read-stripe-refusal` job.
+    //
+    // The guard this replaces tested `required` for truthiness, which is the
+    // same bug `customer_creation` was: Stripe *reports* the field on a link
+    // that does not use it. `required` is an enum, not a boolean, and on a link
+    // with collection off it reads `'never'` — truthy — so the old guard sent
+    // `{ enabled: false, required: 'never' }` and Stripe refused the whole
+    // call. `'never'` carries no information when collection is off, so
+    // dropping it changes nothing we sell: `readLinkSettings` already folds
+    // that state to `taxIdCollection: 'disabled'`, which is why this cannot
+    // register as drift and trip the create job's warning hard stop.
+    params.tax_id_collection = link.tax_id_collection.enabled
+      ? {
+          enabled: true,
+          ...(link.tax_id_collection.required ? { required: link.tax_id_collection.required } : {}),
+        }
+      : { enabled: false };
   }
 
   const after = link.after_completion;
