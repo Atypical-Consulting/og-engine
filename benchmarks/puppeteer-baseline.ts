@@ -1,5 +1,5 @@
 import puppeteer, { type Browser } from 'puppeteer';
-import { SCENARIOS, puppeteerHtml } from './scenarios';
+import { puppeteerHtml, SCENARIOS } from './scenarios';
 import { computeStats, formatMs, type Stats } from './stats';
 
 const WARMUP = 5;

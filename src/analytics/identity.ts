@@ -86,6 +86,11 @@ export function isPrefetch(c: Context): boolean {
  * Best-effort client IP. Fly.io terminates TLS at the edge and sets
  * Fly-Client-IP; the X-Forwarded-For fallback keeps this working behind any
  * other proxy and in local development.
+ *
+ * Best-effort is the right bar here and the wrong bar for a security control:
+ * the X-Forwarded-For fallback is caller-supplied. Anything that *limits* must
+ * use resolveClientIp() from src/middleware/client-ip.ts instead, which refuses
+ * to key on a caller-attested header in production.
  */
 export function clientIp(c: Context): string {
   const direct = c.req.header('Fly-Client-IP') ?? c.req.header('CF-Connecting-IP');

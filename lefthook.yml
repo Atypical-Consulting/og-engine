@@ -12,13 +12,20 @@ pre-commit:
   parallel: true
   jobs:
     - name: lint
-      # Only files biome.json actually covers; lefthook skips the job entirely
-      # when the staged set matches none of these.
+      # Only files biome.jsonc actually covers; lefthook skips the job entirely
+      # when the staged set matches none of these. ATY-348 added sdk/, scripts/ and
+      # benchmarks/ to the Biome surface — without the matching globs here a commit
+      # that touches only those directories skips the hook, which is the same hole
+      # one layer down.
       glob:
         - 'src/**/*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc}'
         - 'tests/**/*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc}'
-      # --no-errors-on-unmatched: staging only files biome.json ignores
-      # (src/data/*.json, src/static/*.min.js) is a no-op, not an error.
+        - 'sdk/**/*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc}'
+        - 'scripts/**/*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc}'
+        - 'benchmarks/**/*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc}'
+      # --no-errors-on-unmatched: staging only files biome.jsonc ignores
+      # (src/data/*.json, src/static/*.min.js, **/dist/**, **/*.md) is a no-op,
+      # not an error.
       run: bun x biome check --no-errors-on-unmatched {staged_files}
     - name: type-check
       run: bun x tsc --noEmit

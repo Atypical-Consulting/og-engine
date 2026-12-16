@@ -174,18 +174,20 @@ Returned, for example, when a Free-plan key calls `POST /render/batch`:
     "feature": "batch",
     "currentPlan": "free",
     "requiredPlans": ["pro", "scale"],
-    "upgradeUrl": "https://og-engine.com/pricing"
+    "upgradeUrl": "https://og-engine.com/upgrade/pro"
   },
   "docs": "https://og-engine.com/api-reference/errors#plan_required"
 }
 ```
 
+`details.upgradeUrl` points at the cheapest plan that unlocks the feature you asked for, not at the pricing page. A plan that is not yet on sale self-serve redirects to `/pricing/`.
+
 Features gated by plan. `details.feature` carries the key in the left column verbatim.
 
-| `details.feature` | Feature | Minimum Plan |
-|---|---|---|
-| `batch` | Batch rendering | Pro |
-| `custom_templates` | Custom JSON templates | Scale |
+| `details.feature` | Feature | Minimum Plan | `details.upgradeUrl` |
+|---|---|---|---|
+| `batch` | Batch rendering | Pro | `https://og-engine.com/upgrade/pro` |
+| `custom_templates` | Custom JSON templates | Scale | `https://og-engine.com/upgrade/scale` |
 
 Those two are the only features that can return `plan_required`. Output format is not one of them: `png`, `webp` and `pdf` all render on every plan, including Free — asking for WebP never returns `plan_required`. Response caching is not one of them either — the in-process image cache that sets `X-Cache: hit` runs on every plan, including Free, and OG Engine does not put a CDN in front of the API.
 

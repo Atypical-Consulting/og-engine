@@ -67,8 +67,14 @@ export function buildBannerRenderOptions(repo: RepoDescriptor): RenderOptions {
   };
 }
 
-const EMOJI =
-  /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE00}-\u{FE0F}\u{200D}]/gu;
+// The variation selectors (U+FE00–FE0F) and the zero-width joiner (U+200D) are
+// combining characters. Putting them in the same class as the base emoji blocks made
+// `[…base…\u{FE0F}]` read as "a base char, or a base char *with* a variation
+// selector" — Biome's lint/suspicious/noMisleadingCharacterClass (ATY-348, the first
+// time any tool read this file). An alternation of single-code-point branches matches
+// exactly the same set of code points, which is all stripEmoji needs: every branch is
+// replaced with '' individually.
+const EMOJI = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}]|[\u{FE00}-\u{FE0F}]|\u{200D}/gu;
 
 function stripEmoji(s: string): string {
   return s.replace(EMOJI, '').replace(/\s+/g, ' ').trim();

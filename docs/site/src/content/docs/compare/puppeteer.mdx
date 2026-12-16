@@ -13,8 +13,8 @@ If you're using Puppeteer, Playwright, or any headless browser to generate OG im
 | **Runtime** | Chrome binary + Xvfb + sandbox + Node.js | Node.js (or Bun) only |
 | **Text rendering** | Full browser layout engine (Blink) | Canvas text metrics, drawn straight to the surface |
 | **Output** | Screenshot of browser viewport | Canvas → PNG / WebP |
-| **Languages** | All (full browser) | Latin, CJK and Arabic glyphs via bundled Noto fonts, with ICU word segmentation and kinsoku shori for Japanese, Chinese, Thai, Lao, Khmer and Burmese, plus syllable-level breaking for space-free Korean. No emoji font is bundled, so emoji render as `▯` — see [what you lose](#what-you-lose) |
-| **Fonts** | System fonts or network fetch | Pre-loaded .ttf files (53 families, zero latency) |
+| **Languages** | All (full browser, automatic font fallback) | Latin in the default `Outfit`. CJK and Arabic glyphs come from the bundled Noto fonts, but only when `style.font` names the family — `Noto Sans JP`, `Noto Sans SC`, `Noto Sans KR` or `Noto Sans Arabic` — see [what you lose](#what-you-lose). Line breaking is handled for you: ICU word segmentation and kinsoku shori for Japanese, Chinese, Thai, Lao, Khmer and Burmese, plus syllable-level breaking for space-free Korean. Emoji render automatically, in full colour, from a bundled emoji font. |
+| **Fonts** | System fonts or network fetch | Pre-loaded .ttf files (53 families, zero latency), one family per render plus a fixed fallback chain |
 
 ## Performance
 
@@ -28,7 +28,7 @@ baseline on [the benchmarks page](/benchmarks/).
 | **Memory per render** | 200–500 MB | **+~4.3 MB** per concurrent `og` render, **+~11.3 MB** per `story`, on a ~90 MB idle floor | ~46–116x less (`og`) / ~18–44x less (`story`) |
 | **Concurrency per instance** | One Chrome process per parallel render | One Node.js process serves all of them — **250** concurrent `og` renders on a 2 GB machine, **100** on 512 MB; `story` is heavier, at **150** and **35**. [Measured per machine size](/self-hosting/docker/) | Architectural — see below |
 
-<sub>**Capacity and memory source:** the concurrency ladder in `scripts/probe-concurrency.sh`, run by `.github/workflows/container-concurrency-probe.yml`. It runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Confirmed on `ubuntu-latest` (linux/amd64) against `dev` `620e6c3`. **250 was the ladder's own highest rung for `og`, not the machine's ceiling** — a 2 GB machine served it fully and we do not know where it actually stops. A rung that serves N/N proves a machine holds N at once, not that it holds N indefinitely: this is a burst measurement, not a soak, and `shared-cpu-1x` is a burst-credit CPU class that is slower under sustained load than the runner this was measured on, so a real machine reaches its cliff sooner. The per-machine-size table, and the arithmetic for a size we did not measure, are on the [self-hosting page](/self-hosting/docker/). The `200–500 MB` Puppeteer figure is a published one rather than our measurement, and we have not measured Puppeteer's concurrency ceiling on comparable hardware — so the memory ratio above is arithmetic on the two cells beside it, and the concurrency row claims no multiple at all.</sub>
+<sub>**Capacity and memory source:** a concurrency ladder run in CI. The probe harness is not published in this repository yet, so the method is stated here in full rather than cited by path: it runs the published production image under a real cgroup cap (`--memory Nm --memory-swap Nm`, matching Fly's no-swap hard limit) with `--cpus 1`, fires N renders genuinely at once at each rung, and reads peak memory from `VmHWM` in `/proc/<pid>/status`. Confirmed on `ubuntu-latest` (linux/amd64) against `dev` `620e6c3`. **250 was the ladder's own highest rung for `og`, not the machine's ceiling** — a 2 GB machine served it fully and we do not know where it actually stops. A rung that serves N/N proves a machine holds N at once, not that it holds N indefinitely: this is a burst measurement, not a soak, and `shared-cpu-1x` is a burst-credit CPU class that is slower under sustained load than the runner this was measured on, so a real machine reaches its cliff sooner. The per-machine-size table, and the arithmetic for a size we did not measure, are on the [self-hosting page](/self-hosting/docker/). The `200–500 MB` Puppeteer figure is a published one rather than our measurement, and we have not measured Puppeteer's concurrency ceiling on comparable hardware — so the memory ratio above is arithmetic on the two cells beside it, and the concurrency row claims no multiple at all.</sub>
 
 ### Cold start, and why it is not a row in that table
 
@@ -93,9 +93,17 @@ OG Engine is **not** a general-purpose browser renderer. It generates images fro
 
 Two text-rendering limits are worth knowing before you migrate:
 
-- **Emoji are not rendered.** No emoji font is bundled, so an emoji in a title or
-  description draws the `▯` missing-glyph box. A browser would render it from the
-  system emoji font.
+- **Non-Latin scripts need the font named.** This is the one that bites on day one.
+  A browser falls back across every font it can see; OG Engine's server-side Canvas
+  draws with the one family you put in `style.font`, plus a fixed two-entry fallback
+  chain (`Noto Color Emoji`, then `Inter`). The CJK and Arabic Noto faces are
+  bundled but deliberately *not* in that chain, so Japanese, Chinese, Korean and
+  Arabic draw as `▯` boxes on the `Outfit` default. Set `style.font` to
+  `"Noto Sans JP"`, `"Noto Sans SC"`, `"Noto Sans KR"` or `"Noto Sans Arabic"` and
+  the glyphs render correctly, Arabic included, right-to-left with correct glyph
+  joining. If you need one card to mix scripts that no single bundled family covers
+  — Japanese *and* Arabic in the same title — a browser's per-glyph fallback is a
+  real advantage and Puppeteer keeps it.
 - **Line breaking is word-level, not full UAX #14.** Space-free scripts are
   segmented with the runtime's ICU word segmenter and get kinsoku shori, so CJK,
   Thai, Lao, Khmer and Burmese titles wrap on real word boundaries. Korean needs a

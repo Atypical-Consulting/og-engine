@@ -1,6 +1,6 @@
-import { writeFileSync } from 'fs';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
+import { writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { batchRoute } from '../src/api/batch';
 import { registerFonts } from '../src/engine/fonts';

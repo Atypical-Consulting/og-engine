@@ -1,8 +1,8 @@
-import { runOgBenchmarks } from './run';
-import { runPuppeteerBaseline } from './puppeteer-baseline';
-import { runStartupBenchmarks } from './startup';
-import { writeJsonReport, writeMarkdownReport } from './report';
 import { getMachineInfo } from './machine-info';
+import { runPuppeteerBaseline } from './puppeteer-baseline';
+import { writeJsonReport, writeMarkdownReport } from './report';
+import { runOgBenchmarks } from './run';
+import { runStartupBenchmarks } from './startup';
 
 console.log('╔══════════════════════════════════════╗');
 console.log('║   OG Engine Benchmark Suite          ║');
