@@ -18,12 +18,13 @@ import {
   regenerateApiKey,
 } from '../db/index';
 import { renderCard } from '../engine/renderer';
+import { cancelSubscriptionForDeletion } from './account-deletion';
 import { renderShell } from './layouts/shell';
 import { apiKeyRow, apiKeysView } from './views/api-keys';
 import { billingView } from './views/billing';
 import { imagesView } from './views/images';
 import { overviewView } from './views/overview';
-import { settingsView } from './views/settings';
+import { deleteAccountFailureView, settingsView } from './views/settings';
 import { templatesView } from './views/templates';
 import { usageView } from './views/usage';
 import { webhooksView } from './views/webhooks';
@@ -345,15 +346,13 @@ dashboardRoutes.delete('/dashboard/account', async (c) => {
   const user = c.get('user' as never) as UserRecord;
   const d = getDb();
 
-  // Cancel Stripe subscription if exists
-  if (user.stripe_subscription_id && process.env.STRIPE_SECRET_KEY) {
-    try {
-      const Stripe = (await import('stripe')).default;
-      const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
-      await stripe.subscriptions.cancel(user.stripe_subscription_id);
-    } catch {
-      // Best effort — continue with deletion
-    }
+  // Cancel the Stripe subscription FIRST. Deletion is conditional on it:
+  // a deactivated user cannot log in to cancel for themselves, so shipping
+  // the deletion with a live subscription behind it bills a customer who has
+  // no way back in (ATY-549).
+  const cancellation = await cancelSubscriptionForDeletion(user);
+  if (cancellation.kind === 'failed') {
+    return c.html(deleteAccountFailureView(cancellation.reason), 503);
   }
 
   // Deactivate user
