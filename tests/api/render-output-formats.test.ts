@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderRoute } from '../../src/api/render';
 import { type ApiKeyRecord, closeDb, createApiKey, createUser } from '../../src/db';
 import { registerFonts } from '../../src/engine/fonts';
-import { authMiddleware, usageTracking } from '../../src/middleware/auth';
+import { authMiddleware, quotaGate, usageTracking } from '../../src/middleware/auth';
 
 /**
  * Regression guard for ATY-188: every output format is free on every plan.
@@ -15,7 +15,7 @@ import { authMiddleware, usageTracking } from '../../src/middleware/auth';
  * someone re-gates an output format without a new ruling, the Free-plan cases
  * below start returning 402 plan_required and this file fails.
  *
- * The stack mirrors src/index.ts: authMiddleware + usageTracking on /render,
+ * The stack mirrors src/index.ts: authMiddleware + quotaGate + usageTracking on /render,
  * no planGate, so a gate re-added to FEATURE_GATES only trips the test if it
  * is also wired to a route.
  */
@@ -24,7 +24,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 let freeKey: ApiKeyRecord;
 const app = new Hono();
-app.use('/render', authMiddleware(), usageTracking('/render'));
+app.use('/render', authMiddleware(), quotaGate(), usageTracking('/render'));
 app.route('/', renderRoute);
 
 beforeAll(async () => {
