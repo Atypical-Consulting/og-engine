@@ -11,6 +11,7 @@ import {
   getUsageStats,
   incrementUsage,
   logRender,
+  NO_TEMPLATE_BUCKET,
   PLAN_LIMITS,
   resetUsage,
   updatePlan,
@@ -133,5 +134,46 @@ describe('usage logging', () => {
     expect(stats.byEndpoint['/render/batch']).toBe(1);
     expect(stats.byFormat.og).toBe(2);
     expect(stats.byFormat.twitter).toBe(1);
+  });
+});
+
+describe('getUsageStats byTemplate', () => {
+  it('counts renders per template and keeps the no-template bucket distinct from `default`', () => {
+    const user = createUser('templates@example.com');
+    const record = createApiKey(user.id);
+    const other = createUser('other@example.com');
+    const otherKey = createApiKey(other.id);
+
+    const render = (template: string | undefined, endpoint = '/render') =>
+      logRender({ userId: user.id, apiKeyId: record.id, endpoint, requestPayload: {}, format: 'og', template });
+
+    render('event');
+    render('event');
+    render('default'); // asked for `default` by name
+    render(undefined); // omitted `template`; renders as `default` but never named it
+    render(undefined, '/render/batch'); // batch names its template per item, not at top level
+    render(''); // a blank value means "absent", not a template called ''
+    // Another key's renders must not leak into this caller's breakdown.
+    logRender({
+      userId: other.id,
+      apiKeyId: otherKey.id,
+      endpoint: '/render',
+      requestPayload: {},
+      format: 'og',
+      template: 'event',
+    });
+
+    const stats = getUsageStats(user.id);
+    expect(stats.total).toBe(6);
+    expect(stats.byTemplate).toEqual({ event: 2, default: 1, [NO_TEMPLATE_BUCKET]: 3 });
+    // The breakdown accounts for every row — nothing is silently dropped.
+    const counted = Object.values(stats.byTemplate).reduce((sum, n) => sum + n, 0);
+    expect(counted).toBe(stats.total);
+  });
+
+  it('returns an empty breakdown for a user with no renders', () => {
+    const user = createUser('quiet@example.com');
+    createApiKey(user.id);
+    expect(getUsageStats(user.id).byTemplate).toEqual({});
   });
 });
