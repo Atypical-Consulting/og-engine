@@ -174,6 +174,22 @@ describe('BASELINES', () => {
     expect(BASELINES).toHaveProperty('linux/amd64');
   });
 
+  /**
+   * An empty `linux/amd64` block is a probe that measures and asserts nothing —
+   * a green check meaning "I compared against nothing". That was the deliberate
+   * shipping state of #212 and is no longer acceptable now that a real run has
+   * produced figures. This fails if someone empties it again.
+   */
+  it('actually gates every case on linux/amd64, not just some', () => {
+    const amd64 = BASELINES['linux/amd64'] ?? {};
+    expect(Object.keys(amd64).length, 'linux/amd64 has no baselines — nothing gates').toBeGreaterThan(0);
+    // Every case the darwin block knows about must also gate on the platform
+    // that can actually observe the regression.
+    for (const key of Object.keys(BASELINES['darwin/arm64'] ?? {})) {
+      expect(amd64, `case ${key} gates on darwin but not on linux/amd64`).toHaveProperty(key);
+    }
+  });
+
   it('keeps every committed baseline positive on both axes', () => {
     for (const [platform, cases] of Object.entries(BASELINES)) {
       for (const [key, baseline] of Object.entries(cases)) {

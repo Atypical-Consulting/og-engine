@@ -203,6 +203,25 @@ live for eight days; daily caps that exposure at about one.
   fail only when the probe could not be taken, because a green check meaning
   "I measured nothing" is the lie to avoid.
 
+### The linux/amd64 latency band is provisional, on purpose
+
+The `linux/amd64` baseline was seeded from **one** run (49678798054), because
+only a `linux/amd64` runner can produce it and the probe runs once per push. The
+darwin block is a median of five, which is why it can be trusted on day one and
+this one cannot.
+
+- **Bytes gate from today.** Deterministic, and the cross-platform deltas are
+  single-digit bytes.
+- **Latency reports from today, and is to be re-derived from the first week of
+  daily runs.** The 2.0x band puts the PNG trip at ~63 ms against a 31.57 ms
+  seed, and the 1.50x noise floor behind that band came from an idle laptop, not
+  a shared hosted runner.
+
+Raising `p50Ms` after reading a week of real variance is a **threshold
+correction**. Raising it because a run went red is the **baseline laundering**
+§6 forbids. The difference is the evidence, not the direction — so a correction
+cites the runs it is derived from, in the commit message.
+
 ### Standing owner
 
 **The Growth Engineer owns this probe's own failure modes**, indefinitely and
