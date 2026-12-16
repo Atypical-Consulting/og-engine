@@ -482,15 +482,72 @@ export function createOpenApiSpec() {
             version: { type: 'string' },
           },
         },
+        // ATY-536. This schema is served live at GET /docs, and until this
+        // rewrite it published a flat shape the route had stopped returning:
+        // `email` is not returned at all, and `callsUsed` / `callsLimit` /
+        // `callsRemaining` / `periodStart` are nested under `quota`. The
+        // `usage` object was returned and undocumented. Drift is pinned by
+        // tests/api/openapi.test.ts against a real /usage body.
         UsageResponse: {
           type: 'object',
+          required: ['plan', 'quota', 'usage'],
           properties: {
-            email: { type: 'string' },
-            plan: { type: 'string', enum: ['free', 'starter', 'pro', 'scale'] },
-            callsUsed: { type: 'integer' },
-            callsLimit: { type: 'integer' },
-            callsRemaining: { type: 'integer' },
-            periodStart: { type: 'string', format: 'date-time' },
+            plan: {
+              type: 'string',
+              enum: ['free', 'starter', 'pro', 'scale'],
+              description: 'Current plan: free, starter, pro, or scale',
+            },
+            quota: {
+              type: 'object',
+              required: ['limit', 'used', 'remaining', 'periodStart'],
+              properties: {
+                limit: {
+                  type: 'integer',
+                  description:
+                    'The ceiling you can render against right now. Equal to your plan limit unless a ceiling is being held above it',
+                },
+                used: { type: 'integer', description: 'Renders consumed in the current period' },
+                remaining: { type: 'integer', description: 'Renders remaining (limit - used, floored at 0)' },
+                periodStart: {
+                  type: 'string',
+                  format: 'date-time',
+                  description: 'ISO 8601 timestamp of when the current quota period began',
+                },
+                planLimit: {
+                  type: 'integer',
+                  description:
+                    'Catalogue limit of the plan named in plan. Present only while your ceiling is held above it',
+                },
+                heldUntilInvoicePaid: {
+                  type: 'boolean',
+                  description:
+                    'true while you are rendering against a ceiling carried over from a plan you have left. Present only while that is the case',
+                },
+              },
+            },
+            usage: {
+              type: 'object',
+              required: ['total', 'byEndpoint', 'byFormat', 'byTemplate'],
+              properties: {
+                total: { type: 'integer', description: 'Total recorded renders in your history' },
+                byEndpoint: {
+                  type: 'object',
+                  additionalProperties: { type: 'integer' },
+                  description: 'Render counts keyed by endpoint path',
+                },
+                byFormat: {
+                  type: 'object',
+                  additionalProperties: { type: 'integer' },
+                  description: 'Render counts keyed by card format (og, twitter, square, ...), not by output file type',
+                },
+                byTemplate: {
+                  type: 'object',
+                  additionalProperties: { type: 'integer' },
+                  description:
+                    'Render counts keyed by template name, with (none) counting renders that named no template',
+                },
+              },
+            },
           },
         },
         ErrorResponse: {

@@ -1,6 +1,9 @@
 import { Hono } from 'hono';
 import { describe, expect, it } from 'vitest';
+import { usageRoute } from '../../src/api/usage';
+import { closeDb, createApiKey, createUser } from '../../src/db';
 import { FORMAT_KEYS } from '../../src/engine/formats';
+import { authMiddleware } from '../../src/middleware/auth';
 import { createOpenApiSpec } from '../../src/openapi/spec';
 import { openapiRoutes } from '../../src/openapi/swagger';
 import { renderSchema, validateSchema } from '../../src/schemas/request';
@@ -155,5 +158,62 @@ describe('OpenAPI spec agrees with the schema about required fields', () => {
     const schemas = await published();
     expect(schemas.ValidateRequest.required).not.toContain('format');
     expect(schemas.ValidateRequest.properties.format.default).toBe(validateSchema.shape.format.parse(undefined));
+  });
+});
+
+/**
+ * ATY-536. `UsageResponse` is served live at GET /docs, and it had drifted
+ * further than any request schema: it published a flat `email` / `callsUsed` /
+ * `callsLimit` / `callsRemaining` / `periodStart` shape that the route stopped
+ * returning, and omitted the `usage` object it does return. Five of six
+ * property names did not exist.
+ *
+ * `usage.byTemplate` went undocumented for the whole life of the endpoint
+ * precisely because nothing asserted that object's keys, so this compares the
+ * schema against a real /usage body rather than against a hand-written list.
+ */
+describe('UsageResponse describes the body GET /usage actually returns', () => {
+  async function realUsageBody(): Promise<Record<string, unknown>> {
+    closeDb();
+    process.env.DATABASE_URL = 'file::memory:';
+    const user = createUser('openapi-drift@example.com');
+    const record = createApiKey(user.id);
+
+    const app = new Hono();
+    app.use('/usage', authMiddleware());
+    app.route('/', usageRoute);
+
+    const res = await app.request('/usage', { headers: { Authorization: `Bearer ${record.key}` } });
+    const body = (await res.json()) as Record<string, unknown>;
+    closeDb();
+    delete process.env.DATABASE_URL;
+    return body;
+  }
+
+  const schema = createOpenApiSpec().components.schemas.UsageResponse;
+
+  it('documents exactly the top-level keys the route returns', async () => {
+    const body = await realUsageBody();
+    expect(Object.keys(schema.properties).sort()).toEqual(Object.keys(body).sort());
+  });
+
+  it('documents exactly the quota keys the route returns, and the two held-ceiling extras', async () => {
+    const body = await realUsageBody();
+    const returned = Object.keys(body.quota as Record<string, unknown>);
+    // The hold keys are absent unless a ceiling is held (ATY-337), so they are
+    // documented but not returned here. Everything else must match both ways.
+    const documented = Object.keys(schema.properties.quota.properties);
+    expect(documented.filter((k) => !['planLimit', 'heldUntilInvoicePaid'].includes(k)).sort()).toEqual(
+      returned.sort(),
+    );
+    expect(documented).toContain('planLimit');
+    expect(documented).toContain('heldUntilInvoicePaid');
+  });
+
+  it('documents exactly the usage keys the route returns', async () => {
+    const body = await realUsageBody();
+    expect(Object.keys(schema.properties.usage.properties).sort()).toEqual(
+      Object.keys(body.usage as Record<string, unknown>).sort(),
+    );
   });
 });
