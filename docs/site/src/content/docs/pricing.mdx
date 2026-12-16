@@ -214,7 +214,7 @@ Render requests return `429` with error code `quota_exceeded`. `/validate` stays
 
 ### Can I downgrade?
 
-Yes. Switch plans anytime from the Stripe customer portal (`GET /billing/portal`). Moving to a cheaper paid plan never locks you out of renders you have already paid for: your quota ceiling stays where it is until your next billing cycle starts, and the new plan's lower limit applies from that renewal, when your counter also resets to zero. Step down from Pro to Starter 31,000 renders into the month and you keep rendering against the 50,000 ceiling for the rest of that month, then start the next one on Starter's 10,000.
+Yes. Switch plans anytime from the **[Billing page](https://og-engine.com/dashboard/billing)** in your dashboard. Moving to a cheaper paid plan never locks you out of renders you have already paid for: your quota ceiling stays where it is until your next billing cycle starts, and the new plan's lower limit applies from that renewal, when your counter also resets to zero. Step down from Pro to Starter 31,000 renders into the month and you keep rendering against the 50,000 ceiling for the rest of that month, then start the next one on Starter's 10,000.
 
 Plan-gated endpoints are the exception — they follow the new plan immediately, not at renewal. Step below Pro and `POST /render/batch` answers `402` with error code `plan_required`; step below Scale and the `/templates` endpoints do the same.
 

@@ -1,16 +1,16 @@
 ---
 title: Payment Successful — Welcome to OG Engine
-description: Your subscription is active. Check your inbox for your API key and next steps.
+description: Your subscription is active and your API key is already created. Here is where to get it.
 template: splash
 hero:
-  tagline: Your subscription is active. Your API key is on its way to your inbox.
+  tagline: Your subscription is active, and your API key already exists on your account. Here is how to pick it up.
   actions:
-    - text: Read the Quick Start
-      link: /quick-start/
+    - text: Get your API key
+      link: /dashboard/api-keys
       icon: right-arrow
       variant: primary
-    - text: Browse the API Reference
-      link: /api-reference/overview/
+    - text: Read the Quick Start
+      link: /quick-start/
       icon: external
       variant: minimal
 ---
@@ -19,25 +19,23 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 
 ## What just happened
 
-Your payment was processed by Stripe and your subscription is now active. Within a few seconds you should receive an email containing:
+Stripe processed your payment and your subscription is active. Your API key was created at the same moment — it is on your account right now.
 
-- Your **API key** (starts with `oge_sk_`)
-- A ready-to-use `curl` example
-- A link to the Quick Start guide
+Pick it up from your dashboard: **[og-engine.com/dashboard/api-keys](/dashboard/api-keys)**
 
-If you don't see the email within a minute, check your spam folder.
+The dashboard signs you in with a login link sent to the address you used at checkout. If that link has not arrived after a minute, check your spam folder, then email [support@og-engine.com](mailto:support@og-engine.com) from the same address and we will send your key directly.
 
 ## Next steps
 
 <CardGrid>
   <Card title="1. Grab your key" icon="rocket">
-    Check your email for your API key and copy it somewhere safe. You can also paste it into your `.env` as `OG_ENGINE_API_KEY`.
+    Open **[API Keys](/dashboard/api-keys)** and press **Copy** beside your key. The row shows it masked — that is expected, the Copy button puts the full `oge_sk_…` value on your clipboard. Paste it into your `.env` as `OG_ENGINE_API_KEY`.
   </Card>
   <Card title="2. Generate your first image" icon="setting">
     Follow the [Quick Start guide](/quick-start/) to render your first OG image in under a minute.
   </Card>
   <Card title="3. Manage your subscription" icon="open-book">
-    Visit `GET /billing/portal` with your API key to open the Stripe Customer Portal and manage billing.
+    **[Billing](/dashboard/billing)** shows your plan, its price, and your renders used this period. **Manage Subscription** there opens the Stripe Customer Portal to change plan, update your card, or cancel.
   </Card>
   <Card title="4. Read the docs" icon="document">
     The [API Reference](/api-reference/overview/) covers every endpoint, parameter, and error code.
@@ -47,7 +45,7 @@ If you don't see the email within a minute, check your spam folder.
 ## Quick reference
 
 ```bash
-# Your API key is in your email — use it like this:
+# Grab your key from https://og-engine.com/dashboard/api-keys, then:
 curl -X POST https://og-engine.com/render \
   -H "Authorization: Bearer oge_sk_YOUR_KEY_HERE" \
   -H "Content-Type: application/json" \
@@ -57,6 +55,6 @@ curl -X POST https://og-engine.com/render \
 
 ## Need help?
 
-- **Lost your API key?** Email [support@og-engine.com](mailto:support@og-engine.com) with the email you used at checkout.
-- **Billing questions?** Use the [Stripe Customer Portal](/api-reference/overview/) (requires authentication).
+- **Lost your API key?** Open **[API Keys](/dashboard/api-keys)** and press **Regenerate** — the old key stops working immediately and the new one is live at once. No dashboard access? Email [support@og-engine.com](mailto:support@og-engine.com) from the address you used at checkout.
+- **Billing questions?** Your plan, its price and your usage this period are on the **[Billing page](/dashboard/billing)**.
 - **Technical issues?** Open an issue on [GitHub](https://github.com/Atypical-Consulting/og-engine/issues).
