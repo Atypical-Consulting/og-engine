@@ -41,8 +41,11 @@ Named and excluded, with the reason:
   nothing to walk back. What they *can* do is publish to a world-readable log, so
   their limit is what reaches it: `read-stripe-refusal.yml` prints only
   `/admin/payment-links/` rows with Stripe ids masked, and
-  `read-orphaned-events.yml` prints a count and a status code and never the body
-  (ATY-256, ATY-515). Both are asserted in `tests/ci/`.
+  `read-orphaned-events.yml` prints counts and a `reason` histogram built from an
+  allowlist of the four `OrphanedStripeEventReason` literals, never a row and
+  never a string the row supplied (ATY-256, ATY-515, ATY-541). Both run a
+  Stripe-id canary over the composed bytes before either the run log or the step
+  summary sees them, and both are asserted in `tests/ci/`.
 
 ## Before you dispatch
 

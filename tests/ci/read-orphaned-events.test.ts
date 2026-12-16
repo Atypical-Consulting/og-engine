@@ -92,7 +92,7 @@ function runStep(
 
 /** A realistic 200: the response shape of `src/api/admin.ts` at `/admin/orphaned-events`. */
 const LIVE_BODY = JSON.stringify({
-  limit: 1,
+  limit: 200,
   stored: 3,
   events: [
     {
@@ -104,9 +104,29 @@ const LIVE_BODY = JSON.stringify({
       reason: 'unknown_price_id',
       created_at: '2026-11-02T09:14:22.001Z',
     },
+    {
+      event_id: 'evt_1QabcdEFghijKLmo',
+      event_type: 'checkout.session.completed',
+      stripe_customer_id: 'cus_RabcdEFghijKLn',
+      stripe_subscription_id: null,
+      price_id: 'price_1QabcdEFghijKLmn',
+      reason: 'missing_subscription',
+      created_at: '2026-11-03T09:14:22.001Z',
+    },
+    {
+      event_id: 'evt_1QabcdEFghijKLmp',
+      event_type: 'customer.subscription.updated',
+      stripe_customer_id: 'cus_RabcdEFghijKLo',
+      stripe_subscription_id: 'sub_1RabcdEFghijKLmo',
+      price_id: 'price_1QabcdEFghijKLmn',
+      reason: 'unknown_price_id',
+      created_at: '2026-11-04T09:14:22.001Z',
+    },
   ],
   generated_at: '2026-12-16T00:00:00.000Z',
 });
+
+const EMPTY_BODY = JSON.stringify({ limit: 200, stored: 0, events: [], generated_at: '2026-12-16T00:00:00.000Z' });
 
 describe('read-orphaned-events: the count the job exists to report', () => {
   it('reports the stored count and the status on a 200', () => {
@@ -114,20 +134,115 @@ describe('read-orphaned-events: the count the job exists to report', () => {
     expect(status).toBe(0);
     expect(out).toContain('Status: 200');
     expect(out).toContain('orphaned_stripe_events: 3');
+    expect(out).toContain('limit=200 returned=3');
     expect(out).not.toContain('::error::');
   });
 
   it('reports zero as a number rather than treating an empty table as a failure', () => {
-    const { status, out } = runStep('200', JSON.stringify({ limit: 1, stored: 0, events: [] }));
+    const { status, out, summary } = runStep('200', EMPTY_BODY);
     expect(status).toBe(0);
     expect(out).toContain('orphaned_stripe_events: 0');
     expect(out).not.toContain('::error::');
+    expect(summary).toContain('No orphaned event in the table.');
+    expect(summary).not.toContain('Reason histogram');
   });
 
-  it('writes the count to the step summary', () => {
+  it('writes the counts to the step summary', () => {
     const { summary } = runStep('200', LIVE_BODY);
     expect(summary).toContain('| Rows stored | `3` |');
     expect(summary).toContain('| HTTP status | `200` |');
+    expect(summary).toContain('| Rows returned | `3` (limit `200`) |');
+  });
+});
+
+/**
+ * ATY-541's reason for widening the projection: "3 orphans" and "3 orphans,
+ * all `unknown_price_id`" are different answers — the second names the branch
+ * of `src/api/webhooks.ts` to replay. The histogram is the smallest projection
+ * that carries that, and the allowlist is what keeps it publishable from a
+ * public repository.
+ */
+describe('read-orphaned-events: the reason histogram', () => {
+  it('counts each reason and names the branch that dropped the event', () => {
+    const { status, out, summary } = runStep('200', LIVE_BODY);
+    expect(status).toBe(0);
+    for (const surface of [out, summary]) {
+      expect(surface).toContain('### Reason histogram');
+      expect(surface).toContain('| `unknown_price_id` | 2 |');
+      expect(surface).toContain('| `missing_subscription` | 1 |');
+    }
+  });
+
+  it('omits reasons with no rows rather than publishing a row of zeroes', () => {
+    const { out } = runStep('200', LIVE_BODY);
+    expect(out).not.toContain('missing_email');
+    expect(out).not.toContain('unresolved_account');
+  });
+
+  it('counts every one of the four OrphanedStripeEventReason literals', () => {
+    const reasons = ['missing_subscription', 'missing_email', 'unknown_price_id', 'unresolved_account'];
+    const body = JSON.stringify({
+      limit: 200,
+      stored: reasons.length,
+      events: reasons.map((reason, i) => ({
+        event_id: `evt_x${i}`,
+        event_type: 'checkout.session.completed',
+        stripe_customer_id: null,
+        stripe_subscription_id: null,
+        price_id: null,
+        reason,
+        created_at: '2026-11-02T09:14:22.001Z',
+      })),
+    });
+    const { status, out } = runStep('200', body);
+    expect(status).toBe(0);
+    for (const reason of reasons) {
+      expect(out).toContain(`| \`${reason}\` | 1 |`);
+    }
+  });
+
+  it('never emits a reason string the row supplied — an unknown value is counted, not named', () => {
+    const body = JSON.stringify({
+      limit: 200,
+      stored: 1,
+      events: [
+        {
+          event_id: 'evt_hostile',
+          event_type: 'checkout.session.completed',
+          stripe_customer_id: null,
+          stripe_subscription_id: null,
+          price_id: null,
+          reason: 'leaked straight out of the reason column',
+          created_at: '2026-11-02T09:14:22.001Z',
+        },
+      ],
+    });
+    const { status, out, summary } = runStep('200', body);
+    expect(status).toBe(0);
+    expect(out).toContain('| `(reason outside the known set)` | 1 |');
+    expect(out).not.toContain('leaked straight out of the reason column');
+    expect(summary).not.toContain('leaked straight out of the reason column');
+  });
+
+  it('says so when the table holds more rows than came back', () => {
+    const body = JSON.stringify({
+      limit: 200,
+      stored: 512,
+      events: [
+        {
+          event_id: 'evt_one',
+          event_type: 'checkout.session.completed',
+          stripe_customer_id: null,
+          stripe_subscription_id: null,
+          price_id: null,
+          reason: 'missing_email',
+          created_at: '2026-11-02T09:14:22.001Z',
+        },
+      ],
+    });
+    const { status, summary } = runStep('200', body);
+    expect(status).toBe(0);
+    expect(summary).toContain('The histogram covers the `1` most recent rows; `512` are stored in total.');
   });
 });
 
@@ -153,11 +268,19 @@ describe('read-orphaned-events: a non-200 is loud', () => {
   });
 
   it('fails instead of echoing when a 200 carries no numeric .stored', () => {
-    const { status, out } = runStep('200', JSON.stringify({ limit: 1, events: [] }));
+    const { status, out } = runStep('200', JSON.stringify({ limit: 200, events: [] }));
     expect(status).toBe(1);
     expect(out).toContain('::error::');
     expect(out).toContain('no numeric .stored');
     expect(out).not.toContain('orphaned_stripe_events:');
+  });
+
+  it('fails instead of echoing when a 200 carries no .events array', () => {
+    const { status, out } = runStep('200', JSON.stringify({ limit: 200, stored: 4 }));
+    expect(status).toBe(1);
+    expect(out).toContain('::error::');
+    expect(out).toContain('no numeric .limit or no .events array');
+    expect(out).not.toContain('Reason histogram');
   });
 });
 
@@ -167,7 +290,7 @@ describe('read-orphaned-events: a non-200 is loud', () => {
  * response body, Stripe identifier or email reaches the Actions log. These
  * assertions are the executable form of that.
  */
-describe('read-orphaned-events: nothing but the count reaches the log', () => {
+describe('read-orphaned-events: nothing but the counts reaches the log', () => {
   it('leaks no identifier from a realistic 200 — not to stdout, not to the summary', () => {
     const { out, summary } = runStep('200', LIVE_BODY);
     for (const secretish of [
@@ -175,8 +298,8 @@ describe('read-orphaned-events: nothing but the count reaches the log', () => {
       'cus_RabcdEFghijKLm',
       'sub_1RabcdEFghijKLmn',
       'price_1QabcdEFghijKLmn',
-      'unknown_price_id',
       'checkout.session.completed',
+      '2026-11-02T09:14:22.001Z',
     ]) {
       expect(out).not.toContain(secretish);
       expect(summary).not.toContain(secretish);
@@ -189,12 +312,13 @@ describe('read-orphaned-events: nothing but the count reaches the log', () => {
   });
 
   it('never prints the response file and never turns on shell tracing', () => {
-    expect(RAW).not.toMatch(/\bcat\b/);
     expect(RAW).not.toMatch(/set -x/);
-    // The sole `-o` target is the scratch file, and `response.json` is read
-    // only through the `jq` that extracts `.stored`.
+    // The sole `-o` target is the scratch file. `response.json` is read only
+    // through `jq`; the only thing `cat`ted is the composed output, which the
+    // canary has already cleared.
     expect(RAW.match(/-o \S+/g)).toEqual(['-o response.json']);
-    expect(RAW.match(/response\.json/g)).toHaveLength(2);
+    expect(RAW.match(/\bcat \S+/g)).toEqual(['cat histogram.md', 'cat published.md', 'cat published.md']);
+    expect(RAW).not.toMatch(/cat \S*response\.json/);
   });
 
   it('validates .stored before echoing it, not after', () => {
@@ -202,6 +326,53 @@ describe('read-orphaned-events: nothing but the count reaches the log', () => {
     const echoIndex = RAW.indexOf('echo "orphaned_stripe_events:');
     expect(guardIndex).toBeGreaterThan(-1);
     expect(echoIndex).toBeGreaterThan(guardIndex);
+  });
+
+  /**
+   * ATY-541's hard constraint: the canary runs over the composed bytes before
+   * either published surface sees them, so a broken projection aborts rather
+   * than leaks. Ordering is the whole guarantee, so it is asserted structurally
+   * as well as behaviourally.
+   */
+  it('runs the Stripe-id canary before anything is printed or summarised', () => {
+    const canaryIndex = RAW.indexOf("grep -Eq 'price_[A-Za-z0-9]{8,}");
+    const printIndex = RAW.indexOf('cat published.md');
+    const summaryIndex = RAW.indexOf('>> "$GITHUB_STEP_SUMMARY"');
+    expect(canaryIndex).toBeGreaterThan(-1);
+    expect(printIndex).toBeGreaterThan(canaryIndex);
+    expect(summaryIndex).toBeGreaterThan(canaryIndex);
+    // One composition, one canary, one pair of writes: the summary is never
+    // appended to anywhere else in the step.
+    expect(RAW.match(/GITHUB_STEP_SUMMARY/g)).toHaveLength(1);
+  });
+
+  it('aborts both surfaces when a Stripe id reaches the composed output', () => {
+    // Forces the failure path by making the canary's own regex match a value
+    // the projection would otherwise publish verbatim: the row count.
+    const script = SCRIPT.replace(
+      'echo "| Rows stored | \\`$stored\\` |"',
+      'echo "| Rows stored | price_AAAAAAAAAA |"',
+    );
+    expect(script).not.toBe(SCRIPT);
+
+    const dir = mkdtempSync(join(tmpdir(), 'og-orphaned-ci-'));
+    const summaryPath = join(dir, 'summary.md');
+    writeFileSync(summaryPath, '');
+    const result = spawnSync('bash', ['-c', script], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        ERROR_LOG_TOKEN: 'error-log-token',
+        CODE: '200',
+        BODY: LIVE_BODY,
+        GITHUB_STEP_SUMMARY: summaryPath,
+      },
+      encoding: 'utf8',
+    });
+
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toContain('A Stripe object id reached the composed output');
+    expect(readFileSync(summaryPath, 'utf8')).toBe('');
   });
 });
 
@@ -225,7 +396,7 @@ describe('read-orphaned-events: the job stays a single hard-coded read', () => {
   });
 
   it('hard-codes the route and takes the secret through env, never into a run: string', () => {
-    expect(RAW).toContain("'https://og-engine.com/admin/orphaned-events?limit=1'");
+    expect(RAW).toContain("'https://og-engine.com/admin/orphaned-events?limit=200'");
     expect(yaml).toMatch(/^ +ERROR_LOG_TOKEN: \$\{\{ secrets\.ERROR_LOG_TOKEN \}\}$/m);
     // The secret expression appears exactly once, in the `env:` mapping.
     expect(yaml.match(/\$\{\{\s*secrets\./g)).toHaveLength(1);
@@ -233,7 +404,7 @@ describe('read-orphaned-events: the job stays a single hard-coded read', () => {
   });
 
   it('reaches no admin route other than /admin/orphaned-events', () => {
-    expect(RAW.match(/og-engine\.com\/\S+/g)).toEqual(["og-engine.com/admin/orphaned-events?limit=1'"]);
+    expect(RAW.match(/og-engine\.com\/\S+/g)).toEqual(["og-engine.com/admin/orphaned-events?limit=200'"]);
   });
 
   it('uploads nothing, so the response file cannot escape the runner', () => {

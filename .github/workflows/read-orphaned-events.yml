@@ -1,6 +1,7 @@
 name: Read orphaned Stripe event count
 
-# The read path for `GET /admin/orphaned-events` (ATY-515).
+# The read path for `GET /admin/orphaned-events` (ATY-515, projection widened
+# to a reason histogram by ATY-541).
 #
 # `src/api/webhooks.ts` persists every paid Stripe event that provisioned
 # nobody, and `src/api/admin.ts` exposes the tail of that table behind
@@ -20,19 +21,39 @@ name: Read orphaned Stripe event count
 #      read of one route.
 #   2. `permissions: {}`. ERROR_LOG_TOKEN arrives through `env:` and is never
 #      interpolated into a `run:` string.
-#   3. A count and a status code reach the log. Nothing else does. The response
-#      body stays in `response.json` and is never printed, uploaded or
-#      attached: `orphaned_stripe_events` rows carry `stripe_customer_id`,
+#   3. Counts reach the log. Rows do not. The response body stays in
+#      `response.json` and is never printed, uploaded or attached:
+#      `orphaned_stripe_events` rows carry `stripe_customer_id`,
 #      `stripe_subscription_id`, `price_id` and `event_id`, and this repo is
-#      public with world-readable Actions logs (ATY-256). `?limit=1` keeps the
-#      fetched body to a single row — `.stored` is `COUNT(*)` over the whole
-#      table and does not depend on `limit`, so the count is unaffected.
+#      public with world-readable Actions logs (ATY-256).
 #   4. A non-200 fails the job, so a missing or diverged secret is loud.
 #
-# Why this count may be published when `reset-free-quotas.yml`'s may not: that
-# job's `reset` field is the free-tier headcount on a monthly cron, i.e. a
-# business time series. This one is a count of provisioning defects. It names
-# no customer, and ATY-515 asks for it explicitly as the number ATY-380 needs.
+# ATY-541 widens the projection from `stored` alone to `stored` + `limit` +
+# returned-row count + a histogram of `reason`, because "3 orphans" and "3
+# orphans, all `unknown_price_id`" are different answers: the second names the
+# branch of `webhooks.ts` to replay. Two rules make that safe to publish from a
+# public repo, and both are implemented below:
+#
+#   * The histogram is built through an ALLOWLIST of the four literals in
+#     `OrphanedStripeEventReason` (`src/db/index.ts`). A row's `reason` string
+#     is only ever compared against that list, never emitted — so a row cannot
+#     push its own bytes into the log even if the column's contents change. An
+#     unrecognised value is counted under a fixed label and still never printed.
+#   * Every byte that will be published is composed into one file first, and a
+#     Stripe-id canary runs over that file BEFORE anything is echoed or appended
+#     to the step summary. Both published surfaces get the same bytes, so one
+#     check covers both. Unlike `stripe-price-probe.yml`'s `[billing]` tripwire
+#     there is no finding worth preserving here, so aborting costs nothing.
+#
+# `?limit=200` is the route's own clamp. `.stored` is `COUNT(*)` over the whole
+# table and is exact at any limit; the histogram covers the returned rows only,
+# and the job says so when `stored` exceeds what came back.
+#
+# Why these counts may be published when `reset-free-quotas.yml`'s may not:
+# that job's `reset` field is the free-tier headcount on a monthly cron, i.e. a
+# business time series. These are counts of provisioning defects. They name no
+# customer, and ATY-515 asks for the number explicitly as the one ATY-380
+# needs.
 
 on:
   workflow_dispatch:
@@ -45,7 +66,7 @@ concurrency:
 
 jobs:
   read:
-    name: GET /admin/orphaned-events (count only)
+    name: GET /admin/orphaned-events (counts only)
     runs-on: ubuntu-latest
 
     steps:
@@ -64,7 +85,7 @@ jobs:
           # branch logic below can be exercised without it (tests/ci/).
           fetch_count() {
             curl -sS -o response.json -w '%{http_code}' \
-              'https://og-engine.com/admin/orphaned-events?limit=1' \
+              'https://og-engine.com/admin/orphaned-events?limit=200' \
               -H "Authorization: Bearer $ERROR_LOG_TOKEN"
           }
 
@@ -80,19 +101,46 @@ jobs:
             exit 1
           fi
 
-          # `.stored` is the whole payload this job is allowed to read. It is
-          # validated as a non-negative integer BEFORE it is echoed, so a
-          # changed response shape cannot push arbitrary response text into a
-          # world-readable log through this echo.
+          # Three numbers, each validated as a non-negative integer BEFORE it is
+          # echoed, so a changed response shape cannot push arbitrary response
+          # text into a world-readable log through one of these echoes.
           stored=$(jq -r '.stored // empty' response.json)
+          limit=$(jq -r '.limit // empty' response.json)
+          returned=$(jq -r 'if (.events | type) == "array" then (.events | length) else empty end' response.json)
 
           if ! printf '%s' "$stored" | grep -Eq '^[0-9]+$'; then
             echo "::error::The 200 carried no numeric .stored field. Nothing echoed — the body is never printed. Check the route's response shape."
             exit 1
           fi
 
-          echo "orphaned_stripe_events: $stored"
+          if ! printf '%s' "$limit" | grep -Eq '^[0-9]+$' || ! printf '%s' "$returned" | grep -Eq '^[0-9]+$'; then
+            echo "::error::The 200 carried no numeric .limit or no .events array. Nothing echoed. Check the route's response shape."
+            exit 1
+          fi
 
+          echo "orphaned_stripe_events: $stored"
+          echo "limit=$limit returned=$returned"
+
+          # The reason histogram, built from the allowlist outwards. Each label
+          # printed is a literal from `OrphanedStripeEventReason` in
+          # `src/db/index.ts`; a row's own `reason` string is compared with
+          # `==` and never emitted. Anything the column holds that is not in
+          # the list lands in one fixed bucket, counted but unnamed.
+          jq -r '
+            def allowed: ["missing_subscription", "missing_email", "unknown_price_id", "unresolved_account"];
+            [.events[]? | .reason] as $rows
+            | ( allowed[] as $r
+                | ([$rows[] | select(. == $r)] | length) as $n
+                | select($n > 0)
+                | "| `\($r)` | \($n) |" ),
+              ( ([$rows[] | . as $v | select((allowed | index($v)) == null)] | length) as $other
+                | select($other > 0)
+                | "| `(reason outside the known set)` | \($other) |" )
+          ' response.json > histogram.md
+
+          # Everything that will be published, composed once. Nothing above has
+          # reached the step summary yet, and nothing below prints before the
+          # canary has run over these exact bytes.
           {
             echo "## Orphaned Stripe events"
             echo
@@ -100,6 +148,39 @@ jobs:
             echo "| --- | --- |"
             echo "| HTTP status | \`$http_code\` |"
             echo "| Rows stored | \`$stored\` |"
+            echo "| Rows returned | \`$returned\` (limit \`$limit\`) |"
             echo
-            echo "Count only. The rows themselves carry Stripe customer and subscription ids and are never printed here."
-          } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$returned" = "0" ]; then
+              echo "No orphaned event in the table. No paid Stripe event has been persisted as having provisioned nobody."
+            else
+              echo "### Reason histogram"
+              echo
+              echo "| Reason | Count |"
+              echo "| --- | --- |"
+              cat histogram.md
+              echo
+              if [ "$stored" -gt "$returned" ]; then
+                echo "The histogram covers the \`$returned\` most recent rows; \`$stored\` are stored in total."
+              fi
+            fi
+            echo
+            echo "Counts only. The rows carry Stripe customer, subscription, price and event ids and are never printed here."
+          } > published.md
+
+          # The canary, over the composed bytes, before either surface sees
+          # them. The allowlist above means a row's text should not be able to
+          # reach this file at all — this is the structural check that says so
+          # rather than assuming it, and it is the same guard ATY-402 asked for
+          # on the sibling job.
+          if grep -Eq 'price_[A-Za-z0-9]{8,}|cus_[A-Za-z0-9]{6,}|sub_[A-Za-z0-9]{6,}|evt_[A-Za-z0-9]{6,}' published.md; then
+            echo "::error::A Stripe object id reached the composed output. Nothing printed, nothing summarised. Fix the projection before running this job again."
+            exit 1
+          fi
+
+          if grep -Eq 'sk_(live|test)_|whsec_|oge_sk_[A-Za-z0-9]' published.md; then
+            echo "::error::A credential-shaped token reached the composed output. Nothing printed, nothing summarised."
+            exit 1
+          fi
+
+          cat published.md
+          cat published.md >> "$GITHUB_STEP_SUMMARY"
