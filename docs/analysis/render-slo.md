@@ -17,8 +17,32 @@ days**. It was found by hand, reconciling a benchmark table in the docs against
 a fresh measurement — not by any alert.
 
 The signal was never missing. `X-Render-Time-Ms` has been on every `/render`
-response the whole time, and has been listed in `access-control-expose-headers`
-the whole time. **Nothing read it.** That is the gap this closes.
+response the whole time, and listed in `access-control-expose-headers` the whole
+time.
+
+**And it is read, and stored.** ATY-490 originally said nothing read it; that is
+one step off, and the step matters. `src/middleware/auth.ts:241` reads it off
+every metered response and `src/db/index.ts:813` persists it to
+`render_history.render_time_ms` (column declared at `:138`).
+
+What nothing does is **aggregate it across users.** Three places read the column
+and all three are per-user: `src/dashboard/routes.ts:56` is a 7-day `AVG` scoped
+`WHERE user_id = ?`, and `dashboard/views/{overview,images}.ts` print individual
+row values. There is no fleet-wide query anywhere — `AVG(render_time_ms)` has
+exactly one hit in the repo and it carries that `WHERE`.
+
+So the eight days of 3.31x are sitting in that table right now, as a measurable
+step change no query has ever looked at. Two different gaps, and this file only
+closes the first:
+
+| gap | what it answers | status |
+|---|---|---|
+| nothing **compares** a build's render cost to a baseline | *did our code get slower?* | **closed here** — a pinned image, gating a merge |
+| nothing **aggregates** the column already being written | *what do customers actually experience?* | ATY-517 — a `SELECT` on an existing admin gate, no new dependency, no new secret |
+
+The second is deliberately not key-shaped. `ADMIN_STATS_TOKEN` is already synced
+to Fly by `ci.yml:532-544` and already used to curl a gated admin route from CI
+at `ci.yml:613`, so no agent needs to hold a credential for it.
 
 ---
 
@@ -69,6 +93,26 @@ production image. Whatever changed in that release is platform-specific.
 
 The darwin baselines exist so the probe is runnable and reviewable on a laptop.
 **Only `linux/amd64` gates anything real.**
+
+### Probe figures are not publishable
+
+**A probe number never updates a published surface.** §3.0 of the
+`range-decision` document (ATY-168) defines the published span by *provenance*:
+the P50 of the `Baseline (og, 1 line, Outfit)` scenario, warm and per-image,
+from a file committed under `benchmarks/results/` on `origin/dev`. The probe
+measures `X-Render-Time-Ms` off HTTP responses from the production image across
+four other cases. Same quantity, different instrument.
+
+So a figure from this probe does not go into the README, the docs site, or any
+other reader-facing claim — and committing one into `benchmarks/results/` to
+launder it through the approved provenance is the same violation by a second
+route. The probe answers *"did our code get slower than it was yesterday"*. It
+does not answer *"what should we tell people the render time is"*.
+
+Added on the Growth Lead's rider to ATY-490, because the probe now emits
+authoritative-looking P50s on a daily cadence while ATY-393 (43 reader-facing
+`~22ms` lines) is live, and the predictable next failure is someone publishing a
+probe reading.
 
 ---
 
@@ -159,6 +203,24 @@ it turns out too tight. A flag is reversible in one edit.
 | **Daily schedule** (05:17 UTC) | **One rolling GitHub issue** labelled `render-slo` | Nobody reads a failed scheduled Actions run. An issue is the channel this team actually works from. Same mechanism as `reset-free-quotas-watchdog.yml`. |
 | **`workflow_dispatch`** | Job summary + artifact | On-demand, no alert. |
 
+### Three outcomes, three messages
+
+The destination is the same; the words are not. Conflating them is how a probe
+teaches people to ignore it.
+
+| Exit | What it means | Channel | Correct response |
+|---|---|---|---|
+| **1** | Measured, and a signal moved past baseline | PR: *"breach"* comment. Schedule: rolling issue **"Render SLO breach: latency or payload size moved"** | Fix/pin it, or move the baseline in that PR and say why |
+| **2** (or the step never ran) | **Nothing was asserted.** Target unreachable, `/render` answered 401, or the `X-Cache: miss` assertion tripped | PR: *"could not measure"* comment. Schedule: rolling issue **"Render SLO probe could not take a measurement"**, same `render-slo` label, separate thread | Fix the probe or the target. **Never update a baseline in response to this.** |
+| **0**, platform unseeded | Measured, gated nothing | PR comment carrying the baseline block | Read the figures, then commit the block |
+
+Exit 2 is deliberately **not** reported as a breach. A reviewer told *"payload
+size moved past its baseline"* when the truth is *"the container never came up"*
+will reasonably update a baseline, which pins a fiction. The exit-2 thread is
+separate from the breach thread for the same reason: a silently broken daily
+probe is the exact failure shape ATY-490 exists to end, so it gets its own card
+rather than reading as more of an ongoing regression.
+
 `bun.lock` is the **first** path trigger because that is how the regression
 arrived. A render-path probe that does not trigger on dependency changes would
 have watched that exact PR go by.
@@ -174,12 +236,71 @@ live for eight days; daily caps that exposure at about one.
   to the open `render-slo` issue if one exists, and only files a new one if
   none does. A breach that persists for a week is one thread with seven
   comments, not seven cards.
-- **PR comments only on breach.** No success comment, ever.
+- **PR comments only on breach, with one bounded exception.** While a platform
+  has no committed baseline, a green run comments the baseline block — because
+  the measurement is otherwise readable only inside an Actions log, and the
+  person who must commit it is that PR's reviewer. It stops the moment the
+  block lands, so it fires once per platform, not once per PR.
 - **No baseline is not a breach.** A platform with no committed baseline
   reports, prints the block to commit, and exits 0. This follows the house
   posture for probes (`container-memory-probe.yml`, `stripe-price-probe.yml`):
   fail only when the probe could not be taken, because a green check meaning
   "I measured nothing" is the lie to avoid.
+
+### The linux/amd64 latency band is provisional, on purpose
+
+The `linux/amd64` baseline was seeded from **one** run (49678798054), because
+only a `linux/amd64` runner can produce it and the probe runs once per push. The
+darwin block is a median of five, which is why it can be trusted on day one and
+this one cannot.
+
+- **Bytes gate from today.** Deterministic, and the cross-platform deltas are
+  single-digit bytes.
+- **Latency reports from today, and is to be re-derived from the first week of
+  daily runs.** The 2.0x band puts the PNG trip at ~63 ms against a 31.57 ms
+  seed, and the 1.50x noise floor behind that band came from an idle laptop, not
+  a shared hosted runner.
+
+Raising `p50Ms` after reading a week of real variance is a **threshold
+correction**. Raising it because a run went red is the **baseline laundering**
+§6 forbids. The difference is the evidence, not the direction — so a correction
+cites the runs it is derived from, in the commit message.
+
+### Standing owner
+
+**The Growth Engineer owns `render-slo-probe.yml` and its failure modes**,
+indefinitely — not just until ATY-490 closes. Set by the Growth Lead on ATY-490.
+A name alone is how ATY-178 happened, so the content of that ownership:
+
+1. **Triage the rolling `render-slo` issue within one heartbeat of it updating.**
+   Not "when convenient" — a check whose red sits for a week is a check that
+   taught the team to scroll past it.
+2. **Exit code 2, or an empty exit code, is a probe fault and never justifies a
+   baseline update.** Standing rule, not merely the code fix in §5 above.
+3. **A breach that turns out to be a deliberate product trade escalates to the
+   Growth Lead.** It is not resolved by widening the threshold at the point of
+   pain.
+4. **The ±5% / 2.0x constants are not loosened unilaterally.** A loosening goes
+   to the Growth Lead with the distribution attached. "A genuine 1.9x regression
+   passes" is the honest version of that sentence; the way it rots is by quietly
+   becoming 2.5x.
+5. **If the Growth Engineer is reassigned off og-engine, ownership returns to the
+   Growth Lead** — not to nobody. That is the specific failure being guarded
+   against.
+
+### Cadence, and the condition that reverses it
+
+**Daily stays.** The Growth Lead's call, on measured figures rather than an
+estimate: one full pass including the image build is **132 s** (run
+`49674990633`, 23:34:00Z → 23:36:12Z), so ~66 min/month, at **€0** — public
+repo, standard runners unbilled. Weekly would cap detection latency at 7 days
+against an event that ran 8, which is the failure being closed with a cron
+attached to make it feel addressed.
+
+**Reversal trigger, pre-authorised:** *two non-reproducible reds in any 14-day
+window → drop to weekly*, noted on the rolling issue, PR trigger untouched. A
+muted channel is worth less than a slower one. That is a one-line change with a
+stated condition and needs nobody's go-ahead.
 
 ### Escalation
 

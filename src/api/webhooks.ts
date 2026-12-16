@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import Stripe from 'stripe';
-import { getPlanFromPriceId, planRank } from '../billing/prices';
+import { getPlanFromPriceId, isPaidPlan, planRank } from '../billing/prices';
 import {
   applySubscriptionTransition,
   claimStripeEvent,
@@ -9,6 +9,7 @@ import {
   findApiKeyByEmail,
   findUserByEmail,
   findUserById,
+  findUserByStripeCustomer,
   findUserByStripeSubscription,
   listApiKeysByUserId,
   type OrphanedStripeEventReason,
@@ -17,7 +18,7 @@ import {
   resetUsage,
   updateStripeInfo,
 } from '../db';
-import { sendDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
+import { sendDowngradeEmail, sendTierDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
 import { normalizeEmail } from '../utils/email';
 
 export const webhooksRoute = new Hono();
@@ -50,6 +51,18 @@ function dropped(event: Stripe.Event, reason: string, detail: Record<string, unk
     `[webhooks] dropped ${event.type} (${event.id}): ${reason}`,
     Object.keys(detail).length > 0 ? detail : '',
   );
+}
+
+// An event type with no `case` at all. This is the gap the other three helpers
+// could not describe: `stale()` and `dropped()` are only ever reached from
+// inside a handled case, so a type we never wrote a branch for fell straight out
+// of the switch, answered 200, wrote nothing and logged nothing — and Stripe,
+// seeing a 2xx, never retried it. `invoice.payment_failed` went unhandled that
+// way. Warn rather than error: unlike a drop, nothing was charged and nothing
+// was refused, the endpoint simply has no opinion yet. The line's whole job is
+// to make the next missing branch findable by type and event id.
+function unhandled(event: Stripe.Event): void {
+  console.warn(`[webhooks] no handler for ${event.type} (${event.id}) — answered 200 without acting`);
 }
 
 /**
@@ -318,16 +331,41 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
 
       // Only congratulate an actual upgrade. A mid-period downgrade (Pro →
       // Starter) also arrives as customer.subscription.updated, and telling that
-      // customer "Plan upgraded!" is simply false. There is no downgrade-
-      // confirmation copy yet, so log the change and send nothing rather than
-      // send the wrong thing.
+      // customer "Plan upgraded!" is simply false — nor is the cancellation
+      // email reusable, since this subscriber is still paying us.
       if (planRank(plan) > planRank(previousPlan)) {
         defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
       } else if (planRank(plan) < planRank(previousPlan)) {
-        console.info(
-          `[webhooks] ${event.type} (${event.id}): downgraded ${user.id} ${previousPlan} -> ${plan}; ` +
-            `no email sent (no downgrade copy)`,
-        );
+        // A step-down to a cheaper paid tier. Its whole message is the deferral:
+        // "your current quota is not cut today". That is only true on the path
+        // where the ceiling was actually held, so check the stored limit rather
+        // than assume it — at a renewal boundary where invoice.paid has already
+        // opened the new period, deferredCallsLimit applies the drop at once
+        // (the period is billed at the new price) and this email would be false.
+        // On that path the email has nothing useful to say either: the quota did
+        // change immediately and the renewal has already happened. So: log it,
+        // send nothing. ATY-332 §7, option 1.
+        const after = findUserById(user.id);
+        const deferred = after !== null && after.calls_limit === user.calls_limit;
+
+        // `plan` comes from a Price id and `previousPlan` outranks it, so both
+        // are paid here; the guards are what let the types say so.
+        if (!deferred) {
+          console.info(
+            `[webhooks] ${event.type} (${event.id}): stepped ${user.id} down ${previousPlan} -> ${plan} ` +
+              `into a period already billed at the new price — quota applied immediately, no email sent`,
+          );
+        } else if (isPaidPlan(plan) && isPaidPlan(previousPlan)) {
+          defer(
+            sendTierDowngradeEmail(user.email, plan, previousPlan, user.calls_used, user.calls_limit),
+            'sendTierDowngradeEmail',
+          );
+        } else {
+          console.error(
+            `[webhooks] ${event.type} (${event.id}): stepped ${user.id} down ${previousPlan} -> ${plan}, ` +
+              `which is not a paid-to-paid switch — no email sent. A Price id mapped to "${plan}" should be impossible.`,
+          );
+        }
       }
       break;
     }
@@ -381,5 +419,248 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       resetUsage(user.id, eventCreated);
       break;
     }
+
+    /**
+     * A renewal was declined.
+     *
+     * The dunning policy, ruled by the Growth Lead on ATY-23, turns on exactly
+     * one field: `next_payment_attempt`.
+     *
+     * While it is set, Stripe is still retrying, and a card that merely expired
+     * recovers on its own a meaningful share of the time — dropping entitlement
+     * on the first decline churns those customers for nothing, so the paid tier
+     * is kept. Once it is null, Stripe has exhausted its retry schedule: that is
+     * the point at which the money is definitively not coming, and serving paid
+     * volume past it is the leak this branch closes. Before it existed we served
+     * the full paid tier for free for Stripe's entire dunning window — weeks by
+     * default — and told the customer nothing.
+     *
+     * No email is sent from either arm yet. Both owe the customer copy that is
+     * the Product Marketer's to write (ATY-23); the `customer.subscription.updated`
+     * downgrade arm above already sets the precedent of logging the send we owe
+     * rather than improvising the words.
+     */
+    case 'invoice.payment_failed': {
+      const invoice = event.data.object as Stripe.Invoice;
+      const subId = (invoice.parent?.subscription_details?.subscription as string) ?? null;
+      if (!subId) {
+        // A declined one-off payment entitles nobody, so there is nothing to
+        // withdraw — but it is still a failed charge and worth finding.
+        dropped(event, 'invoice is not tied to a subscription', { invoiceId: invoice.id });
+        break;
+      }
+
+      const user = findUserByStripeSubscription(subId);
+      if (!user) {
+        dropped(event, 'no local account is linked to this subscription', { subId });
+        break;
+      }
+
+      // Stripe sends a unix timestamp here, or null. Treat *only* null as
+      // exhausted: a missing field on a hand-built payload must not be read as
+      // "stop serving this customer".
+      const retrying = invoice.next_payment_attempt !== null && invoice.next_payment_attempt !== undefined;
+      if (retrying) {
+        console.warn(
+          `[webhooks] ${event.type} (${event.id}): card declined for ${user.id} on ${subId}; ` +
+            `Stripe retries at ${new Date(invoice.next_payment_attempt! * 1000).toISOString()} — ` +
+            `entitlement kept on "${user.plan}". Warning email owed (no copy yet, ATY-23).`,
+        );
+        break;
+      }
+
+      if (applySubscriptionTransition(user.id, { plan: 'free', status: 'unpaid', eventCreated })) {
+        console.warn(
+          `[webhooks] ${event.type} (${event.id}): Stripe has exhausted its retries for ${user.id} on ${subId} — ` +
+            `entitlement dropped "${user.plan}" -> "free". Final notice owed (no copy yet, ATY-23).`,
+        );
+      } else {
+        stale(event, { subId, userId: user.id });
+      }
+      break;
+    }
+
+    /**
+     * The customer asked for the subscription to be paused, so entitlement
+     * follows it down for the duration and comes back on `resumed`. No email:
+     * they asked for this, and telling them what they just did is noise.
+     *
+     * The pause is not stored anywhere. It does not need to be — the resume
+     * event carries the price id, so the plan to restore is derived from the
+     * same mapping every other arm uses rather than from a remembered value
+     * that could go stale while the pause lasts.
+     */
+    case 'customer.subscription.paused': {
+      const sub = event.data.object as Stripe.Subscription;
+      const subId = sub.id;
+      if (!subId) {
+        dropped(event, 'subscription carries no id');
+        break;
+      }
+
+      const user = findUserByStripeSubscription(subId);
+      if (!user) {
+        dropped(event, 'no local account is linked to this subscription', { subId });
+        break;
+      }
+
+      if (applySubscriptionTransition(user.id, { plan: 'free', status: 'paused', eventCreated })) {
+        console.info(
+          `[webhooks] ${event.type} (${event.id}): paused ${user.id} on ${subId}; ` +
+            `entitlement "${user.plan}" -> "free" until it resumes. No email (the customer asked for this).`,
+        );
+      } else {
+        stale(event, { subId, userId: user.id });
+      }
+      break;
+    }
+
+    case 'customer.subscription.resumed': {
+      const sub = event.data.object as Stripe.Subscription;
+      const subId = sub.id;
+      const priceId = sub.items?.data?.[0]?.price?.id;
+      if (!subId || !priceId) {
+        dropped(event, 'subscription carries no id or no price', { subId, priceId });
+        break;
+      }
+
+      // Same failure as the `updated` arm and the same reason to retry rather
+      // than swallow: an unmapped price here leaves a customer who is paying
+      // again stuck on free.
+      const plan = getPlanFromPriceId(priceId);
+      if (!plan) {
+        console.error(
+          `[webhooks] ${event.type} (${event.id}) carried price id "${priceId}" for subscription ${subId}, ` +
+            `which maps to no plan — the subscriber resumed paying and was NOT restored to their tier. ` +
+            `Check STRIPE_PRICE_STARTER / STRIPE_PRICE_PRO / STRIPE_PRICE_SCALE against Stripe ` +
+            `(GET /admin/stripe-price-check).`,
+        );
+        orphan(event, 'unknown_price_id', { subscriptionId: subId, priceId });
+        throw new UnprocessableEvent('Price id is not mapped to a plan.');
+      }
+
+      const user = findUserByStripeSubscription(subId);
+      if (!user) {
+        dropped(event, 'no local account is linked to this subscription', { subId });
+        break;
+      }
+
+      if (applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
+        console.info(`[webhooks] ${event.type} (${event.id}): resumed ${user.id} on ${subId}; restored "${plan}".`);
+      } else {
+        stale(event, { subId, plan });
+      }
+      break;
+    }
+
+    /**
+     * A refund. Entitlement goes with the money, immediately and without grace —
+     * a refund is already a conversation, so nothing is emailed automatically.
+     *
+     * Only a *full* refund drops the tier. A partial one is an adjustment, not a
+     * withdrawal, and nuking a paying customer's access over a €3 proration
+     * credit would be a worse bug than the one this arm fixes.
+     *
+     * The join is by customer id, not subscription: `Stripe.Charge` no longer
+     * carries an `invoice`, so there is no subscription id anywhere in this
+     * payload.
+     */
+    case 'charge.refunded': {
+      const charge = event.data.object as Stripe.Charge;
+      const customerId = typeof charge.customer === 'string' ? charge.customer : (charge.customer?.id ?? null);
+      if (!customerId) {
+        dropped(event, 'charge is not tied to a customer', { chargeId: charge.id });
+        break;
+      }
+
+      if (charge.amount <= 0 || charge.amount_refunded < charge.amount) {
+        console.info(
+          `[webhooks] ${event.type} (${event.id}): partial refund on ${charge.id} ` +
+            `(${charge.amount_refunded}/${charge.amount}) — entitlement unchanged.`,
+        );
+        break;
+      }
+
+      const user = findUserByStripeCustomer(customerId);
+      if (!user) {
+        dropped(event, 'no local account is linked to this customer', { customerId, chargeId: charge.id });
+        break;
+      }
+
+      if (applySubscriptionTransition(user.id, { plan: 'free', status: 'refunded', eventCreated })) {
+        console.warn(
+          `[webhooks] ${event.type} (${event.id}): full refund for ${user.id} on charge ${charge.id} — ` +
+            `entitlement dropped "${user.plan}" -> "free". No email (a refund is already a conversation).`,
+        );
+      } else {
+        stale(event, { customerId, userId: user.id });
+      }
+      break;
+    }
+
+    /**
+     * The other half of a refund. A credit note that covers the whole invoice is
+     * the same economic event as a full `charge.refunded` and must land on the
+     * same entitlement, which is why it is handled rather than left to the
+     * `default:` arm — a dashboard refund can emit either, or both, and the
+     * event ledger makes the overlap a no-op.
+     *
+     * "Covers the whole invoice" is not decidable from the credit note alone, so
+     * the invoice is retrieved. A failed retrieval throws, exactly as it does on
+     * checkout: Stripe retries, and until it succeeds the customer keeps access
+     * they have been refunded for — the safe direction of that error, since the
+     * alternative is revoking a paying customer's access on a transport failure.
+     */
+    case 'credit_note.created': {
+      const note = event.data.object as Stripe.CreditNote;
+      const customerId = typeof note.customer === 'string' ? note.customer : (note.customer?.id ?? null);
+      const invoiceId = typeof note.invoice === 'string' ? note.invoice : (note.invoice?.id ?? null);
+      if (!customerId || !invoiceId) {
+        dropped(event, 'credit note carries no customer or no invoice', { customerId, invoiceId });
+        break;
+      }
+
+      let invoiceTotal: number;
+      try {
+        const invoice = await stripe.invoices.retrieve(invoiceId);
+        invoiceTotal = invoice.total;
+      } catch (err) {
+        console.error(
+          `[webhooks] ${event.type} (${event.id}): could not retrieve invoice ${invoiceId} for ` +
+            `customer ${customerId} — cannot tell a full credit from a partial one, so entitlement was ` +
+            `left alone and the delivery failed for Stripe to retry.`,
+          err,
+        );
+        throw new UnprocessableEvent('Could not retrieve the credited invoice.');
+      }
+
+      if (invoiceTotal <= 0 || note.total < invoiceTotal) {
+        console.info(
+          `[webhooks] ${event.type} (${event.id}): partial credit on invoice ${invoiceId} ` +
+            `(${note.total}/${invoiceTotal}) — entitlement unchanged.`,
+        );
+        break;
+      }
+
+      const user = findUserByStripeCustomer(customerId);
+      if (!user) {
+        dropped(event, 'no local account is linked to this customer', { customerId, invoiceId });
+        break;
+      }
+
+      if (applySubscriptionTransition(user.id, { plan: 'free', status: 'refunded', eventCreated })) {
+        console.warn(
+          `[webhooks] ${event.type} (${event.id}): invoice ${invoiceId} credited in full for ${user.id} — ` +
+            `entitlement dropped "${user.plan}" -> "free". No email (a refund is already a conversation).`,
+        );
+      } else {
+        stale(event, { customerId, userId: user.id });
+      }
+      break;
+    }
+
+    default:
+      unhandled(event);
+      break;
   }
 }

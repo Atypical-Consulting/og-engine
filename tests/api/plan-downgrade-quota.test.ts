@@ -28,6 +28,7 @@ vi.mock('../../src/email/send', () => ({
   sendWelcomeEmail: vi.fn().mockResolvedValue(undefined),
   sendUpgradeEmail: vi.fn().mockResolvedValue(undefined),
   sendDowngradeEmail: vi.fn().mockResolvedValue(undefined),
+  sendTierDowngradeEmail: vi.fn().mockResolvedValue(undefined),
 }));
 
 const { webhooksRoute } = await import('../../src/api/webhooks');

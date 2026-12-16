@@ -754,7 +754,7 @@ Page ends with: "For managed hosting with zero ops, see [Pricing](/pricing)."
 - **Can I upgrade mid-cycle?** Yes. Upgrade is immediate, counter resets, new limit applies.
 - **Is unused quota rolled over?** No. Quota resets each billing cycle.
 - **What counts as a render?** Each call to POST /render = 1 render. Each item in a batch = 1 render. Validate calls are free and unlimited.
-- **Can I downgrade?** Yes. Downgrade takes effect at the next billing cycle.
+- **Can I downgrade?** Yes, from the Stripe customer portal (`GET /billing/portal`). A step-down to a cheaper paid plan does not lower `calls_limit` on the spot: `deferredCallsLimit()` keeps the current ceiling, and the next `invoice.paid` re-derives the limit from the live plan and resets `calls_used`, so a customer is never `429 quota_exceeded` on capacity they already paid for (ATY-337). Feature gates are not deferred — the plan label changes with the event, so `planGate('batch')` and `planGate('custom_templates')` (the two gates actually wired into routing, src/index.ts) answer `402 plan_required` immediately. Two cases apply the drop at once: a terminal subscription status (cancellation, which lands on Free), and a switch event older than the `invoice.paid` that opened the current period, since that period is already billed at the new price. Upgrades are never deferred.
 
 ---
 
