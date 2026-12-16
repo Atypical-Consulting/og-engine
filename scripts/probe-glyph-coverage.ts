@@ -34,6 +34,7 @@ import { createCanvas } from '@napi-rs/canvas';
 import { fontFamilyStack } from '../src/engine/font-catalog';
 import { filesCoveringCodepoint, listFontFiles } from '../src/engine/font-coverage';
 import { registerFonts } from '../src/engine/fonts';
+import { canvasVersionLine } from './lib/canvas-version';
 
 const FONTS_DIR = join(import.meta.dir, '..', 'fonts');
 const OUT_PATH = process.argv[2] ?? join(import.meta.dir, '..', 'out', 'glyph-probe.png');
@@ -62,6 +63,14 @@ interface Probe {
   coveringFamily?: string;
   /** The deliberately-unmapped codepoint the tofu comparison is built on. */
   control?: boolean;
+  /**
+   * Consequence 3 on ATY-240. Measured and summarised separately, never
+   * required: GLYPH_FALLBACK_CHAIN deliberately excludes the CJK/Arabic
+   * families, so tofu under the default Latin family is the documented
+   * behaviour rather than a regression. The `direct` column is the one that
+   * matters here — it says whether `style.font: "Noto Sans JP"` works.
+   */
+  multilingual?: boolean;
 }
 
 /** The string a probe draws — a lone codepoint, or a whole sequence. */
@@ -127,6 +136,44 @@ const PROBES: Probe[] = [
   },
   { cp: 0x2713, label: '✓ U+2713', required: true, where: 'pricing template feature list', coveringFamily: 'Outfit' },
   { cp: 0x0041, label: 'A U+0041', required: true, where: 'control — must always work', coveringFamily: 'Outfit' },
+
+  // Consequence 3 on ATY-240: the docs claim CJK and Arabic "render correctly
+  // from the bundled Noto fonts". Those are separate *families*, and the
+  // fallback chain does not include them, so a caller who leaves `style.font`
+  // at the Latin default should get tofu. Measure it rather than assume it.
+  {
+    cp: 0x65e5,
+    label: '日 U+65E5',
+    required: false,
+    multilingual: true,
+    where: 'Japanese — docs multilingual claim',
+    coveringFamily: '"Noto Sans JP"',
+  },
+  {
+    cp: 0x4e2d,
+    label: '中 U+4E2D',
+    required: false,
+    multilingual: true,
+    where: 'Simplified Chinese — docs multilingual claim',
+    coveringFamily: '"Noto Sans SC"',
+  },
+  {
+    cp: 0xd55c,
+    label: '한 U+D55C',
+    required: false,
+    multilingual: true,
+    where: 'Korean — docs multilingual claim',
+    coveringFamily: '"Noto Sans KR"',
+  },
+  {
+    cp: 0x0639,
+    label: 'ع U+0639',
+    required: false,
+    multilingual: true,
+    where: 'Arabic — docs multilingual claim',
+    coveringFamily: '"Noto Sans Arabic"',
+  },
+
   {
     cp: TOFU_CONTROL,
     label: '▯ U+F0000',
@@ -211,6 +258,7 @@ async function main() {
   console.log(`\nfonts dir : ${FONTS_DIR}`);
   console.log(`font files: ${totalFiles}`);
   console.log(`families  : ${loaded.length} selectable`);
+  console.log(canvasVersionLine());
   console.log(`probing with font-family: ${family}\n`);
 
   const control = renderGlyph(String.fromCodePoint(TOFU_CONTROL), family);
@@ -234,6 +282,7 @@ async function main() {
   let directWorks = 0;
   const colourful: string[] = [];
   const monochrome: string[] = [];
+  const multilingual: { label: string; stack: string; direct: string }[] = [];
 
   console.log(
     `${'codepoint'.padEnd(20)} | coverage | ${'bare'.padEnd(5)} | ${'stack'.padEnd(5)} | ${'direct'.padEnd(6)} | ${'colour'.padEnd(6)} | where`,
@@ -328,6 +377,9 @@ async function main() {
       if (asBare !== 'GLYPH') bareFails++;
       if (asDirect === 'GLYPH') directWorks++;
     }
+    if (probe.multilingual) {
+      multilingual.push({ label: probe.label, stack: asStack, direct: asDirect });
+    }
     if (probe.control && asStack === 'GLYPH') {
       rows.push(`${''.padEnd(20)} |   WARNING: control codepoint drew a glyph — tofu detection is unreliable here`);
     }
@@ -351,15 +403,44 @@ async function main() {
     );
   }
 
+  // The multilingual claim, stated as a verdict rather than left to be inferred
+  // from the table. Informational by design: the chain deliberately excludes the
+  // CJK/Arabic families, because silently handing a Latin-default caller
+  // Japanese glyphs is a product decision, not a bug fix.
+  if (multilingual.length > 0) {
+    const defaultWorks = multilingual.filter((m) => m.stack === 'GLYPH').length;
+    const namedWorks = multilingual.filter((m) => m.direct === 'GLYPH').length;
+
+    console.log('\n--- multilingual (informational, never fails) ---');
+    for (const m of multilingual) {
+      console.log(`  ${m.label.padEnd(12)} default stack: ${m.stack.padEnd(5)}  named family: ${m.direct}`);
+    }
+    console.log(
+      `\n  ${defaultWorks}/${multilingual.length} render with style.font left at the Latin default` +
+        `\n  ${namedWorks}/${multilingual.length} render when the caller sets style.font to the covering family`,
+    );
+    if (defaultWorks < multilingual.length && namedWorks === multilingual.length) {
+      console.log(
+        '\n  Verdict: CJK/Arabic render ONLY when the caller names the Noto family.\n' +
+          '  Any doc that says they "render correctly from the bundled Noto fonts"\n' +
+          '  without that condition is wrong for a default-font caller.',
+      );
+    }
+  }
+
   // Visual artifact: the same string drawn three ways, so the difference
   // between "no glyph anywhere" and "glyph exists, renderer won't reach it" is
   // visible rather than inferred.
   const sequences = PROBES.filter((p) => p.text);
-  const SAMPLE = `📅 📍 🚀 ★ ✓ A \u{F0000} ${sequences.map(probeText).join(' ')}`;
+  const singles = PROBES.filter((p) => p.cp !== undefined);
+  // Derived from PROBES, not spelled out: adding a row above must not leave the
+  // picture or its caption describing the previous probe set (ATY-282).
+  const SAMPLE = [...singles, ...sequences].map(probeText).join(' ');
   const modes: [string, string][] = [
     [`bare family — "${family}" (diagnostic: no implicit fallback in this image)`, family],
     [`shipped stack — "${fontFamilyStack(family)}"`, fontFamilyStack(family)],
     ['direct — "Noto Color Emoji"', '"Noto Color Emoji"'],
+    ['direct — "Noto Sans JP" (what a caller gets only by naming it)', '"Noto Sans JP"'],
   ];
 
   // Wide enough for the worst case: both sequences drawn unligated.
@@ -372,7 +453,7 @@ async function main() {
   ctx.fillText('Glyph probe — rendered inside this image', 40, 56);
   ctx.font = `18px ${family}`;
   ctx.fillStyle = 'rgba(255,255,255,0.6)';
-  ctx.fillText('expected per row: calendar, pin, rocket, star, check, A, one tofu/blank,', 40, 86);
+  ctx.fillText(`expected per row: ${singles.map((p) => p.label.split(' ')[0]).join(' ')} in that order,`, 40, 86);
   ctx.fillText(`then the ${sequences.length} multi-codepoint clusters — one glyph each, or several, by eye`, 40, 110);
 
   let y = 150;

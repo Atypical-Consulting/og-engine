@@ -28,6 +28,9 @@ on:
       - 'src/engine/templates/**'
       - 'scripts/download-fonts.ts'
       - 'scripts/probe-glyph-coverage.ts'
+      - 'scripts/assert-template-glyphs.ts'
+      - 'scripts/lib/**'
+      - 'src/schemas/request.ts'
       - 'Dockerfile'
       - '.github/workflows/container-render-probe.yml'
   workflow_dispatch:
@@ -53,13 +56,26 @@ jobs:
       - name: Build the production image
         run: docker build -t og-engine:probe .
 
-      - name: Record which commit and fonts are inside the image
+      - name: Record which commit, fonts and canvas version are inside the image
         run: |
           set -euo pipefail
           mkdir -p out
           echo "probed ref : ${{ inputs.ref || github.ref }}" | tee out/container-report.txt
           echo "probed sha : $(git rev-parse HEAD)" | tee -a out/container-report.txt
           docker run --rm og-engine:probe sh -c 'ls fonts | wc -l; du -sh fonts' \
+            | tee -a out/container-report.txt
+
+          # Every glyph verdict in this job is a measurement OF @napi-rs/canvas,
+          # so the version it was taken against is part of the measurement, not
+          # background context. Printed from the package actually installed in the
+          # image, next to what the lockfile asked for — because a probe once read
+          # green on 1.2.1 while `dev` had been pinned back to 1.0.11 and nothing
+          # in the log said so (ATY-240). The two lines disagreeing is itself the
+          # finding.
+          echo "lockfile asks for : $(grep -m1 -o '@napi-rs/canvas@[0-9.]*' bun.lock)" \
+            | tee -a out/container-report.txt
+          docker run --rm og-engine:probe \
+            bun -e 'console.log("installed in image: @napi-rs/canvas " + require("@napi-rs/canvas/package.json").version)' \
             | tee -a out/container-report.txt
 
       # Glyph coverage over the font files that are actually in the image, plus
@@ -72,6 +88,24 @@ jobs:
           set -euo pipefail
           docker run --rm -v "$PWD/out:/out" og-engine:probe \
             bun run scripts/probe-glyph-coverage.ts /out/container-glyph-probe.png \
+            | tee -a out/container-report.txt
+
+      # The regression guard. The step above probes a hand-written codepoint
+      # list at one synthetic size; this one runs all 13 built-in templates
+      # against a recording canvas and asserts that EVERY codepoint they draw
+      # rasterizes to something other than the tofu box, at the exact `ctx.font`
+      # string the template sets — weight included. A template that starts
+      # drawing a glyph no family in the stack carries fails here, without
+      # anyone remembering to add it to a list.
+      #
+      # `always()` so a failure in the probe above does not hide this verdict:
+      # the two answer different questions and a reviewer needs both.
+      - name: Assert every template glyph rasterizes inside the container
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm og-engine:probe bun run scripts/assert-template-glyphs.ts \
             | tee -a out/container-report.txt
 
       # The end-to-end proof: the real HTTP service, in the real image, serving

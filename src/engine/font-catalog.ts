@@ -432,12 +432,19 @@ export const FALLBACK_FONTS: FallbackFontEntry[] = [
  * Deliberately short. Every entry widens the glyph surface of every render, so
  * each one needs a reason:
  *   - Noto Color Emoji — the emoji planes, which no curated family covers.
- *   - Inter — symbols the geometric sans families lack, notably ★ U+2605 used
- *     by the event and github-repo templates.
+ *   - Inter — symbols the geometric sans families lack. Of the families named
+ *     in a default render, Inter is the only one carrying ★ U+2605 (event
+ *     speaker, github-repo stars) *and* ● U+25CF (the meta separator in
+ *     default, social-card, blog-hero, email-banner and announcement). Both
+ *     were tofu boxes in production before this list existed; ● was found by
+ *     `tests/engine/template-glyphs.test.ts`, not by reading the templates.
  *
  * The CJK/Arabic Noto families are NOT here: whether a Latin-default caller
- * should silently get Japanese glyphs is a product question, and the claim that
- * they currently render is unverified. See ATY-240.
+ * should silently get Japanese glyphs is a product question, so they stay
+ * opt-in via `style.font`. Measured in the container — see the multilingual
+ * section of `scripts/probe-glyph-coverage.ts` output — a default-font caller
+ * gets tofu for CJK and Arabic, and naming the Noto family is what works.
+ * See ATY-240.
  */
 export const GLYPH_FALLBACK_CHAIN: string[] = ['Noto Color Emoji', 'Inter'];
 

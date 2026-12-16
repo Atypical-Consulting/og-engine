@@ -16,6 +16,8 @@
     "bench": "bun run benchmarks/run.ts",
     "fonts:download": "bun run scripts/download-fonts.ts",
     "fonts:refresh-catalog": "bun run scripts/refresh-google-fonts.ts",
+    "glyphs:probe": "bun run scripts/probe-glyph-coverage.ts",
+    "glyphs:assert": "bun run scripts/assert-template-glyphs.ts",
     "banners": "bun run scripts/generate-readme-banners.ts",
     "bench:full": "bun run benchmarks/run-full.ts",
     "bench:batch": "bun run benchmarks/batch.ts",
