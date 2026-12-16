@@ -1,30 +1,40 @@
 #!/usr/bin/env bash
 #
-# assert-deployed.sh — is this artifact actually live in production?
+# assert-deployed.sh — two questions about production, one file.
 #
 #   scripts/assert-deployed.sh <artifact-sha> <fix-file> [<fix-file>...]
+#       "is artifact X actually live?"  — a code-identity claim about a past
+#       merge. Implements the "Deployed-claim verification rule (v3)"
+#       (document on ATY-308). Hand-typing those steps got the artifact wrong
+#       twice in one night and the fix-file pairing wrong once more, so this is
+#       the command. v3 prohibits hand-running them.
 #
-# Implements the "Deployed-claim verification rule (v3)" (document on ATY-308).
-# Hand-typing those steps got the artifact wrong twice in one night and the
-# fix-file pairing wrong once more, so this is the command. v3 prohibits
-# hand-running them.
+#       The artifact is a pull request's merge_commit_sha — the hash on the
+#       target branch. Never a branch head, never a hash quoted in a card or a
+#       comment.
 #
-# The artifact is a pull request's merge_commit_sha — the hash on the target
-# branch. Never a branch head, never a hash quoted in a card or a comment.
+#   scripts/assert-deployed.sh --preflight
+#       "may I merge right now?" — a liveness claim about the present. Asserts
+#       that production is serving the tip of the target branch, so no deploy
+#       is in flight. The default mode never compares those two values: step 2
+#       passes happily while production is many commits behind HEAD, provided
+#       the artifact is old enough. Three merges on dev carried a false "equal
+#       to dev HEAD, so no deploy was in flight" clause because nothing
+#       actually did the comparison. This mode does it.
 #
-# Exit codes
-#   0  deployed  — artifact is reachable from the deployed ref and from the
-#                  target branch, every named fix file is in the artifact's own
-#                  diff, and nothing has touched those files since
-#   1  not deployed — one of those assertions failed
-#   2  cannot verify — no fix file named, /health unreachable, sha unknown
-#                  locally, stale clone.
+# Exit codes (both modes)
+#   0  the claim holds
+#   1  the claim is false
+#   2  cannot verify — /health unreachable, sha unknown locally, stale clone,
+#                  fetch failed, or (default mode) no fix file named.
 #                  Never reported as a failure: the claim is unproven, not false.
 
 set -uo pipefail
 
-HEALTH_URL="${HEALTH_URL:-https://og-engine.fly.dev/health}"
+HEALTH_URL="${HEALTH_URL:-https://og-engine.com/health}"
 TARGET_REF="${TARGET_REF:-origin/dev}"
+FETCH_REMOTE="${FETCH_REMOTE:-origin}"
+FETCH_BRANCH="${FETCH_BRANCH:-dev}"
 
 die_unverifiable() {
   printf 'CANNOT VERIFY: %s\n' "$1" >&2
@@ -33,10 +43,104 @@ die_unverifiable() {
 
 usage() {
   printf 'usage: %s <artifact-sha> <fix-file> [<fix-file>...]\n' "$0" >&2
+  printf '       %s --preflight\n' "$0" >&2
   printf '  <artifact-sha>  the PR merge_commit_sha, not a branch head\n' >&2
   printf '  <fix-file>      a file the fix created or rewrote (repo-relative).\n' >&2
   printf '                  At least one is required.\n' >&2
+  printf '  --preflight     no arguments: assert production is serving the tip\n' >&2
+  printf '                  of %s before you press merge.\n' "$TARGET_REF" >&2
 }
+
+# Read build.commit out of /health and resolve it in this clone.
+# Shared by both modes: the deployed sha is read the same way for either
+# question, and an unreadable /health is exit 2 for either question.
+read_deployed_full() {
+  local body deployed
+  body="$(curl -fsS --max-time 15 "$HEALTH_URL")" || die_unverifiable \
+    "could not read $HEALTH_URL"
+
+  deployed="$(printf '%s' "$body" \
+    | grep -o '"commit"[[:space:]]*:[[:space:]]*"[0-9a-f]\{7,40\}"' \
+    | head -n 1 \
+    | grep -o '[0-9a-f]\{7,40\}')"
+  [ -n "$deployed" ] || die_unverifiable "no build.commit in the $HEALTH_URL payload"
+
+  git rev-parse --verify --quiet "${deployed}^{commit}" || die_unverifiable \
+    "deployed ref $deployed is unknown in this clone — it is newer than your fetch.
+  Run: git fetch $FETCH_REMOTE --prune"
+}
+
+# --- mode: --preflight — may I merge right now? ------------------------------
+# Two states fail this check and it deliberately does not try to tell them
+# apart: a deploy still in flight, and a last deploy that failed. Both are
+# correctly non-mergeable, so conflating them errs in the safe direction.
+preflight() {
+  # The fetch is the load-bearing line, not a convenience. A stale origin/dev
+  # reproduces the exact bug this mode exists to catch, one layer down: clone
+  # stale at P, production serving P, real HEAD at H — both resolve, the
+  # comparison reads equal, and the verdict is a false clear. A fetch failure
+  # is exit 2, because an unfetched ref cannot prove anything either way.
+  printf 'fetching : %s %s --prune\n' "$FETCH_REMOTE" "$FETCH_BRANCH"
+  git fetch "$FETCH_REMOTE" "$FETCH_BRANCH" --prune >/dev/null 2>&1 || die_unverifiable \
+    "git fetch $FETCH_REMOTE $FETCH_BRANCH --prune failed. Without it the local
+  ref may be stale, and a stale ref compares equal to a stale production."
+
+  # HEAD is read here, in the same invocation as the comparison, never taken
+  # from a sha the caller named earlier. A sha quoted from an earlier step is
+  # how the false clauses got written in the first place.
+  local head_full
+  head_full="$(git rev-parse --verify --quiet "${TARGET_REF}^{commit}")" || die_unverifiable \
+    "$TARGET_REF does not exist in this clone. Run: git fetch $FETCH_REMOTE --prune"
+
+  local deployed_full
+  deployed_full="$(read_deployed_full)" || exit $?
+
+  local deployed_short head_short behind ahead
+  deployed_short="$(git rev-parse --short "$deployed_full")"
+  head_short="$(git rev-parse --short "$head_full")"
+  behind="$(git rev-list --count "$deployed_full..$head_full")"
+  ahead="$(git rev-list --count "$head_full..$deployed_full")"
+
+  printf 'deployed : %s  %s\n' "$deployed_short" "$(git log -1 --format=%s "$deployed_full")"
+  printf 'head     : %s  %s  (%s)\n' "$head_short" "$(git log -1 --format=%s "$head_full")" "$TARGET_REF"
+  printf 'gap      : %s commit(s) on %s not deployed, %s deployed commit(s) not on %s\n' \
+    "$behind" "$TARGET_REF" "$ahead" "$TARGET_REF"
+  printf 'checked  : %s\n\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  if [ "$deployed_full" = "$head_full" ]; then
+    printf 'CLEAR: production is serving %s, the tip of %s. Nothing in flight.\n' \
+      "$deployed_short" "$TARGET_REF"
+    printf 'This is a liveness claim about right now. It expires the moment\n'
+    printf 'someone else merges — re-run it, do not quote it.\n'
+    exit 0
+  fi
+
+  if [ "$behind" -gt 0 ]; then
+    printf 'Undeployed commits on %s:\n' "$TARGET_REF"
+    git log --format='  %h %s' "$deployed_full..$head_full" | head -n 20
+    printf '\n'
+  fi
+
+  printf 'IN FLIGHT OR LAST DEPLOY FAILED — do not merge.\n'
+  printf 'Production serves %s; %s is at %s. This mode cannot tell a deploy\n' \
+    "$deployed_short" "$TARGET_REF" "$head_short"
+  printf 'still running apart from one that failed, and does not try to: both\n'
+  printf 'are non-mergeable, so it reports them together rather than guessing.\n'
+  printf 'Wait for /health to report %s, then re-run.\n' "$head_short"
+  exit 1
+}
+
+if [ "${1:-}" = "--preflight" ]; then
+  shift
+  if [ $# -gt 0 ]; then
+    printf 'REFUSED: --preflight takes no arguments, got: %s\n' "$*" >&2
+    printf '  It reads HEAD itself, in this invocation. A sha passed in from an\n' >&2
+    printf '  earlier step is the bug, not the input.\n' >&2
+    usage
+    exit 2
+  fi
+  preflight
+fi
 
 if [ $# -lt 1 ]; then
   usage
@@ -87,18 +191,10 @@ git rev-parse --verify --quiet "${TARGET_REF}^{commit}" >/dev/null || die_unveri
   "$TARGET_REF does not exist in this clone. Run: git fetch origin --prune"
 
 # --- step 1: what is actually deployed ---------------------------------------
-HEALTH_BODY="$(curl -fsS --max-time 15 "$HEALTH_URL")" || die_unverifiable \
-  "could not read $HEALTH_URL"
-
-DEPLOYED="$(printf '%s' "$HEALTH_BODY" \
-  | grep -o '"commit"[[:space:]]*:[[:space:]]*"[0-9a-f]\{7,40\}"' \
-  | head -n 1 \
-  | grep -o '[0-9a-f]\{7,40\}')"
-[ -n "$DEPLOYED" ] || die_unverifiable "no build.commit in the $HEALTH_URL payload"
-
-DEPLOYED_FULL="$(git rev-parse --verify --quiet "${DEPLOYED}^{commit}")" || die_unverifiable \
-  "deployed ref $DEPLOYED is unknown in this clone — it is newer than your fetch.
-  Run: git fetch origin --prune"
+# NOTE: this mode prints deployed and target three lines apart and never
+# compares them, by design — it answers "is artifact X live?", not "may I merge
+# right now?". For the latter, use --preflight.
+DEPLOYED_FULL="$(read_deployed_full)" || exit $?
 
 printf 'artifact : %s  %s\n' "$ARTIFACT_SHORT" "$ARTIFACT_SUBJECT"
 printf 'deployed : %s  %s\n' "$(git rev-parse --short "$DEPLOYED_FULL")" "$(git log -1 --format=%s "$DEPLOYED_FULL")"
