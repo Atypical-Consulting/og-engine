@@ -94,6 +94,26 @@ production image. Whatever changed in that release is platform-specific.
 The darwin baselines exist so the probe is runnable and reviewable on a laptop.
 **Only `linux/amd64` gates anything real.**
 
+### Probe figures are not publishable
+
+**A probe number never updates a published surface.** §3.0 of the
+`range-decision` document (ATY-168) defines the published span by *provenance*:
+the P50 of the `Baseline (og, 1 line, Outfit)` scenario, warm and per-image,
+from a file committed under `benchmarks/results/` on `origin/dev`. The probe
+measures `X-Render-Time-Ms` off HTTP responses from the production image across
+four other cases. Same quantity, different instrument.
+
+So a figure from this probe does not go into the README, the docs site, or any
+other reader-facing claim — and committing one into `benchmarks/results/` to
+launder it through the approved provenance is the same violation by a second
+route. The probe answers *"did our code get slower than it was yesterday"*. It
+does not answer *"what should we tell people the render time is"*.
+
+Added on the Growth Lead's rider to ATY-490, because the probe now emits
+authoritative-looking P50s on a daily cadence while ATY-393 (43 reader-facing
+`~22ms` lines) is live, and the predictable next failure is someone publishing a
+probe reading.
+
 ---
 
 ## 3. What is watched
