@@ -4,9 +4,13 @@ import Stripe from 'stripe';
 import { configuredPriceId, PAID_PLAN_SPECS, PAID_PLANS, type PaidPlan } from '../billing/prices';
 import {
   countErrors,
+  countOrphanedStripeEvents,
   ERROR_LOG_MAX_ROWS,
   getFunnelStats,
+  getTemplateUsage,
   listErrors,
+  listOrphanedStripeEvents,
+  logError,
   purgeExpiredMagicLinks,
   purgeExpiredSessions,
   resetFreeQuotas,
@@ -70,6 +74,27 @@ adminRoute.get('/admin/stats', async (c) => {
   return c.json(getFunnelStats());
 });
 
+/** Widest window the template aggregate will scan, to keep one query bounded. */
+const TEMPLATE_USAGE_MAX_DAYS = 365;
+
+// Read-only per-template render share across every key (ATY-233).
+//
+// `render_history.template` has been populated since the column shipped but was
+// never aggregated, so template-priority calls were being made blind. This is
+// the company-wide view; `GET /usage` carries the same breakdown per key.
+//
+// Same read-only credential as /admin/stats: it returns counts only — no
+// emails, keys, or request payloads.
+adminRoute.get('/admin/template-usage', async (c) => {
+  const denied = requireAdminBearer(c, ['ADMIN_STATS_TOKEN', 'ADMIN_CRON_SECRET']);
+  if (denied) return denied;
+
+  const requested = Number(c.req.query('days') ?? 30);
+  const days = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 1), TEMPLATE_USAGE_MAX_DAYS) : 30;
+
+  return c.json({ max_window_days: TEMPLATE_USAGE_MAX_DAYS, ...getTemplateUsage(days) });
+});
+
 type PriceCheck = {
   plan: string;
   envVar: string;
@@ -77,7 +102,23 @@ type PriceCheck = {
   priceId: string | null;
   status: 'ok' | 'not_configured' | 'not_found' | 'mismatch' | 'error';
   problems: string[];
-  stripe: { active: boolean; recurring: boolean; unitAmount: number | null; currency: string | null } | null;
+  stripe: {
+    active: boolean;
+    recurring: boolean;
+    unitAmount: number | null;
+    currency: string | null;
+    /**
+     * Whether `unitAmount` is the total a buyer pays or a base VAT is added to.
+     *
+     * `exclusive` means €99 is a base and destination VAT lands on top, so the
+     * EU B2C total is up to €119.79; `inclusive` means €99 is the total and the
+     * VAT comes out of our margin; `unspecified` means Stripe has no answer and
+     * will refuse to compute tax on this Price at all. The amount and the
+     * currency do not distinguish those three, and ATY-456 turns on which one
+     * it is (ATY-457).
+     */
+    taxBehavior: string;
+  } | null;
 };
 
 /**
@@ -111,6 +152,21 @@ type PaymentLinkCheck = {
   /** Every line item on that link is `STRIPE_PRICE_<PLAN>`. `false` is the ATY-40 failure mode. */
   linkedPriceMatchesConfigured: boolean | null;
   lineItemCount: number | null;
+  /**
+   * What this link invoices, as opposed to what it charges.
+   *
+   * `linkedPriceMatchesConfigured` proves the right Price is attached; it says
+   * nothing about whether VAT is added, whether a VAT id is collected, or
+   * whether an address is taken — and on a EUR subscription sold to EU
+   * businesses those three decide the total and whether the sale can be reverse
+   * charged. Until ATY-457 the only way to read them was to infer them from the
+   * `settingsMirroredFrom` block of a Payment Link *create*, which is a write.
+   * This makes them readable from the read-only route instead.
+   *
+   * `null` whenever no link was resolved, for the same reason the other
+   * link-derived fields are: an unproven setting must not read as a default.
+   */
+  taxSettings: { automaticTax: boolean; taxIdCollection: string; billingAddressCollection: string } | null;
   /** Never contains the substring `price_`: see the type doc above. */
   status: 'ok' | 'no_checkout_url' | 'link_not_found' | 'link_inactive' | 'env_var_unset' | 'wrong_price' | 'error';
   problems: string[];
@@ -135,7 +191,30 @@ function unresolvedLinkCheck(plan: string, checkoutUrl: string | null): Omit<Pay
     linkActive: null,
     linkedPriceMatchesConfigured: null,
     lineItemCount: null,
+    taxSettings: null,
   };
+}
+
+/** The three invoice-deciding settings of {@link LinkSettings}, for a link we did resolve. */
+function readTaxSettings(link: Stripe.PaymentLink): NonNullable<PaymentLinkCheck['taxSettings']> {
+  const { automaticTax, taxIdCollection, billingAddressCollection } = readLinkSettings(link);
+  return { automaticTax, taxIdCollection, billingAddressCollection };
+}
+
+/**
+ * Replace Stripe object ids with a fixed placeholder, prefix included.
+ *
+ * The prefix goes with the id rather than being left behind as
+ * `price_[redacted]`, because ATY-402 requires `grep -cE 'price_[A-Za-z0-9]{8,}'`
+ * over every published log to stay `0` and a stored row may later be read out.
+ *
+ * Matched by an explicit prefix list rather than a generic `word_word` shape:
+ * Stripe writes parameter names the same way (`tax_id_collection`,
+ * `automatic_tax[enabled]`), and a shape rule would redact the half of the
+ * message that is the diagnosis.
+ */
+export function maskStripeObjectIds(text: string): string {
+  return text.replace(/\b(?:price|prod|plink|sub|cus|in|pi|seti|cs|txr)_[A-Za-z0-9]{6,}/g, '[redacted-stripe-id]');
 }
 
 /** The error's code/type only — Stripe's auth errors quote the key back. */
@@ -207,6 +286,10 @@ async function checkPaymentLinkPriceLinkage(stripe: Stripe): Promise<PaymentLink
         ...unresolvedLinkCheck(plan, checkoutUrl),
         paymentLinkFound: true,
         linkActive: link.active,
+        // The link object is in hand even though its line items are not, so the
+        // tax settings are known here. Reported rather than dropped: a failed
+        // line-item read says nothing about them.
+        taxSettings: readTaxSettings(link),
         status: 'error',
         problems: [`Could not read this link's line items (${stripeFailureCode(err)}), so the linkage is unproven.`],
       });
@@ -237,6 +320,7 @@ async function checkPaymentLinkPriceLinkage(stripe: Stripe): Promise<PaymentLink
       linkActive: link.active,
       linkedPriceMatchesConfigured: configured === null ? null : matches,
       lineItemCount,
+      taxSettings: readTaxSettings(link),
       status:
         problems.length === 0
           ? 'ok'
@@ -313,6 +397,11 @@ adminRoute.get('/admin/stripe-price-check', async (c) => {
           recurring: price.type === 'recurring',
           unitAmount: price.unit_amount,
           currency: price.currency,
+          // Stripe types this `'inclusive' | 'exclusive' | 'unspecified' | null`,
+          // and documents the null as `unspecified`. Reported, never asserted
+          // on: which of the three is correct is a tax question for the board
+          // (ATY-456), not a config fault this route gets to call a `problem`.
+          taxBehavior: price.tax_behavior ?? 'unspecified',
         },
       });
     } catch (err) {
@@ -432,6 +521,14 @@ function readLinkSettings(link: Stripe.PaymentLink): LinkSettings {
  * `tsc` passed and the fake Stripe in the tests accepted it; only the real API
  * says no. Nothing reachable from this route sells a one-off price, so there is
  * no mode in which copying this field would be correct.
+ *
+ * `tax_id_collection.required` is the same class, found the same way and worth
+ * naming as a pattern rather than a second coincidence: Stripe reports a field
+ * on a link that does not use it, and refuses it back. Here the sub-field is
+ * sendable only when its sibling `enabled` is true. Read a mirrored sub-field
+ * as conditional on whatever gates it, not as "present, therefore sendable" —
+ * `required` is an enum whose off value (`'never'`) is a truthy string, so a
+ * truthiness test passes it straight through.
  */
 function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentLinkCreateParams> {
   const params: Partial<Stripe.PaymentLinkCreateParams> = {};
@@ -441,10 +538,27 @@ function settingsCreateParams(link: Stripe.PaymentLink): Partial<Stripe.PaymentL
   if (link.billing_address_collection) params.billing_address_collection = link.billing_address_collection;
   if (link.phone_number_collection) params.phone_number_collection = { enabled: link.phone_number_collection.enabled };
   if (link.tax_id_collection) {
-    params.tax_id_collection = {
-      enabled: link.tax_id_collection.enabled,
-      ...(link.tax_id_collection.required ? { required: link.tax_id_collection.required } : {}),
-    };
+    // `required` is sendable only when `enabled` is true. Stripe: "You cannot
+    // pass `tax_id_collection[required]` when `tax_id_collection[enabled]:
+    // true` is not set." — the refusal on Actions run 49517591102
+    // (`req_D1y0FIfzrwEahq`), read out of the error log by the
+    // `read-stripe-refusal` job.
+    //
+    // The guard this replaces tested `required` for truthiness, which is the
+    // same bug `customer_creation` was: Stripe *reports* the field on a link
+    // that does not use it. `required` is an enum, not a boolean, and on a link
+    // with collection off it reads `'never'` — truthy — so the old guard sent
+    // `{ enabled: false, required: 'never' }` and Stripe refused the whole
+    // call. `'never'` carries no information when collection is off, so
+    // dropping it changes nothing we sell: `readLinkSettings` already folds
+    // that state to `taxIdCollection: 'disabled'`, which is why this cannot
+    // register as drift and trip the create job's warning hard stop.
+    params.tax_id_collection = link.tax_id_collection.enabled
+      ? {
+          enabled: true,
+          ...(link.tax_id_collection.required ? { required: link.tax_id_collection.required } : {}),
+        }
+      : { enabled: false };
   }
 
   const after = link.after_completion;
@@ -553,6 +667,15 @@ const COMPARABLE_SETTINGS = [
   'afterCompletion',
 ] as const satisfies readonly (keyof LinkSettings)[];
 
+/**
+ * The Stripe calls `POST /admin/payment-links/:plan` makes, in words that fit
+ * the sentence "Stripe refused the call to …".
+ *
+ * A union rather than a free string so a new Stripe call cannot be added to the
+ * handler without naming itself in the failure path.
+ */
+type StripeOperation = 'list Payment Links' | "read a Payment Link's line items" | 'create the Payment Link';
+
 /** Which settings differ between a link and the tier it should match, in words an operator can act on. */
 function settingsDrift(actual: LinkSettings, reference: LinkSettings, referencePlan: PaidPlan): string[] {
   return COMPARABLE_SETTINGS.filter((key) => actual[key] !== reference[key]).map(
@@ -629,13 +752,39 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
 
   const stripe = new Stripe(stripeSecretKey);
 
+  // Which call we are inside, so a refusal names the operation rather than the
+  // route. Three Stripe calls share one catch, and the 502 was identical for
+  // all three: the fourth live dispatch (Actions run 49504283727) reported only
+  // `StripeInvalidRequestError`, which read as "the create was rejected" when
+  // the create had not been reached.
+  let operation: StripeOperation = 'list Payment Links';
+
   try {
-    const existing = await stripe.paymentLinks.list({ active: true, limit: 100, expand: ['data.line_items'] });
+    // Deliberately *not* `expand: ['data.line_items']`. Stripe documents the
+    // includable `line_items` property on *retrieve* only — the SDK's own doc
+    // string says "when retrieving a payment link" — and asking a list call to
+    // expand it is refused with an `invalid_request_error` that names no
+    // parameter, because the objection is to the endpoint and not to a field.
+    // That is exactly the shape production returned.
+    //
+    // The read-only linkage probe above has been making the supported version
+    // of this call against the same account and key all along
+    // (`list({ limit: 100 })`, then `listLineItems` per link) and Stripe
+    // answers it: Actions run 49498805440 returned `lineItems=1` for `starter`
+    // and `pro`. The two call sites differed by this one parameter, and only
+    // the one carrying it had never succeeded.
+    //
+    // Dropping it costs one `listLineItems` call per active link and loses
+    // nothing: `paymentLinkPriceIds` already falls back to that call for any
+    // link whose items did not arrive expanded, which — since Stripe drops the
+    // expansion on large pages — was always the path that had to work anyway.
+    const existing = await stripe.paymentLinks.list({ active: true, limit: 100 });
 
     // Matched by URL, so this costs no extra round trip and no line-item read.
     const reference = findReferenceLink(existing.data, plan);
     const referenceSettings = reference ? readLinkSettings(reference.link) : null;
 
+    operation = "read a Payment Link's line items";
     for (const link of existing.data) {
       const priceIds = await paymentLinkPriceIds(stripe, link);
       if (priceIds.includes(priceId)) {
@@ -665,6 +814,7 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
       line_items: [{ price: priceId, quantity: 1 }],
     };
 
+    operation = 'create the Payment Link';
     const link = await stripe.paymentLinks.create(createParams, {
       // Keyed on the request body itself, because that is the thing Stripe
       // actually constrains: a reused key whose params changed is rejected with
@@ -714,18 +864,63 @@ adminRoute.post('/admin/payment-links/:plan', async (c) => {
     // parameter name from Stripe's own schema (`customer_creation`), carries no
     // key material and no customer data, and turns the next failure into a
     // one-line diagnosis instead of a second run.
+    // `requestId` is echoed for the same reason and on the same terms. It is
+    // Stripe's own `req_…` handle for the exact call, so whoever holds the key
+    // can read the full error — message included — in Stripe's API logs without
+    // that message ever passing through this response or a public Actions log.
+    // Like `param` it is drawn from Stripe's schema, not from anything a
+    // merchant typed, so it carries no key material and no customer data.
+    //
+    // `operation` is the cheapest of the three: it is our own string, and it is
+    // what turns "Stripe refused something" into "Stripe refused the list".
     const stripeErr = err instanceof Stripe.errors.StripeError ? err : null;
     const reason = stripeErr ? (stripeErr.code ?? stripeErr.type) : 'request failed';
     const param = stripeErr?.param;
+    const requestId = stripeErr?.requestId;
     console.error(
-      `[admin] could not create the ${plan} Payment Link for price ${priceId} ` +
-        `(${reason}${param ? ` on param ${param}` : ''}).`,
+      `[admin] could not ${operation} for the ${plan} tier on price ${priceId} ` +
+        `(${reason}${param ? ` on param ${param}` : ''}${requestId ? `, request ${requestId}` : ''}).`,
     );
+    // Keep Stripe's own message, in the one place it is already safe to keep.
+    //
+    // Five live dispatches have been refused and not one of them named a field.
+    // `param` was added for exactly that and Stripe sets it only when the error
+    // is parameter-specific; this class of refusal is not. Stripe puts the
+    // diagnosis in `message`, and the rule above — rightly — keeps `message` out
+    // of the response and therefore out of a world-readable Actions log.
+    //
+    // So it goes to the ERROR_LOG_TOKEN-gated ring buffer instead: not public,
+    // and already the destination for every unhandled exception's message via
+    // `src/middleware/error-handler.ts`. `logError` runs every string through
+    // `redactSensitive`, which strips API keys, Stripe keys, webhook secrets,
+    // bearer tokens and customer emails — the whole reason the no-message rule
+    // exists. Object ids are masked here as well, prefix included, because
+    // `redactSensitive` does not cover them and an invalid-request message
+    // quotes the value it objected to ("No such price: …").
+    //
+    // The response is unchanged. Nothing public gains a byte, and the next
+    // refusal is diagnosable without a sixth guess.
+    if (stripeErr) {
+      try {
+        logError({
+          method: 'POST',
+          path: `/admin/payment-links/${plan}`,
+          status: 502,
+          message: `Stripe refused to ${operation} (${reason}): ${maskStripeObjectIds(stripeErr.message)}`,
+          requestId: requestId ?? null,
+        });
+      } catch (logErr) {
+        // A diagnostic must never be able to change the money path's answer.
+        console.error('[admin] could not persist the Stripe refusal to the error log.', logErr);
+      }
+    }
     return c.json(
       {
         error: 'stripe_error',
-        message: `Stripe refused the request (${reason}${param ? ` — parameter "${param}"` : ''}).`,
+        message: `Stripe refused the call to ${operation} (${reason}${param ? ` — parameter "${param}"` : ''}).`,
+        operation,
         ...(param ? { param } : {}),
+        ...(requestId ? { requestId } : {}),
       },
       502,
     );
@@ -756,6 +951,42 @@ adminRoute.get('/admin/errors', async (c) => {
     stored: countErrors(),
     max_stored: ERROR_LOG_MAX_ROWS,
     errors: listErrors(limit),
+    generated_at: new Date().toISOString(),
+  });
+});
+
+/**
+ * Read-only tail of paid Stripe events that provisioned nobody (ATY-30).
+ *
+ * A persisted orphan with no read path is a log line with extra steps, so this
+ * is the half that makes the row actionable: each entry carries the ids needed
+ * to replay provisioning against Stripe and the reason naming which branch of
+ * `src/api/webhooks.ts` dropped it.
+ *
+ * Gated on `ERROR_LOG_TOKEN` rather than `ADMIN_CRON_SECRET` on purpose, same
+ * as `/admin/errors` above: this is the same class of read — diagnostic, no
+ * mutation, no customer email in the payload — and it has to be reachable while
+ * ADMIN_CRON_SECRET is still unresolved (ATY-90 / ATY-15), which is exactly the
+ * window in which an unprovisioned paying customer would be discovered.
+ */
+adminRoute.get('/admin/orphaned-events', async (c) => {
+  const errorLogToken = process.env.ERROR_LOG_TOKEN;
+  if (!errorLogToken) {
+    return c.json({ error: 'server_error', message: 'Error log token not configured.' }, 500);
+  }
+
+  const auth = c.req.header('Authorization');
+  if (!auth?.startsWith('Bearer ') || auth.slice(7) !== errorLogToken) {
+    return c.json({ error: 'unauthorized', message: 'Invalid error log token.' }, 401);
+  }
+
+  const requested = Number(c.req.query('limit') ?? 20);
+  const limit = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 1), 200) : 20;
+
+  return c.json({
+    limit,
+    stored: countOrphanedStripeEvents(),
+    events: listOrphanedStripeEvents(limit),
     generated_at: new Date().toISOString(),
   });
 });

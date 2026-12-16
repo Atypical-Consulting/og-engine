@@ -22,7 +22,7 @@ Four real advantages, and the first two are decisive for a lot of projects:
 - **It is free and open source, MPL-2.0, and runs in-process.** No API key, no network call, no per-render cost, no vendor. OG Engine is free to 500 renders a month and then it is a paid product (or a Docker image you host yourself).
 - **Its layout engine is genuinely fast.** 1.54ms P50 to lay out and emit SVG, measured below. That is roughly 20× faster than OG Engine's entire HTTP render for the layout step alone.
 - **Arbitrary layouts.** You hand it a JSX or object tree with flexbox and it renders whatever you composed. OG Engine gives you 13 fixed templates and a style object. If your design does not fit one of them, Satori is strictly more expressive and there is no workaround on the OG Engine side.
-- **It has an emoji escape hatch.** Satori's `graphemeImages` option maps graphemes to image sources. OG Engine has nothing equivalent — see below.
+- **It lets you choose the emoji artwork.** Satori's `graphemeImages` option maps graphemes to image sources, so you decide exactly which image a given grapheme draws — your own set, your own style. OG Engine draws every emoji from one bundled font and gives you no say in the artwork — see below.
 
 If you need a layout OG Engine does not have, or you cannot add a network dependency, stop here. Satori is the right tool and this page will not change that.
 
@@ -184,17 +184,19 @@ OG Engine sidesteps this by not accepting CSS at all. You send structured fields
 | **Missing-glyph behaviour** | Silent tofu | Unknown font name → `400` with the valid list |
 | **CJK / Arabic glyphs** | Works once you ship the right font | Works by naming the font, nothing to ship |
 | **CJK line breaking** | Wraps — breaks between characters | Wraps — ICU word boundaries plus kinsoku shori, with syllable breaking for space-free Korean |
-| **Emoji** | `graphemeImages` escape hatch | **Not supported** — renders as `▯` |
+| **Emoji** | `graphemeImages`, artwork of your choosing | **Automatic** — full-colour emoji from a bundled font in every render's fallback chain, nothing to configure |
 | **Licence / cost** | MPL-2.0, free, no vendor | 500/month free, then €10 / €39 / €99; or self-host |
 | **Network call** | None | One, unless you self-host |
 | **Layout time (P50)** | **1.54ms** | — |
 | **Full pipeline (P50)** | **133.77ms** | **33.40ms** |
 
-## Emoji: neither of these is good, and Satori is less bad
+## Emoji: both draw them now; only Satori lets you pick the artwork
 
-OG Engine renders emoji as `▯`. Verified on v0.2.0 — `"Ship it 🚀 without a browser"` draws the rocket as an empty box, because none of the 53 bundled families carries emoji glyphs, and there is no option to supply one.
+OG Engine ships an emoji font in the image and appends it to the fallback chain of every render, so `"Ship it 🚀 without a browser"` draws the rocket from `Noto Color Emoji`, in full colour, with nothing to configure. It is deliberately not a selectable family: `"font": "Noto Color Emoji"` still returns `400`, because the point is that you never have to ask for it.
 
-Satori with only a Latin font loaded does exactly the same thing. The difference is that Satori has a documented way out: `graphemeImages` maps graphemes to image sources, which is how `@vercel/og` renders emoji. OG Engine has no equivalent. **If emoji appear in your titles, Satori is the better tool today and this page cannot honestly argue otherwise.**
+ZWJ sequences and flag pairs compose into a single glyph. Measured inside the production image: `👨‍👩‍👧‍👦` — seven codepoints joined by three zero-width joiners — draws as **one** glyph whose advance is a quarter of its parts' combined width, and `🇫🇷` draws as one tricolour, not two regional-indicator letters. `❤️` renders too, even though its variation selector U+FE0F appears in no bundled font's character map. The one exception we found is artwork, not layout: this font draws the multi-person family as a monochrome silhouette.
+
+Satori with only a Latin font loaded still draws tofu — you supply the emoji artwork yourself through `graphemeImages`, which maps graphemes to image sources and is how `@vercel/og` does it. That is more work and more control. **If you need specific emoji artwork — your own set, a brand style, or a coloured family glyph — Satori is still the better tool, and this page will not pretend otherwise.**
 
 ## How these numbers were produced
 

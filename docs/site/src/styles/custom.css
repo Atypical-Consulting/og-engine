@@ -670,8 +670,14 @@ a.sl-link-button.minimal:hover {
   }
 }
 
+/* `id` per tier (free/starter/pro/scale) so a 402 can deep-link the one card
+ * that fixes the refusal — see ATY-412. `scroll-margin-top` is the whole point
+ * of the id: Starlight's header is `position: fixed`, so without it the browser
+ * aligns the card's top edge to the viewport top and the header covers the tier
+ * name and the price. 6rem matches `.hero-signup` above. */
 .pricing-card {
   position: relative;
+  scroll-margin-top: 6rem;
   border: 1px solid var(--og-border);
   background: rgba(5, 8, 16, 0.8);
   border-radius: 6px;

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { normalizeEmail } from '../utils/email';
+import { syntheticEmailSql } from '../utils/synthetic-email';
 import { openDatabase, type SqliteDatabase } from './sqlite';
 
 export type Plan = 'free' | 'starter' | 'pro' | 'scale';
@@ -36,6 +37,15 @@ export interface UserRecord {
   stripe_subscription_status: string | null;
   /** `event.created` (unix seconds) of that event; the ordering watermark. */
   stripe_event_created: number | null;
+  /**
+   * `event.created` (unix seconds) of the `invoice.paid` that opened the
+   * current quota period, or null if no invoice has ever opened one.
+   *
+   * The renewal-boundary watermark. It is the only thing that tells a
+   * mid-period downgrade — which must be deferred (ATY-337) — from one Stripe
+   * generated for a period this account has already been billed for.
+   */
+  period_event_created: number | null;
 }
 
 export interface SessionRecord {
@@ -215,21 +225,46 @@ function createIndexes(d: SqliteDatabase): void {
       processed_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_stripe_events_processed_at ON stripe_events(processed_at);
+
+    -- Paid events we answered without provisioning anybody. The webhook logs
+    -- every one of these, but Fly's log retention is shorter than the window in
+    -- which a charged customer notices they got nothing, so the log alone is not
+    -- a recovery path. event_id is the primary key, so a Stripe retry of the
+    -- same delivery converges on one row instead of duplicating it.
+    -- Deliberately holds no email: the row is for replaying provisioning, and
+    -- the account address is recoverable from Stripe against the customer id.
+    CREATE TABLE IF NOT EXISTS orphaned_stripe_events (
+      event_id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      stripe_customer_id TEXT,
+      stripe_subscription_id TEXT,
+      price_id TEXT,
+      reason TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_orphaned_stripe_events_created_at ON orphaned_stripe_events(created_at DESC);
   `);
 
   // Ordering watermark for subscription-lifecycle events. Stripe does not
   // guarantee ordering, so a retried `updated` must not undo a `deleted`.
   //
-  // Rollback path: both columns are nullable and additive, and no code outside
-  // applySubscriptionTransition() reads them, so reverting the commit is a
-  // complete rollback — an older binary ignores the columns and the extra
-  // table. To also drop the schema (SQLite >= 3.35, shipped in Bun and
+  // `period_event_created` is the same idea one level down: the renewal
+  // boundary itself, so a downgrade can tell "mid-period, defer the quota drop"
+  // from "the new period is already paid for, apply it" (ATY-337).
+  //
+  // Rollback path: all three columns are nullable and additive, and no code
+  // outside applySubscriptionTransition()/resetUsage() reads them, so reverting
+  // the commit is a complete rollback — an older binary ignores the columns and
+  // the extra table. To also drop the schema (SQLite >= 3.35, shipped in Bun and
   // better-sqlite3):
   //   DROP TABLE IF EXISTS stripe_events;
+  //   DROP TABLE IF EXISTS orphaned_stripe_events;
   //   ALTER TABLE users DROP COLUMN stripe_subscription_status;
   //   ALTER TABLE users DROP COLUMN stripe_event_created;
+  //   ALTER TABLE users DROP COLUMN period_event_created;
   addColumnIfMissing(d, 'users', 'stripe_subscription_status', 'TEXT');
   addColumnIfMissing(d, 'users', 'stripe_event_created', 'INTEGER');
+  addColumnIfMissing(d, 'users', 'period_event_created', 'INTEGER');
   enforceEmailCaseInsensitivity(d);
 }
 
@@ -434,11 +469,12 @@ export function createUser(email: string, plan: Plan = 'free'): UserRecord {
     active: 1,
     stripe_subscription_status: null,
     stripe_event_created: null,
+    period_event_created: null,
   };
 
   d.prepare(`
-    INSERT INTO users (id, email, plan, stripe_customer_id, stripe_subscription_id, calls_limit, calls_used, period_start, created_at, active, stripe_subscription_status, stripe_event_created)
-    VALUES ($id, $email, $plan, $stripe_customer_id, $stripe_subscription_id, $calls_limit, $calls_used, $period_start, $created_at, $active, $stripe_subscription_status, $stripe_event_created)
+    INSERT INTO users (id, email, plan, stripe_customer_id, stripe_subscription_id, calls_limit, calls_used, period_start, created_at, active, stripe_subscription_status, stripe_event_created, period_event_created)
+    VALUES ($id, $email, $plan, $stripe_customer_id, $stripe_subscription_id, $calls_limit, $calls_used, $period_start, $created_at, $active, $stripe_subscription_status, $stripe_event_created, $period_event_created)
   `).run(record);
 
   return record;
@@ -575,9 +611,34 @@ export function updatePlan(userId: string, plan: Plan): void {
   d.prepare('UPDATE users SET plan = ?, calls_limit = ? WHERE id = ?').run(plan, PLAN_LIMITS[plan], userId);
 }
 
-export function resetUsage(userId: string): void {
+/**
+ * Opens a fresh quota period on a paid invoice: clears the meter and re-derives
+ * `calls_limit` from the plan the account is actually on.
+ *
+ * Re-deriving the limit here is what makes a deferred downgrade finally land.
+ * `applySubscriptionTransition` keeps the old, higher ceiling on a mid-period
+ * step-down so the customer is not 429'd on capacity they already paid for
+ * (ATY-337); `invoice.paid` is the boundary at which the lower ceiling is
+ * genuinely owed, so this is the one place that lowers it.
+ *
+ * `eventCreated` is the Stripe timestamp of that invoice. It is recorded so a
+ * `customer.subscription.updated` arriving *after* the boundary — Stripe does
+ * not order the two — can see that the period it would have deferred into has
+ * already been billed, and apply its drop immediately instead. `MAX` so a
+ * replayed older invoice cannot walk the watermark backwards.
+ */
+export function resetUsage(userId: string, eventCreated = 0): void {
   const d = getDb();
-  d.prepare('UPDATE users SET calls_used = 0, period_start = ? WHERE id = ?').run(new Date().toISOString(), userId);
+  const row = d.prepare('SELECT plan FROM users WHERE id = ?').get(userId) as { plan: Plan } | undefined;
+  if (!row) return;
+  d.prepare(
+    `UPDATE users
+        SET calls_used = 0,
+            period_start = ?,
+            calls_limit = ?,
+            period_event_created = MAX(COALESCE(period_event_created, 0), ?)
+      WHERE id = ?`,
+  ).run(new Date().toISOString(), PLAN_LIMITS[row.plan], eventCreated, userId);
 }
 
 export function resetFreeQuotas(): number {
@@ -646,6 +707,96 @@ export function findStripeEvent(id: string): StripeEventRecord | null {
   return (d.prepare('SELECT * FROM stripe_events WHERE id = ?').get(id) as StripeEventRecord) ?? null;
 }
 
+// ─── Orphaned Stripe Events ──────────────────────────────────
+
+/**
+ * Why a paid event could not be provisioned. One value per branch in
+ * `src/api/webhooks.ts` that answers Stripe without creating an entitlement, so
+ * a row says which code path to replay and not merely that something failed.
+ */
+export type OrphanedStripeEventReason =
+  | 'missing_subscription'
+  | 'missing_email'
+  | 'unknown_price_id'
+  | 'unresolved_account';
+
+export interface OrphanedStripeEventRecord {
+  event_id: string;
+  event_type: string;
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  price_id: string | null;
+  reason: OrphanedStripeEventReason;
+  created_at: string;
+}
+
+export interface OrphanedStripeEventInput {
+  eventId: string;
+  eventType: string;
+  reason: OrphanedStripeEventReason;
+  customerId?: string | null;
+  subscriptionId?: string | null;
+  priceId?: string | null;
+}
+
+/**
+ * Persist a paid event we could not provision, so it is recoverable after the
+ * logs have rolled.
+ *
+ * `INSERT OR IGNORE` on the `event_id` primary key makes this safe to call from
+ * a retried delivery: the unmapped-price branch answers non-2xx on purpose, so
+ * Stripe will re-deliver that event and reach this call again. First write wins
+ * and the row keeps the timestamp of the first failure, which is the one that
+ * matters when reconstructing what the customer experienced.
+ *
+ * Never store the customer's email. The customer id and subscription id are
+ * enough to replay provisioning against Stripe, and this table is read through
+ * an ops endpoint rather than by the account's owner.
+ *
+ * Returns `true` when this call wrote the row (i.e. first observation).
+ */
+export function recordOrphanedStripeEvent(input: OrphanedStripeEventInput): boolean {
+  if (!input.eventId) return false;
+  const d = getDb();
+  const result = d
+    .prepare(
+      `INSERT OR IGNORE INTO orphaned_stripe_events
+         (event_id, event_type, stripe_customer_id, stripe_subscription_id, price_id, reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.eventId,
+      input.eventType,
+      input.customerId ?? null,
+      input.subscriptionId ?? null,
+      input.priceId ?? null,
+      input.reason,
+      new Date().toISOString(),
+    );
+  return result.changes === 1;
+}
+
+export function findOrphanedStripeEvent(eventId: string): OrphanedStripeEventRecord | null {
+  const d = getDb();
+  return (
+    (d.prepare('SELECT * FROM orphaned_stripe_events WHERE event_id = ?').get(eventId) as OrphanedStripeEventRecord) ??
+    null
+  );
+}
+
+export function listOrphanedStripeEvents(limit = 20): OrphanedStripeEventRecord[] {
+  const d = getDb();
+  return d
+    .prepare('SELECT * FROM orphaned_stripe_events ORDER BY rowid DESC LIMIT ?')
+    .all(limit) as OrphanedStripeEventRecord[];
+}
+
+export function countOrphanedStripeEvents(): number {
+  const d = getDb();
+  const row = d.prepare('SELECT COUNT(*) AS count FROM orphaned_stripe_events').get() as { count: number };
+  return row.count;
+}
+
 /**
  * Apply a subscription-lifecycle transition, ignoring events that are older
  * than the last one already applied to this user.
@@ -655,6 +806,9 @@ export function findStripeEvent(id: string): StripeEventRecord | null {
  * cancelled customer back on a paid plan. Entitlement has to converge on the
  * newest event, not the last one to arrive.
  *
+ * The plan label always follows the event. The *quota ceiling* does not: see
+ * `deferredCallsLimit` below for why a mid-period step-down keeps the old one.
+ *
  * Returns `false` when the event was stale and nothing was written.
  */
 export function applySubscriptionTransition(
@@ -663,8 +817,16 @@ export function applySubscriptionTransition(
 ): boolean {
   const d = getDb();
   const row = d
-    .prepare('SELECT stripe_subscription_status AS status, stripe_event_created AS created FROM users WHERE id = ?')
-    .get(userId) as { status: string | null; created: number | null } | undefined;
+    .prepare(
+      `SELECT stripe_subscription_status AS status,
+              stripe_event_created AS created,
+              calls_limit AS callsLimit,
+              period_event_created AS periodCreated
+         FROM users WHERE id = ?`,
+    )
+    .get(userId) as
+    | { status: string | null; created: number | null; callsLimit: number; periodCreated: number | null }
+    | undefined;
   if (!row) return false;
 
   const lastApplied = row.created ?? 0;
@@ -683,8 +845,50 @@ export function applySubscriptionTransition(
 
   d.prepare(
     'UPDATE users SET plan = ?, calls_limit = ?, stripe_subscription_status = ?, stripe_event_created = ? WHERE id = ?',
-  ).run(opts.plan, PLAN_LIMITS[opts.plan], opts.status, opts.eventCreated, userId);
+  ).run(
+    opts.plan,
+    deferredCallsLimit(opts, { callsLimit: row.callsLimit, periodCreated: row.periodCreated }),
+    opts.status,
+    opts.eventCreated,
+    userId,
+  );
   return true;
+}
+
+/**
+ * The `calls_limit` a transition should write — the new plan's, except when
+ * lowering it now would bill the customer for capacity and then take it away.
+ *
+ * A Pro subscriber 31,402 renders into the month who moves to Starter used to
+ * get `calls_limit = 10_000` on the spot, which the auth middleware reads as
+ * `calls_used >= calls_limit` and answers `429 quota_exceeded` — for the rest of
+ * a period they had already paid €39 for (ATY-337). So a step-down keeps the
+ * ceiling it had; `resetUsage` re-derives it from the live plan at the next
+ * `invoice.paid`, which is when the smaller plan is actually what was bought.
+ *
+ * Two cases deliberately apply the drop immediately:
+ *
+ * - **A terminal status** (`customer.subscription.deleted`). There is no paid
+ *   period left to protect and no future `invoice.paid` to converge at, so
+ *   deferring would hand out Pro capacity for free, indefinitely.
+ * - **An event older than the current period's invoice.** Stripe emits the
+ *   plan switch and the renewal invoice at a boundary without ordering them. If
+ *   the invoice that opened this period was generated *at or after* this event,
+ *   the period has already been billed at the new price and owes the new
+ *   ceiling. A null watermark means no invoice has ever opened a period here,
+ *   which is not a boundary — defer.
+ *
+ * Raising the limit is never deferred: more capacity cannot strand anyone.
+ */
+function deferredCallsLimit(
+  opts: { plan: Plan; status: string; eventCreated: number },
+  current: { callsLimit: number; periodCreated: number | null },
+): number {
+  const newLimit = PLAN_LIMITS[opts.plan];
+  if (newLimit >= current.callsLimit) return newLimit;
+  if (TERMINAL_SUBSCRIPTION_STATUSES.has(opts.status)) return newLimit;
+  if (current.periodCreated !== null && current.periodCreated >= opts.eventCreated) return newLimit;
+  return current.callsLimit;
 }
 
 // ─── Render History ──────────────────────────────────────────
@@ -715,10 +919,27 @@ export function logRender(opts: {
   );
 }
 
+/**
+ * Bucket key for rows whose `render_history.template` is NULL or blank.
+ *
+ * It must stay distinguishable from the built-in template literally named
+ * `default`: a row with no `template` key renders as `default` but was never
+ * *asked* for by name, and collapsing the two would overstate `default`.
+ *
+ * `(none)` cannot collide with a real stored value. `renderSchema.template`
+ * only accepts a name from `TEMPLATE_NAMES` or a `custom:<name>` string, so no
+ * accepted request can ever store the bare string `(none)`.
+ */
+export const NO_TEMPLATE_BUCKET = '(none)';
+
+/** `NULL` and `''` both mean "no template was named" — fold them into one bucket. */
+const TEMPLATE_BUCKET_SQL = `COALESCE(NULLIF(TRIM(template), ''), '${NO_TEMPLATE_BUCKET}')`;
+
 export function getUsageStats(userId: string): {
   total: number;
   byEndpoint: Record<string, number>;
   byFormat: Record<string, number>;
+  byTemplate: Record<string, number>;
 } {
   const d = getDb();
 
@@ -734,10 +955,20 @@ export function getUsageStats(userId: string): {
     .prepare('SELECT format, COUNT(*) as count FROM render_history WHERE user_id = ? GROUP BY format')
     .all(userId) as { format: string; count: number }[];
 
+  const byTemplate = d
+    .prepare(
+      `SELECT ${TEMPLATE_BUCKET_SQL} AS template, COUNT(*) as count
+         FROM render_history
+        WHERE user_id = ?
+        GROUP BY 1`,
+    )
+    .all(userId) as { template: string; count: number }[];
+
   return {
     total,
     byEndpoint: Object.fromEntries(byEndpoint.map((r) => [r.endpoint, r.count])),
     byFormat: Object.fromEntries(byFormat.map((r) => [r.format, r.count])),
+    byTemplate: Object.fromEntries(byTemplate.map((r) => [r.template, r.count])),
   };
 }
 
@@ -764,6 +995,117 @@ export function getDailyUsage(userId: string, days = 30): { date: string; count:
        ORDER BY date ASC`,
     )
     .all(userId, `-${days}`) as { date: string; count: number }[];
+}
+
+// ─── Template Usage (admin) ──────────────────────────────────
+
+export interface TemplateUsageRow {
+  /** Template name as stored, or `(none)` for rows that named no template. */
+  template: string;
+  /** `render_history` rows in the window — one per API request, not per delivered image. */
+  renders: number;
+  /** Distinct users who made those requests. */
+  users: number;
+  /** `renders` as a percentage of every row in the window, to two decimals. */
+  share_pct: number;
+}
+
+/**
+ * Why the per-template shares below are a floor and not an exact census.
+ *
+ * `usageTracking` reads the *top-level* `template` key off the request body, so
+ * two kinds of row land in the `(none)` bucket for different reasons:
+ *   - `no_template_key_renders`: a `/render` body that omitted `template`. The
+ *     schema defaults it to `default`, so these really did render `default` —
+ *     they just never asked for it by name.
+ *   - `batch_payload_renders`: `/render/batch` rows. A batch names its template
+ *     per item under `$.items[*].template`, never at the top level, so one row
+ *     stands in for up to 50 renders whose templates are not aggregated here.
+ *
+ * A template's true share is therefore at least its reported share. Read
+ * `batch_payload_renders` before treating a small share as a dead template.
+ */
+export interface TemplateUsageAttribution {
+  renders_in_window: number;
+  renders_with_explicit_template: number;
+  no_template_key_renders: number;
+  batch_payload_renders: number;
+  /** Rows whose request body was never captured (`{}`) — see `usageTracking`. */
+  empty_payload_renders: number;
+}
+
+export interface TemplateUsageStats {
+  window_days: number;
+  /** Inclusive lower bound of the window, as a SQLite datetime string. */
+  since: string;
+  rows: TemplateUsageRow[];
+  attribution: TemplateUsageAttribution;
+  generated_at: string;
+}
+
+/**
+ * Company-wide render counts per template over a trailing window.
+ *
+ * This is the aggregate that answers "what share of production renders use the
+ * `event` template?" across every key, which `getUsageStats` cannot — that one
+ * is scoped to a single caller. Counts only: no emails, keys, or payloads.
+ */
+export function getTemplateUsage(days = 30): TemplateUsageStats {
+  const d = getDb();
+  const offset = `-${days} days`;
+
+  const rows = d
+    .prepare(
+      `SELECT ${TEMPLATE_BUCKET_SQL} AS template,
+              COUNT(*) AS renders,
+              COUNT(DISTINCT user_id) AS users
+         FROM render_history
+        WHERE datetime(created_at) >= datetime('now', ?)
+        GROUP BY 1
+        ORDER BY renders DESC, template ASC`,
+    )
+    .all(offset) as { template: string; renders: number; users: number }[];
+
+  const attribution = d
+    .prepare(
+      `SELECT
+         COUNT(*) AS renders_in_window,
+         COALESCE(SUM(CASE WHEN NULLIF(TRIM(template), '') IS NOT NULL THEN 1 ELSE 0 END), 0) AS explicit_renders,
+         COALESCE(SUM(CASE WHEN endpoint = '/render/batch' AND NULLIF(TRIM(template), '') IS NULL
+                           THEN 1 ELSE 0 END), 0) AS batch_renders,
+         COALESCE(SUM(CASE WHEN NOT json_valid(request_payload)
+                             OR json_type(request_payload) <> 'object'
+                             OR request_payload = '{}'
+                           THEN 1 ELSE 0 END), 0) AS empty_renders
+       FROM render_history
+      WHERE datetime(created_at) >= datetime('now', ?)`,
+    )
+    .get(offset) as {
+    renders_in_window: number;
+    explicit_renders: number;
+    batch_renders: number;
+    empty_renders: number;
+  };
+
+  const since = (d.prepare("SELECT datetime('now', ?) AS since").get(offset) as { since: string }).since;
+  const total = attribution.renders_in_window;
+
+  return {
+    window_days: days,
+    since,
+    rows: rows.map((r) => ({
+      ...r,
+      share_pct: total === 0 ? 0 : Math.round((r.renders / total) * 10_000) / 100,
+    })),
+    attribution: {
+      renders_in_window: total,
+      renders_with_explicit_template: attribution.explicit_renders,
+      no_template_key_renders: total - attribution.explicit_renders - attribution.batch_renders,
+      batch_payload_renders: attribution.batch_renders,
+      empty_payload_renders: attribution.empty_renders,
+    },
+    generated_at: new Date().toISOString(),
+  };
 }
 
 // ─── Funnel Stats (admin) ────────────────────────────────────
@@ -831,8 +1173,41 @@ export interface FunnelStats {
   output_format_attribution: OutputFormatAttribution;
   webp_users_by_plan: WebpUsageRow[];
   split_identity_emails: SplitIdentityEmailCount;
+  unpriced_api_keys: UnpricedApiKeyCount;
+  /**
+   * Accounts on reserved domains (probes, smoke tests) excluded from every
+   * counter above. Reported so the exclusion is visible rather than silent.
+   *
+   * Note `split_identity_emails` is the one exception — see its own doc.
+   */
+  synthetic_users_excluded: number;
+  /**
+   * `render_history` rows removed from `renders_total` by that exclusion, and
+   * how many synthetic accounts among them would otherwise have counted as
+   * activated.
+   *
+   * These exist so that a *single* reading reconstructs the pre-exclusion
+   * funnel, with no second reading taken against the old build:
+   *
+   * - `users_total + synthetic_users_excluded` — pre-exclusion signups
+   * - `renders_total + synthetic_renders_excluded` — pre-exclusion renders
+   * - `activated_users_total + synthetic_activated_users_excluded` — ditto
+   *
+   * `median_hours_signup_to_first_render` stays irreducible: a median cannot be
+   * un-filtered by addition. But when `synthetic_activated_users_excluded` is
+   * 0, no synthetic account reached a first render, so the median is provably
+   * identical with or without the exclusion.
+   */
+  synthetic_renders_excluded: number;
+  synthetic_activated_users_excluded: number;
   generated_at: string;
 }
+
+/** Users that count as signups: everything except reserved probe domains. */
+const REAL_USERS_SQL = `NOT (${syntheticEmailSql('email')})`;
+
+/** `render_history` rows belonging to a real user. */
+const REAL_RENDERS_SQL = `user_id IN (SELECT id FROM users WHERE ${REAL_USERS_SQL})`;
 
 export interface SplitIdentityEmailCount {
   /** Groups of `users` rows that collapse to one address once case and whitespace are ignored. */
@@ -853,6 +1228,12 @@ export interface SplitIdentityEmailCount {
  *
  * Counts only — no addresses are returned, so this is safe to expose on the
  * admin funnel endpoint.
+ *
+ * Deliberately *not* filtered through `isSyntheticEmail`, unlike every funnel
+ * counter. This is not a rate about customers; it is a precondition check on
+ * the `users` table, and the unique NOCASE index it gates covers probe rows
+ * too. Hiding them here would report the index as safe to create when it is
+ * not.
  */
 export function countSplitIdentityEmails(): SplitIdentityEmailCount {
   const d = getDb();
@@ -875,6 +1256,60 @@ export function countSplitIdentityEmails(): SplitIdentityEmailCount {
   };
 }
 
+export interface UnpricedApiKeyCount {
+  /** Active keys with `user_id IS NULL` — the row class `src/db/migrate.ts` exists to drain. */
+  active_unlinked: number;
+  /** Active keys linked to a `users.id` that no longer exists, so `findUserById` returns null. */
+  active_orphaned_user: number;
+  /** Active keys linked to a soft-deleted (`users.active = 0`) account. */
+  active_inactive_user: number;
+}
+
+/**
+ * How many active API keys authenticate without resolving an account we can price.
+ *
+ * `authMiddleware()` admits a key on `api_keys.active` alone and only then looks
+ * the account up, so `c.get('user')` can be undefined on an authenticated
+ * request. Every downstream control — the quota check, `planGate`, the `/render`
+ * `custom:` branch and `usageTracking` — is written `if (user && …)`, so each one
+ * no-ops rather than refusing. A key in any of these three classes is therefore
+ * unlimited, unmetered and fully entitled, and because it is unmetered it leaves
+ * no trace in `render_history` either. That is the one thing a funnel read can
+ * tell us that the funnel itself cannot: these keys are invisible everywhere
+ * else by construction.
+ *
+ * The three classes are separated because they have different causes and
+ * different fixes. `active_unlinked` is pre-ATY-78 residue — `createApiKey` takes
+ * a non-optional `userId` and throws when it does not resolve, so no current code
+ * path emits one. `active_orphaned_user` needs a `users` row to have been deleted
+ * while `PRAGMA foreign_keys` was off; nothing in `src/` issues `DELETE FROM
+ * users`. `active_inactive_user` is the soft-delete class, held closed today only
+ * because `DELETE /dashboard/account` sets `api_keys.active = 0` in the same
+ * handler — one flag, no second line of defence.
+ *
+ * Counts only — no key material, no email, no id — so this is safe to expose on
+ * the admin funnel endpoint, on the same terms as
+ * {@link countSplitIdentityEmails}.
+ */
+export function countUnpricedApiKeys(): UnpricedApiKeyCount {
+  const d = getDb();
+
+  // One pass. The LEFT JOIN cannot match a NULL `user_id`, so `active_unlinked`
+  // is exactly `active = 1 AND user_id IS NULL` and the three branches are
+  // disjoint by construction.
+  return d
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN k.user_id IS NULL THEN 1 ELSE 0 END), 0) AS active_unlinked,
+         COALESCE(SUM(CASE WHEN k.user_id IS NOT NULL AND u.id IS NULL THEN 1 ELSE 0 END), 0) AS active_orphaned_user,
+         COALESCE(SUM(CASE WHEN u.id IS NOT NULL AND u.active = 0 THEN 1 ELSE 0 END), 0) AS active_inactive_user
+       FROM api_keys k
+       LEFT JOIN users u ON u.id = k.user_id
+       WHERE k.active = 1`,
+    )
+    .get() as UnpricedApiKeyCount;
+}
+
 /**
  * Aggregate funnel counters for the whole instance. Read-only.
  *
@@ -884,10 +1319,19 @@ export function countSplitIdentityEmails(): SplitIdentityEmailCount {
  * `activated_*` counts users whose *first* render landed in the window (the
  * activation event); `active_users_*` counts users with any render in it.
  *
+ * `unpriced_api_keys` is the one counter here that is not a growth number: see
+ * {@link countUnpricedApiKeys} for why an authenticated request can have no
+ * resolvable plan, and why that class is invisible to every other counter.
+ *
  * `renders_by_output_format` recovers the output format (png/webp/pdf) from
  * `request_payload`, which is the only place it survives. Read it together with
  * `output_format_attribution` — see {@link OutputFormatAttribution} for why the
  * WebP counts there are a lower bound.
+ *
+ * Synthetic accounts — reserved domains such as `.invalid`, used by production
+ * register probes — are excluded from every counter and reported separately as
+ * `synthetic_users_excluded`. See `src/utils/synthetic-email.ts`. The one
+ * exception is `split_identity_emails`; see {@link countSplitIdentityEmails}.
  */
 export function getFunnelStats(): FunnelStats {
   const d = getDb();
@@ -903,7 +1347,8 @@ export function getFunnelStats(): FunnelStats {
          COALESCE(SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) AS created_7d,
          COALESCE(SUM(CASE WHEN datetime(created_at) >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS created_30d,
          COALESCE(SUM(CASE WHEN stripe_customer_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_stripe
-       FROM users`,
+       FROM users
+       WHERE ${REAL_USERS_SQL}`,
     )
     .get() as {
     users_total: number;
@@ -925,7 +1370,8 @@ export function getFunnelStats(): FunnelStats {
          COUNT(DISTINCT user_id) AS activated_total,
          COUNT(DISTINCT CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN user_id END) AS active_7d,
          COUNT(DISTINCT CASE WHEN datetime(created_at) >= datetime('now', '-30 days') THEN user_id END) AS active_30d
-       FROM render_history`,
+       FROM render_history
+       WHERE ${REAL_RENDERS_SQL}`,
     )
     .get() as {
     renders_total: number;
@@ -941,7 +1387,8 @@ export function getFunnelStats(): FunnelStats {
       `SELECT
          COUNT(*) AS keys_total,
          COALESCE(SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END), 0) AS keys_active
-       FROM api_keys`,
+       FROM api_keys
+       WHERE NOT (${syntheticEmailSql('email')})`,
     )
     .get() as { keys_total: number; keys_active: number };
 
@@ -950,7 +1397,12 @@ export function getFunnelStats(): FunnelStats {
       `SELECT
          COALESCE(SUM(CASE WHEN first_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) AS activated_7d,
          COALESCE(SUM(CASE WHEN first_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS activated_30d
-       FROM (SELECT user_id, MIN(datetime(created_at)) AS first_at FROM render_history GROUP BY user_id)`,
+       FROM (
+         SELECT user_id, MIN(datetime(created_at)) AS first_at
+         FROM render_history
+         WHERE ${REAL_RENDERS_SQL}
+         GROUP BY user_id
+       )`,
     )
     .get() as { activated_7d: number; activated_30d: number };
 
@@ -960,6 +1412,7 @@ export function getFunnelStats(): FunnelStats {
          SELECT (julianday(fr.first_at) - julianday(datetime(u.created_at))) * 24.0 AS hours
          FROM (SELECT user_id, MIN(datetime(created_at)) AS first_at FROM render_history GROUP BY user_id) fr
          JOIN users u ON u.id = fr.user_id
+         WHERE NOT (${syntheticEmailSql('u.email')})
        )
        SELECT AVG(hours) AS median_hours
        FROM (
@@ -988,6 +1441,7 @@ export function getFunnelStats(): FunnelStats {
          FROM render_history rh
          JOIN users u ON u.id = rh.user_id
         WHERE datetime(rh.created_at) >= datetime('now', '-30 days')
+          AND NOT (${syntheticEmailSql('u.email')})
         GROUP BY 1, 2
         ORDER BY 1, 3 DESC`,
     )
@@ -1009,7 +1463,8 @@ export function getFunnelStats(): FunnelStats {
                             AND json_extract(request_payload, '$.output.format') IS NULL
                            THEN 1 ELSE 0 END), 0) AS batch_renders
        FROM render_history
-      WHERE datetime(created_at) >= datetime('now', '-30 days')`,
+      WHERE datetime(created_at) >= datetime('now', '-30 days')
+        AND ${REAL_RENDERS_SQL}`,
     )
     .get() as {
     renders_30d: number;
@@ -1030,6 +1485,7 @@ export function getFunnelStats(): FunnelStats {
          FROM render_history rh
          JOIN users u ON u.id = rh.user_id
         WHERE datetime(rh.created_at) >= datetime('now', '-30 days')
+          AND NOT (${syntheticEmailSql('u.email')})
           AND json_valid(rh.request_payload)
           AND (
             json_extract(rh.request_payload, '$.output.format') = 'webp'
@@ -1045,6 +1501,25 @@ export function getFunnelStats(): FunnelStats {
         ORDER BY 2 DESC`,
     )
     .all() as WebpUsageRow[];
+
+  const synthetic = d.prepare(`SELECT COUNT(*) AS count FROM users WHERE ${syntheticEmailSql('email')}`).get() as {
+    count: number;
+  };
+
+  // The mirror image of REAL_RENDERS_SQL: exactly what the exclusion removed
+  // from `renders_total` and `activated_users_total`, so one reading is enough
+  // to recover the pre-exclusion figures. The two partition `render_history`
+  // cleanly because `user_id` is NOT NULL with ON DELETE CASCADE — no orphan
+  // row can fall into the NULL gap of the `IN` test and be lost from both.
+  const syntheticRenders = d
+    .prepare(
+      `SELECT
+         COUNT(*) AS renders,
+         COUNT(DISTINCT user_id) AS activated
+       FROM render_history
+       WHERE NOT (${REAL_RENDERS_SQL})`,
+    )
+    .get() as { renders: number; activated: number };
 
   const unattributed = attribution.empty_renders + attribution.batch_renders;
 
@@ -1084,6 +1559,10 @@ export function getFunnelStats(): FunnelStats {
     },
     webp_users_by_plan: webpUsers,
     split_identity_emails: countSplitIdentityEmails(),
+    unpriced_api_keys: countUnpricedApiKeys(),
+    synthetic_users_excluded: synthetic.count,
+    synthetic_renders_excluded: syntheticRenders.renders,
+    synthetic_activated_users_excluded: syntheticRenders.activated,
     generated_at: new Date().toISOString(),
   };
 }

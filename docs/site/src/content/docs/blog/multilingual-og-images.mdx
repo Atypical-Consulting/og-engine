@@ -1,6 +1,6 @@
 ---
 title: "Multilingual OG Images: CJK, Arabic, and Mixed Scripts"
-description: Most OG image generators break on CJK and Arabic. OG Engine segments CJK with ICU and leaves Arabic shaping to Skia. Emoji are measured correctly but not drawn.
+description: Most OG image generators break on CJK and Arabic. OG Engine segments CJK with ICU and leaves Arabic shaping to Skia. Emoji are measured correctly and drawn in full colour from a bundled emoji font.
 head:
   - tag: script
     attrs:
@@ -10,7 +10,7 @@ head:
         "@context": "https://schema.org",
         "@type": "Article",
         "headline": "Multilingual OG Images: CJK, Arabic, and Mixed Scripts",
-        "description": "Most OG image generators break on CJK and Arabic. OG Engine segments CJK with ICU and leaves Arabic shaping to Skia. Emoji are measured correctly but not drawn.",
+        "description": "Most OG image generators break on CJK and Arabic. OG Engine segments CJK with ICU and leaves Arabic shaping to Skia. Emoji are measured correctly and drawn in full colour from a bundled emoji font.",
         "author": {
           "@type": "Organization",
           "name": "OG Engine",
@@ -26,12 +26,22 @@ head:
           }
         },
         "datePublished": "2026-04-01",
+        "dateModified": "2026-12-15",
         "image": "https://og-engine.com/og-image.svg",
         "mainEntityOfPage": "https://og-engine.com/blog/multilingual-og-images/"
       }
 ---
 
-If your product serves users who write in Japanese, Arabic, Chinese or Korean, your OG image generator probably has bugs you haven't noticed yet. One up-front caveat before we start: OG Engine does not render emoji glyphs. If your titles contain emoji, read [Emoji: measured correctly, not drawn](#emoji-measured-correctly-not-drawn) first.
+:::note[Correction, 15 December 2026]
+An earlier version of this post said OG Engine could not draw emoji glyphs and
+advised keeping emoji out of titles, pointing readers to a Satori-based renderer
+instead. That is no longer true: a bundled emoji font now renders emoji in full
+colour on every template, with no configuration. The emoji section below has been
+rewritten and the original recommendation is retracted. The CJK line-breaking
+behaviour described in this post is unchanged.
+:::
+
+If your product serves users who write in Japanese, Arabic, Chinese or Korean, your OG image generator probably has bugs you haven't noticed yet.
 
 ## The Problem
 
@@ -44,7 +54,7 @@ Most OG image solutions use one of two approaches:
    - Emoji sequences (splits multi-codepoint emoji into broken symbols)
    - Mixed scripts (Japanese + English in one title)
 
-OG Engine gets the CJK, Arabic and mixed-script cases right, because it segments text with ICU (`Intl.Segmenter`) instead of splitting on whitespace, and leaves shaping and glyph ordering to the Canvas text renderer. It gets emoji *segmentation* right for the same reason — but it has no emoji font to draw with, so the glyph itself comes out as an empty box. That limitation is detailed below.
+OG Engine gets the CJK, Arabic and mixed-script cases right, because it segments text with ICU (`Intl.Segmenter`) instead of splitting on whitespace, and leaves shaping and glyph ordering to the Canvas text renderer. It gets emoji *segmentation* right for the same reason, and since the bundled emoji font landed it draws the glyph too, in full colour. That is detailed below.
 
 ## CJK: Chinese, Japanese, Korean
 
@@ -55,7 +65,7 @@ CJK text doesn't use spaces between words. Line breaking follows specific rules:
 - **Cannot break** after opening punctuation like `(`, `「`
 - **Mixed text** (CJK + Latin) requires break opportunities at script boundaries
 
-Three CJK faces are pre-loaded: **Noto Sans JP** (Japanese), **Noto Sans SC** (Simplified Chinese) and **Noto Sans KR** (Korean). Pick the one that matches your content — Han glyphs differ in shape between the Japanese, Chinese and Korean regional forms, and each face draws its own.
+Three CJK faces are pre-loaded: **Noto Sans JP** (Japanese), **Noto Sans SC** (Simplified Chinese) and **Noto Sans KR** (Korean). Pick the one that matches your content — Han glyphs differ in shape between the Japanese, Chinese and Korean regional forms, and each face draws its own. Pre-loaded is not automatic, though: the engine draws with the single family named in `style.font` and does not fall back to another family when that one has no glyph for a character. `style.font` defaults to **Outfit**, which is Latin-only, so a request that leaves it alone comes back with every CJK character drawn as an empty box (`▯`) — ask for the face by name.
 
 ### Example
 
@@ -83,7 +93,7 @@ Both of those are handled below OG Engine, not by it. The codebase contains no i
 
 What OG Engine *does* own is line breaking and width measurement, in [`src/engine/line-break.ts`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/line-break.ts). Arabic is space-delimited, so it takes the same whitespace path as Latin.
 
-OG Engine ships with **Noto Sans Arabic** pre-loaded.
+OG Engine ships with **Noto Sans Arabic** pre-loaded. As with the CJK faces, you have to name it: set `"font": "Noto Sans Arabic"` in `style`, or the Arabic draws as empty boxes in the Latin-only default. The API name is `Noto Sans Arabic` — `Noto Sans AR` is rejected with a `400`.
 
 ### Example
 
@@ -96,9 +106,9 @@ OG Engine ships with **Noto Sans Arabic** pre-loaded.
 }
 ```
 
-## Emoji: measured correctly, not drawn
+## Emoji: measured correctly, and now drawn
 
-This is the one case OG Engine does not handle today, and it is worth being precise about where the line falls.
+This used to be the one case OG Engine did not handle. It is still worth being precise about where the line falls, because measuring an emoji and drawing it are two different problems and OG Engine solved them at different times.
 
 Modern emoji are surprisingly complex:
 
@@ -109,9 +119,13 @@ Modern emoji are surprisingly complex:
 
 Naive string operations (like `str.length` or `str.slice()`) break these sequences. OG Engine never does that, on two levels. A whitespace-delimited emoji is one token, so a line break can only land either side of it, never inside. And the last-resort split *inside* an oversized token uses `Intl.Segmenter` at `granularity: 'grapheme'` (UAX #29), so even there a 7-codepoint family is one indivisible piece: segmenting `👨‍👩‍👧‍👦🇯🇵` yields two pieces, not nine. Either way the *layout* is right — the family emoji is measured as one cluster, and a line never breaks in the middle of a ZWJ sequence.
 
-What is missing is the glyph. None of OG Engine's pre-loaded font families is an emoji face, and there is no option to supply one, so an emoji in your text renders as an empty box (`▯`) — "tofu". A title like `Ship Features, Not Browsers 🚀` comes back with the rocket drawn as `▯`, at the correct width, in the correct position.
+The glyph used to be the missing half. None of OG Engine's curated families is an emoji face, so for a long time a title like `Ship Features, Not Browsers 🚀` came back with the rocket drawn as an empty box (`▯`) — "tofu" — at the correct width, in the correct position. The layout was right and the artwork was absent.
 
-So the practical guidance is: keep emoji out of OG Engine titles and descriptions for now. If emoji are essential to your cards, a Satori-based renderer with its `graphemeImages` escape hatch, or a headless browser, will do what OG Engine cannot — see [OG Engine vs Satori](/compare/satori/).
+A bundled colour emoji font now closes that. It is appended to the fallback chain of every render, which is why there is nothing to switch on: you do not pass `"font": "Noto Color Emoji"`, and that value is still rejected with a `400`. This is the exact inverse of the CJK rule above, where naming the family is mandatory — emoji are automatic precisely because no caller would think to ask.
+
+Composition works too — the hard half of the list above. Measured inside the production image: the seven-codepoint family `👨‍👩‍👧‍👦` and the regional-indicator pair `🇫🇷` each rasterise to a *single* glyph, not to their parts — the cluster's advance comes out at a quarter and a half of its components' combined width, which only happens if the shaper applied the font's ligature substitutions. `❤️` draws as well, even though its variation selector U+FE0F appears in no bundled font's character map; the shaper consumes it rather than looking it up. Those are the three we put through the test; we have not measured a skin-tone modifier.
+
+The one limit we measured is artwork, not layout. The rocket, the flag and the heart come out in full colour; this font draws the multi-person family as a monochrome silhouette on a grey tile. The glyph is right, the colour is not. If your cards need a specific emoji style, use a renderer where you supply the images: see [OG Engine vs Satori](/compare/satori/).
 
 ## Mixed Script Content
 
@@ -130,7 +144,7 @@ Four of those 53 cover a script other than Latin. For CJK or Arabic text, pass o
 | Noto Sans KR | Latin + CJK | Korean content |
 | Noto Sans Arabic | Latin + Arabic | Arabic content |
 
-The default is **Outfit**, which is Latin-only — an omitted `style.font` is not a safe default for multilingual input. None of the 53 is an emoji face, which is the limitation described above. The full catalogue, with weights and live previews, is on [Available Fonts](/fonts/available-fonts/).
+The default is **Outfit**, which is Latin-only — an omitted `style.font` is not a safe default for multilingual input. None of the 53 is an emoji face, and none needs to be: the bundled emoji font sits outside the catalogue, in the fallback chain of every render. The full catalogue, with weights and live previews, is on [Available Fonts](/fonts/available-fonts/).
 
 ## Try It
 

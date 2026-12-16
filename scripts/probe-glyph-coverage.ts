@@ -373,11 +373,7 @@ async function main() {
   ctx.font = `18px ${family}`;
   ctx.fillStyle = 'rgba(255,255,255,0.6)';
   ctx.fillText('expected per row: calendar, pin, rocket, star, check, A, one tofu/blank,', 40, 86);
-  ctx.fillText(
-    `then the ${sequences.length} multi-codepoint clusters — one glyph each, or several, by eye`,
-    40,
-    110,
-  );
+  ctx.fillText(`then the ${sequences.length} multi-codepoint clusters — one glyph each, or several, by eye`, 40, 110);
 
   let y = 150;
   for (const [caption, fontSpec] of modes) {

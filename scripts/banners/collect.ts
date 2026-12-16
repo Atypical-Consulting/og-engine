@@ -1,5 +1,5 @@
-import { extractTagline } from './tagline';
 import type { BannerOverride, RepoDescriptor } from './render-input';
+import { extractTagline } from './tagline';
 
 export interface GhRepo {
   name: string;
@@ -29,10 +29,7 @@ export async function run(cmd: string[]): Promise<string> {
   return out;
 }
 
-export function parseRepoList(
-  json: string,
-  opts: { skipForks: boolean; skipArchived: boolean },
-): GhRepo[] {
+export function parseRepoList(json: string, opts: { skipForks: boolean; skipArchived: boolean }): GhRepo[] {
   const raw = JSON.parse(json) as Array<Record<string, unknown>>;
   return raw
     .map((r) => ({
@@ -59,8 +56,11 @@ async function fetchReadme(owner: string, name: string): Promise<string | null> 
 async function fetchOverride(owner: string, name: string): Promise<BannerOverride | null> {
   try {
     const raw = await run([
-      'gh', 'api', `repos/${owner}/${name}/contents/.og/banner.json`,
-      '-H', 'Accept: application/vnd.github.raw',
+      'gh',
+      'api',
+      `repos/${owner}/${name}/contents/.og/banner.json`,
+      '-H',
+      'Accept: application/vnd.github.raw',
     ]);
     return JSON.parse(raw) as BannerOverride;
   } catch {

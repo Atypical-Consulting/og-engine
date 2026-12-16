@@ -12,5 +12,12 @@
     "declaration": true,
     "types": ["bun-types"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"]
+  // ATY-348: sdk/ and benchmarks/ are listed so `bun run type-check` reads them on
+  // the PR. Before this, `tsc --noEmit --listFiles` returned zero occurrences of
+  // sdk/index.ts — tests/sdk/types-in-sync.test.ts regex-parses that file as text,
+  // which does not pull it into the checked program — so the SDK was only ever
+  // type-checked by publish-sdk's `build:types`, a job that runs `needs: [check,
+  // docs, deploy]` on push to dev. A type error there was invisible on the PR and
+  // surfaced as a failed publish after the merge. Do not remove these paths.
+  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts", "sdk/**/*.ts", "benchmarks/**/*.ts"]
 }
