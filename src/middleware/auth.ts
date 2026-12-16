@@ -1,4 +1,5 @@
 import type { Context, Next } from 'hono';
+import { planRank } from '../billing/prices';
 import {
   type ApiKeyRecord,
   findApiKeyByKey,
@@ -8,15 +9,20 @@ import {
   type Plan,
   type UserRecord,
 } from '../db';
+import { recordPlanGateRejection } from '../db/analytics';
 import { ensureCurrentFreePeriod } from '../db/quota';
+import { isUpgradePlan } from '../utils/checkout-link';
 import { getRenderAudit, UNATTRIBUTED_FORMAT } from './render-audit';
 
 // Plan feature access per DECISIONS.md
 // Output formats are never gated: png, webp and pdf all cost one render on every
 // plan, including Free (ATY-188). Do not add `webp` back without a ruling.
+// The `cdn` gate was removed as unimplemented (ATY-367): no route called
+// planGate('cdn'), nothing emitted Cache-Control/ETag, and there is no CDN in
+// front of the API. Response caching is the in-process LRU in
+// src/engine/image-cache.ts, which runs on every plan.
 const FEATURE_GATES: Record<string, Plan[]> = {
   batch: ['pro', 'scale'],
-  cdn: ['pro', 'scale'],
   custom_templates: ['scale'],
 };
 
@@ -24,6 +30,33 @@ export function canAccessFeature(plan: Plan, feature: string): boolean {
   const allowed = FEATURE_GATES[feature];
   if (!allowed) return true; // no gate = everyone
   return allowed.includes(plan);
+}
+
+/**
+ * Where a refused caller should be sent to fix the refusal (ATY-412).
+ *
+ * `/pricing` is the wrong destination for a 402. The caller has already decided
+ * they want the feature — they just built against it — and the only thing they
+ * still need is the tier that unlocks it. So this resolves the *cheapest* plan
+ * in that feature's gate and points at `GET /upgrade/:plan` (src/api/upgrade.ts),
+ * the one hop that carries `oge_session` into Stripe.
+ *
+ * Ordering comes from `planRank`, the same ascending order billing uses to tell
+ * an upgrade from a downgrade, so there is one plan order in the codebase and
+ * not two. The tier is *derived* from FEATURE_GATES and never hard-coded:
+ * widening a gate moves this link down with it, so a re-gated feature cannot go
+ * on pointing refused buyers at a tier they no longer need.
+ *
+ * Falls back to `/pricing` for an unknown or empty gate, or one whose cheapest
+ * plan is not self-serve. That is also where `/upgrade/:plan` lands a plan with
+ * no Payment Link configured, which is `scale` today — so shipping this ahead of
+ * `STRIPE_PAYMENT_LINK_SCALE` changes nothing for a buyer, and starts working
+ * the moment that value is set.
+ */
+function upgradeUrlForFeature(feature: string): string {
+  const cheapest = [...(FEATURE_GATES[feature] ?? [])].sort((a, b) => planRank(a) - planRank(b))[0];
+  if (!cheapest || !isUpgradePlan(cheapest)) return 'https://og-engine.com/pricing';
+  return `https://og-engine.com/upgrade/${cheapest}`;
 }
 
 /**
@@ -127,27 +160,68 @@ export function optionalAuthMiddleware() {
 }
 
 /**
+ * The single 402 `plan_required` body.
+ *
+ * Shared by `planGate` and by the in-handler check on the `custom:` branch of
+ * /render (ATY-252), so a caller refused by either one sees byte-identical
+ * JSON. Do not inline a second copy of this literal — the two refusal sites
+ * drifting apart is exactly how a documented error contract rots.
+ *
+ * Writing the refusal to `plan_gate_rejections` is the point, not a
+ * nice-to-have: a 402 here is a caller who built something the gated tier
+ * sells, which is the only Scale-demand signal the funnel has. The write is
+ * best-effort — a logging failure must never turn a 402 into a 500 — and
+ * deliberately *not* behind ANALYTICS_ENABLED, which governs docs page-view
+ * tracking (visitor hashes) and not PII-free billing signal.
+ *
+ * `details.upgradeUrl` is per-feature, not a fixed pricing link — see
+ * {@link upgradeUrlForFeature}. Everything else in this body, including the 402
+ * status and the `details` keys, is a published contract (errors.mdx); change
+ * the destination, not the shape.
+ */
+export function planRequiredResponse(c: Context, plan: Plan | string, feature: string): Response {
+  try {
+    recordPlanGateRejection({
+      feature,
+      plan,
+      method: c.req.method,
+      // The *registered* path, so `DELETE /templates/:id` never stores the id.
+      endpoint: c.req.routePath ?? c.req.path,
+    });
+  } catch {
+    // ignore — the refusal itself is what the caller is owed
+  }
+
+  return c.json(
+    {
+      error: 'plan_required',
+      message: `This feature requires a higher plan. Your plan: ${plan}.`,
+      details: {
+        feature,
+        currentPlan: plan,
+        requiredPlans: FEATURE_GATES[feature],
+        upgradeUrl: upgradeUrlForFeature(feature),
+      },
+      docs: 'https://og-engine.com/api-reference/errors#plan_required',
+    },
+    402,
+  );
+}
+
+/**
  * Plan gate middleware — returns 402 if the user's plan doesn't include a feature.
  * Per DECISIONS.md Decision 8: use 402 Payment Required.
+ *
+ * Must be registered *after* `authMiddleware()` on the same handler. It reads
+ * the plan from `c.get('user')` and no-ops when that is unset, so a path-level
+ * `app.use()` registration in front of per-route auth silently gates nothing —
+ * that was ATY-252.
  */
 export function planGate(feature: string) {
   return async (c: Context, next: Next) => {
     const user = c.get('user' as never) as UserRecord | undefined;
     if (user && !canAccessFeature(user.plan as Plan, feature)) {
-      return c.json(
-        {
-          error: 'plan_required',
-          message: `This feature requires a higher plan. Your plan: ${user.plan}.`,
-          details: {
-            feature,
-            currentPlan: user.plan,
-            requiredPlans: FEATURE_GATES[feature],
-            upgradeUrl: 'https://og-engine.com/pricing',
-          },
-          docs: 'https://og-engine.com/api-reference/errors#plan_required',
-        },
-        402,
-      );
+      return planRequiredResponse(c, user.plan, feature);
     }
     await next();
   };

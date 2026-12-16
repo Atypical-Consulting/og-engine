@@ -18,6 +18,15 @@ export const PAID_PLANS = ['starter', 'pro', 'scale'] as const;
 
 export type PaidPlan = (typeof PAID_PLANS)[number];
 
+/**
+ * Whether a tier is one we actually sell — the narrowing a caller needs before
+ * it can reach `PAID_PLAN_SPECS`, which is keyed by `PaidPlan` and carries no
+ * entry for `free`.
+ */
+export function isPaidPlan(plan: Plan): plan is PaidPlan {
+  return (PAID_PLANS as readonly Plan[]).includes(plan);
+}
+
 /** Every tier in ascending order of entitlement; `free` is the floor. */
 const PLAN_ORDER: readonly Plan[] = ['free', ...PAID_PLANS];
 

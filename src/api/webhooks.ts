@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import Stripe from 'stripe';
-import { getPlanFromPriceId, planRank } from '../billing/prices';
+import { getPlanFromPriceId, isPaidPlan, planRank } from '../billing/prices';
 import {
   applySubscriptionTransition,
   claimStripeEvent,
@@ -11,11 +11,13 @@ import {
   findUserById,
   findUserByStripeSubscription,
   listApiKeysByUserId,
+  type OrphanedStripeEventReason,
+  recordOrphanedStripeEvent,
   releaseStripeEvent,
   resetUsage,
   updateStripeInfo,
 } from '../db';
-import { sendDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
+import { sendDowngradeEmail, sendTierDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
 import { normalizeEmail } from '../utils/email';
 
 export const webhooksRoute = new Hono();
@@ -48,6 +50,39 @@ function dropped(event: Stripe.Event, reason: string, detail: Record<string, unk
     `[webhooks] dropped ${event.type} (${event.id}): ${reason}`,
     Object.keys(detail).length > 0 ? detail : '',
   );
+}
+
+/**
+ * Record an event that cost the customer money and provisioned nothing, so it
+ * survives the log retention window.
+ *
+ * A log line is a notification, not a recovery path: Fly's retention is shorter
+ * than the lag between "card charged" and "customer notices they have no key",
+ * so by the time anyone looks, the only evidence is gone. The row carries the
+ * ids needed to replay provisioning against Stripe and deliberately carries no
+ * email.
+ *
+ * Writing is best-effort on purpose. This is called from branches that are
+ * already failing, and a SQLite error here must not convert a logged drop into
+ * an unhandled 500 — the log line is still emitted by the caller either way.
+ */
+function orphan(
+  event: Stripe.Event,
+  reason: OrphanedStripeEventReason,
+  ids: { customerId?: string | null; subscriptionId?: string | null; priceId?: string | null } = {},
+): void {
+  try {
+    recordOrphanedStripeEvent({
+      eventId: event.id,
+      eventType: event.type,
+      reason,
+      customerId: ids.customerId ?? null,
+      subscriptionId: ids.subscriptionId ?? null,
+      priceId: ids.priceId ?? null,
+    });
+  } catch (err) {
+    console.error(`[webhooks] could not persist orphaned ${event.type} (${event.id}) as "${reason}":`, err);
+  }
 }
 
 /**
@@ -151,6 +186,13 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
             `account=${referencedUser ? 'present' : 'absent'} email=${stripeEmail ? 'present' : 'absent'} ` +
             `subscription=${subscriptionId ? 'present' : 'absent'}. No account was created.`,
         );
+        // Which field was missing decides how it is recovered: no subscription
+        // means there is nothing to entitle, whereas a subscription with no
+        // identity can be replayed once the buyer is matched in Stripe.
+        orphan(event, subscriptionId ? 'missing_email' : 'missing_subscription', {
+          customerId,
+          subscriptionId,
+        });
         break;
       }
 
@@ -161,9 +203,13 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
         // Money has already changed hands here. The route releases the event
         // claim and answers non-2xx, so Stripe will retry — but who we failed to
         // provision is only recoverable from this log.
+        // Identify the buyer by id, never by email. These lines land in Fly's
+        // log stream, which is not a place customer addresses belong; the
+        // account id and the Stripe customer id resolve to the same person for
+        // anyone who is allowed to look.
         console.error(
           `[webhooks] ${event.type} (${event.id}): could not retrieve ${subscriptionId} for ` +
-            `${referencedUser?.email ?? stripeEmail ?? '<unknown account>'} — ` +
+            `${referencedUser ? `account ${referencedUser.id}` : `customer ${customerId ?? '<none>'}`} — ` +
             `provisioning deferred to Stripe's retry.`,
           err,
         );
@@ -179,6 +225,10 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
             `Check STRIPE_PRICE_STARTER / STRIPE_PRICE_PRO / STRIPE_PRICE_SCALE against Stripe ` +
             `(GET /admin/stripe-price-check).`,
         );
+        // Answering non-2xx means Stripe retries, so this is not lost yet — but
+        // every retry hits the same unmapped id and Stripe eventually stops. The
+        // row is what outlives both the retries and the log.
+        orphan(event, 'unknown_price_id', { customerId, subscriptionId, priceId: priceId ?? null });
         throw new UnprocessableEvent('Price id is not mapped to a plan.');
       }
 
@@ -186,11 +236,23 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       if (!user && stripeEmail) {
         user = findUserByEmail(stripeEmail) ?? createUser(stripeEmail, plan);
       }
-      if (!user) break;
+      if (!user) {
+        // Not reachable today: the guard above guarantees an account reference
+        // or an email, and createUser() always returns a row. It is instrumented
+        // anyway because the cost is one log line and the failure it would
+        // represent — a charged card falling out of the only provisioning path
+        // we have — is the exact shape this whole handler exists to make visible.
+        console.error(
+          `[webhooks] ${event.type} (${event.id}): resolved no account to provision for ` +
+            `customer ${customerId ?? '<none>'} on subscription ${subscriptionId}. No account was created.`,
+        );
+        orphan(event, 'unresolved_account', { customerId, subscriptionId, priceId: priceId ?? null });
+        break;
+      }
 
       updateStripeInfo(user.id, customerId, subscriptionId);
       if (!applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
-        stale(event, { email: user.email, plan, subscriptionId });
+        stale(event, { userId: user.id, plan, subscriptionId });
       }
 
       // Look the key up against the resolved account, not against the email
@@ -229,6 +291,7 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
             `Check STRIPE_PRICE_STARTER / STRIPE_PRICE_PRO / STRIPE_PRICE_SCALE against Stripe ` +
             `(GET /admin/stripe-price-check).`,
         );
+        orphan(event, 'unknown_price_id', { subscriptionId: subId, priceId });
         throw new UnprocessableEvent('Price id is not mapped to a plan.');
       }
 
@@ -255,16 +318,41 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
 
       // Only congratulate an actual upgrade. A mid-period downgrade (Pro →
       // Starter) also arrives as customer.subscription.updated, and telling that
-      // customer "Plan upgraded!" is simply false. There is no downgrade-
-      // confirmation copy yet, so log the change and send nothing rather than
-      // send the wrong thing.
+      // customer "Plan upgraded!" is simply false — nor is the cancellation
+      // email reusable, since this subscriber is still paying us.
       if (planRank(plan) > planRank(previousPlan)) {
         defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
       } else if (planRank(plan) < planRank(previousPlan)) {
-        console.info(
-          `[webhooks] ${event.type} (${event.id}): downgraded ${user.id} ${previousPlan} -> ${plan}; ` +
-            `no email sent (no downgrade copy)`,
-        );
+        // A step-down to a cheaper paid tier. Its whole message is the deferral:
+        // "your current quota is not cut today". That is only true on the path
+        // where the ceiling was actually held, so check the stored limit rather
+        // than assume it — at a renewal boundary where invoice.paid has already
+        // opened the new period, deferredCallsLimit applies the drop at once
+        // (the period is billed at the new price) and this email would be false.
+        // On that path the email has nothing useful to say either: the quota did
+        // change immediately and the renewal has already happened. So: log it,
+        // send nothing. ATY-332 §7, option 1.
+        const after = findUserById(user.id);
+        const deferred = after !== null && after.calls_limit === user.calls_limit;
+
+        // `plan` comes from a Price id and `previousPlan` outranks it, so both
+        // are paid here; the guards are what let the types say so.
+        if (!deferred) {
+          console.info(
+            `[webhooks] ${event.type} (${event.id}): stepped ${user.id} down ${previousPlan} -> ${plan} ` +
+              `into a period already billed at the new price — quota applied immediately, no email sent`,
+          );
+        } else if (isPaidPlan(plan) && isPaidPlan(previousPlan)) {
+          defer(
+            sendTierDowngradeEmail(user.email, plan, previousPlan, user.calls_used, user.calls_limit),
+            'sendTierDowngradeEmail',
+          );
+        } else {
+          console.error(
+            `[webhooks] ${event.type} (${event.id}): stepped ${user.id} down ${previousPlan} -> ${plan}, ` +
+              `which is not a paid-to-paid switch — no email sent. A Price id mapped to "${plan}" should be impossible.`,
+          );
+        }
       }
       break;
     }
@@ -310,7 +398,12 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       // One reset per invoice, enforced by the event ledger above: replaying
       // the same invoice.paid would otherwise hand out a second quota period
       // after the customer had already spent the first one.
-      resetUsage(user.id);
+      //
+      // The timestamp is the renewal boundary. resetUsage also re-derives
+      // calls_limit from the live plan, which is where a deferred downgrade
+      // lands (ATY-337), and records this invoice so a plan switch delivered
+      // after it is not deferred into a period that is already billed.
+      resetUsage(user.id, eventCreated);
       break;
     }
   }
