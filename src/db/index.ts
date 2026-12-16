@@ -589,6 +589,29 @@ export function findUserByStripeSubscription(subscriptionId: string): UserRecord
 }
 
 /**
+ * The account a Stripe customer id belongs to.
+ *
+ * Needed by the refund branch and nothing else: `charge.refunded` carries a
+ * customer but, since API v2025-x, no `invoice` — so the subscription id the
+ * rest of this module joins on is not reachable from the event at all. The
+ * customer id is the only link back to an account that does not cost a second
+ * Stripe round-trip.
+ *
+ * A customer with two active accounts cannot happen through the normal path
+ * (`updateStripeInfo` writes the id onto exactly one row), but if it ever did,
+ * `LIMIT 1` would silently pick one. Deliberately ordered so the pick is at
+ * least stable and the caller's log names the id that was matched.
+ */
+export function findUserByStripeCustomer(customerId: string): UserRecord | null {
+  const d = getDb();
+  return (
+    (d
+      .prepare('SELECT * FROM users WHERE stripe_customer_id = ? AND active = 1 ORDER BY created_at ASC LIMIT 1')
+      .get(customerId) as UserRecord) ?? null
+  );
+}
+
+/**
  * Charges `renders` against the user's monthly quota.
  *
  * The meter is per *render*, not per request — that is what pricing.mdx sells
@@ -670,8 +693,16 @@ export interface StripeEventRecord {
 /**
  * Terminal statuses. Once a subscription reaches one, a non-terminal event that
  * is not strictly newer must not resurrect the paid plan.
+ *
+ * The test is "does this status entitle the customer to the paid tier", not
+ * "is this subscription over": `unpaid` and `paused` both end entitlement while
+ * leaving the subscription recoverable, and a same-second `active` event must
+ * not win against either. `refunded` is ours, not Stripe's — no subscription
+ * status corresponds to a refunded charge, and the one place that writes it
+ * says so (ATY-23). Losing a paid plan we should have kept is recoverable by
+ * the next event Stripe sends; handing out a paid plan for free is not.
  */
-const TERMINAL_SUBSCRIPTION_STATUSES = new Set(['canceled']);
+const TERMINAL_SUBSCRIPTION_STATUSES = new Set(['canceled', 'unpaid', 'paused', 'refunded']);
 
 /**
  * Claim a Stripe event id before provisioning anything.

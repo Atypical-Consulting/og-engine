@@ -20,6 +20,7 @@ import {
 const stripeMocks = vi.hoisted(() => ({
   constructEventAsync: vi.fn(),
   retrieve: vi.fn(),
+  invoiceRetrieve: vi.fn(),
 }));
 
 // The price id the mocked Stripe API reports for a retrieved subscription.
@@ -33,6 +34,7 @@ vi.mock('stripe', () => {
       return {
         webhooks: { constructEventAsync: stripeMocks.constructEventAsync },
         subscriptions: { retrieve: stripeMocks.retrieve },
+        invoices: { retrieve: stripeMocks.invoiceRetrieve },
       };
     }),
   };
@@ -50,6 +52,7 @@ beforeEach(() => {
   stripeMocks.constructEventAsync.mockReset();
   stripeMocks.constructEventAsync.mockImplementation(async (body: string) => JSON.parse(body));
   stripeMocks.retrieve.mockReset();
+  stripeMocks.invoiceRetrieve.mockReset();
   stripeSubscription.priceId = 'price_pro_monthly';
   // Read at call time so a test can select the tier under test.
   stripeMocks.retrieve.mockImplementation(async () => ({
@@ -446,19 +449,24 @@ describe('POST /webhooks/stripe', () => {
   // the missing branch was invisible. Stripe reads the 2xx as delivered and
   // never retries, which is why the log line is the whole recovery path.
   describe('an event type with no handler is logged, not silently accepted', () => {
-    it('names the type and the event id for invoice.payment_failed', async () => {
+    // Deliberately types this endpoint still has no opinion on. The four that
+    // motivated the arm — invoice.payment_failed, charge.refunded,
+    // credit_note.created, customer.subscription.paused — are handled now, and
+    // asserting the "no handler" line against a handled type would make this
+    // test pass for the wrong reason the day someone deleted that handler.
+    it('names the type and the event id', async () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
       const app = await importWebhooksRoute();
       const res = await postWebhook(app, {
-        id: 'evt_unhandled_payment_failed',
-        type: 'invoice.payment_failed',
-        data: { object: { parent: { subscription_details: { subscription: 'sub_declined' } } } },
+        id: 'evt_unhandled_trial',
+        type: 'customer.subscription.trial_will_end',
+        data: { object: { id: 'sub_trialing' } },
       });
 
       expect(res.status).toBe(200);
       expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining('no handler for invoice.payment_failed (evt_unhandled_payment_failed)'),
+        expect.stringContaining('no handler for customer.subscription.trial_will_end (evt_unhandled_trial)'),
       );
       warnSpy.mockRestore();
     });
@@ -468,14 +476,14 @@ describe('POST /webhooks/stripe', () => {
 
       const app = await importWebhooksRoute();
       const res = await postWebhook(app, {
-        id: 'evt_unhandled_refund',
-        type: 'charge.refunded',
-        data: { object: { id: 'ch_refunded' } },
+        id: 'evt_unhandled_dispute',
+        type: 'charge.dispute.created',
+        data: { object: { id: 'dp_1' } },
       });
 
       expect(res.status).toBe(200);
       expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining('no handler for charge.refunded (evt_unhandled_refund)'),
+        expect.stringContaining('no handler for charge.dispute.created (evt_unhandled_dispute)'),
       );
       warnSpy.mockRestore();
     });
@@ -1198,6 +1206,446 @@ describe('POST /webhooks/stripe — a dropped paid event is persisted, not only 
     expect(res.status).toBe(200);
     expect(findUserByEmail('happy@example.com')!.plan).toBe('pro');
     expect(countOrphanedStripeEvents()).toBe(0);
+  });
+});
+
+/**
+ * The dunning, refund and pause branches (ATY-23).
+ *
+ * Before these arms existed every event below fell out of the switch and
+ * answered `200 ok`, so a customer whose renewal was declined kept full paid
+ * entitlement until Stripe's own dunning eventually cancelled the subscription —
+ * weeks, by default — and a refunded customer kept it indefinitely.
+ *
+ * The policy these tests encode was ruled by the Growth Lead on ATY-23. The
+ * load-bearing assertion in each case is the `plan` column, because that is what
+ * the quota middleware reads.
+ */
+describe('POST /webhooks/stripe — payment failure, refund and pause', () => {
+  // Stripe sends unix seconds. Fixed, increasing values keep the ordering
+  // watermark in applySubscriptionTransition deterministic across the sequences
+  // below, where two events land on the same user.
+  const T0 = 1_780_000_000;
+
+  describe('invoice.payment_failed — the dunning window', () => {
+    it('keeps the paid tier while Stripe is still retrying, then recovers on payment', async () => {
+      const user = createUser('declined@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_declined', 'sub_declined');
+      const { findUserById, getDb } = await import('../../src/db');
+      getDb().prepare('UPDATE users SET calls_used = 7000 WHERE id = ?').run(user.id);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const declined = await postWebhook(app, {
+        id: 'evt_declined_retrying',
+        type: 'invoice.payment_failed',
+        created: T0,
+        data: {
+          object: {
+            id: 'in_declined',
+            next_payment_attempt: T0 + 86_400,
+            parent: { subscription_details: { subscription: 'sub_declined' } },
+          },
+        },
+      });
+
+      // A card that merely expired recovers on Stripe's own retry a meaningful
+      // share of the time. Dropping entitlement on the first decline churns
+      // those customers for nothing.
+      expect(declined.status).toBe(200);
+      expect(findUserById(user.id)!.plan).toBe('pro');
+      expect(findUserById(user.id)!.calls_limit).toBe(PLAN_LIMITS.pro);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('entitlement kept on "pro"'));
+
+      // The retry succeeds: the customer is back, and invoice.paid gives them
+      // the fresh quota period they have now paid for.
+      const recovered = await postWebhook(app, {
+        id: 'evt_declined_recovered',
+        type: 'invoice.paid',
+        created: T0 + 86_400,
+        data: { object: { parent: { subscription_details: { subscription: 'sub_declined' } } } },
+      });
+
+      expect(recovered.status).toBe(200);
+      const after = findUserById(user.id)!;
+      expect(after.plan).toBe('pro');
+      expect(after.calls_used).toBe(0);
+      warnSpy.mockRestore();
+    });
+
+    it('drops to free once Stripe has exhausted its retries, and stays there when the subscription is cancelled', async () => {
+      const user = createUser('exhausted@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_exhausted', 'sub_exhausted');
+      const { findUserById } = await import('../../src/db');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const exhausted = await postWebhook(app, {
+        id: 'evt_dunning_exhausted',
+        type: 'invoice.payment_failed',
+        created: T0,
+        data: {
+          object: {
+            id: 'in_exhausted',
+            next_payment_attempt: null,
+            parent: { subscription_details: { subscription: 'sub_exhausted' } },
+          },
+        },
+      });
+
+      // next_payment_attempt === null is the exact point at which the money is
+      // definitively not coming. Everything past it is paid volume served free.
+      expect(exhausted.status).toBe(200);
+      const dropped = findUserById(user.id)!;
+      expect(dropped.plan).toBe('free');
+      expect(dropped.calls_limit).toBe(PLAN_LIMITS.free);
+      expect(dropped.stripe_subscription_status).toBe('unpaid');
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('exhausted its retries'));
+
+      // Stripe's own dunning finishes the job some days later. Entitlement must
+      // converge, not bounce.
+      const cancelled = await postWebhook(app, {
+        id: 'evt_dunning_cancelled',
+        type: 'customer.subscription.deleted',
+        created: T0 + 604_800,
+        data: { object: { id: 'sub_exhausted' } },
+      });
+
+      expect(cancelled.status).toBe(200);
+      expect(findUserById(user.id)!.plan).toBe('free');
+      expect(findUserById(user.id)!.stripe_subscription_status).toBe('canceled');
+      warnSpy.mockRestore();
+    });
+
+    it('does not resurrect the paid plan if a stale decline arrives after the cancellation', async () => {
+      const user = createUser('outoforder@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_ooo', 'sub_ooo');
+      const { findUserById } = await import('../../src/db');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      await postWebhook(app, {
+        id: 'evt_ooo_cancel',
+        type: 'customer.subscription.deleted',
+        created: T0 + 1000,
+        data: { object: { id: 'sub_ooo' } },
+      });
+      // Delivered late, created earlier, and carrying a retry date — the one
+      // ordering that could have put a cancelled customer back on "pro".
+      const late = await postWebhook(app, {
+        id: 'evt_ooo_declined',
+        type: 'invoice.payment_failed',
+        created: T0,
+        data: {
+          object: {
+            id: 'in_ooo',
+            next_payment_attempt: T0 + 86_400,
+            parent: { subscription_details: { subscription: 'sub_ooo' } },
+          },
+        },
+      });
+
+      expect(late.status).toBe(200);
+      expect(findUserById(user.id)!.plan).toBe('free');
+      warnSpy.mockRestore();
+    });
+
+    it('does not resurrect the paid plan from a same-second subscription update', async () => {
+      const user = createUser('sametick@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_sametick', 'sub_sametick');
+      const { findUserById } = await import('../../src/db');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      await postWebhook(app, {
+        id: 'evt_sametick_failed',
+        type: 'invoice.payment_failed',
+        created: T0,
+        data: {
+          object: { next_payment_attempt: null, parent: { subscription_details: { subscription: 'sub_sametick' } } },
+        },
+      });
+      // Stamped the same second, so the ordering watermark cannot separate them.
+      // "unpaid" has to win the tie: losing a paid plan we should have kept is
+      // recoverable from the next event Stripe sends, handing out paid volume
+      // for free is not.
+      const sameTick = await postWebhook(app, {
+        id: 'evt_sametick_active',
+        type: 'customer.subscription.updated',
+        created: T0,
+        data: {
+          object: {
+            id: 'sub_sametick',
+            status: 'active',
+            items: { data: [{ price: { id: 'price_pro_monthly' } }] },
+          },
+        },
+      });
+
+      expect(sameTick.status).toBe(200);
+      expect(findUserById(user.id)!.plan).toBe('free');
+      warnSpy.mockRestore();
+    });
+
+    it('logs and answers 200 when no account is linked to the declined subscription', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_declined_orphan',
+        type: 'invoice.payment_failed',
+        created: T0,
+        data: {
+          object: { next_payment_attempt: null, parent: { subscription_details: { subscription: 'sub_nobody' } } },
+        },
+      });
+
+      expect(res.status).toBe(200);
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining('evt_declined_orphan'),
+        expect.objectContaining({ subId: 'sub_nobody' }),
+      );
+      errSpy.mockRestore();
+    });
+  });
+
+  describe('charge.refunded — entitlement goes with the money', () => {
+    it('drops a fully refunded customer to free immediately', async () => {
+      const user = createUser('refunded@example.com', 'scale');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_refunded', 'sub_refunded');
+      const { findUserById } = await import('../../src/db');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_refund_full',
+        type: 'charge.refunded',
+        created: T0,
+        data: { object: { id: 'ch_full', customer: 'cus_refunded', amount: 9900, amount_refunded: 9900 } },
+      });
+
+      expect(res.status).toBe(200);
+      const after = findUserById(user.id)!;
+      expect(after.plan).toBe('free');
+      expect(after.calls_limit).toBe(PLAN_LIMITS.free);
+      expect(after.stripe_subscription_status).toBe('refunded');
+      warnSpy.mockRestore();
+    });
+
+    it('leaves entitlement alone on a partial refund', async () => {
+      const user = createUser('partial@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_partial', 'sub_partial');
+      const { findUserById } = await import('../../src/db');
+      const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_refund_partial',
+        type: 'charge.refunded',
+        created: T0,
+        data: { object: { id: 'ch_partial', customer: 'cus_partial', amount: 3900, amount_refunded: 300 } },
+      });
+
+      // A proration credit is an adjustment, not a withdrawal. Revoking a paying
+      // customer's access over €3 would be worse than the bug this arm fixes.
+      expect(res.status).toBe(200);
+      expect(findUserById(user.id)!.plan).toBe('pro');
+      expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('partial refund'));
+      infoSpy.mockRestore();
+    });
+
+    it('logs and answers 200 when the refunded charge belongs to no local account', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_refund_orphan',
+        type: 'charge.refunded',
+        created: T0,
+        data: { object: { id: 'ch_orphan', customer: 'cus_nobody', amount: 1000, amount_refunded: 1000 } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining('evt_refund_orphan'),
+        expect.objectContaining({ customerId: 'cus_nobody' }),
+      );
+      errSpy.mockRestore();
+    });
+  });
+
+  describe('credit_note.created — the other half of a refund', () => {
+    it('drops to free when the credit note covers the whole invoice', async () => {
+      const user = createUser('credited@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_credited', 'sub_credited');
+      stripeMocks.invoiceRetrieve.mockResolvedValue({ id: 'in_credited', total: 3900 });
+      const { findUserById } = await import('../../src/db');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_credit_full',
+        type: 'credit_note.created',
+        created: T0,
+        data: { object: { id: 'cn_full', customer: 'cus_credited', invoice: 'in_credited', total: 3900 } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(stripeMocks.invoiceRetrieve).toHaveBeenCalledWith('in_credited');
+      expect(findUserById(user.id)!.plan).toBe('free');
+      warnSpy.mockRestore();
+    });
+
+    it('leaves entitlement alone when the credit note covers only part of the invoice', async () => {
+      const user = createUser('partialcredit@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_partialcredit', 'sub_partialcredit');
+      stripeMocks.invoiceRetrieve.mockResolvedValue({ id: 'in_partialcredit', total: 3900 });
+      const { findUserById } = await import('../../src/db');
+      const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_credit_partial',
+        type: 'credit_note.created',
+        created: T0,
+        data: { object: { id: 'cn_partial', customer: 'cus_partialcredit', invoice: 'in_partialcredit', total: 500 } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(findUserById(user.id)!.plan).toBe('pro');
+      expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('partial credit'));
+      infoSpy.mockRestore();
+    });
+
+    it('fails the delivery rather than guessing when the invoice cannot be retrieved', async () => {
+      const user = createUser('creditfail@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_creditfail', 'sub_creditfail');
+      stripeMocks.invoiceRetrieve.mockRejectedValue(new Error('stripe unavailable'));
+      const { findStripeEvent, findUserById } = await import('../../src/db');
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_credit_unreachable',
+        type: 'credit_note.created',
+        created: T0,
+        data: { object: { id: 'cn_unreachable', customer: 'cus_creditfail', invoice: 'in_unreachable', total: 3900 } },
+      });
+
+      // Non-2xx so Stripe retries, and the claim is released so the retry is
+      // processed rather than swallowed as a duplicate. Entitlement is left
+      // alone meanwhile: the safe direction of a transport error is to keep
+      // serving someone who may still be paying.
+      expect(res.status).toBe(500);
+      expect(findStripeEvent('evt_credit_unreachable')).toBeNull();
+      expect(findUserById(user.id)!.plan).toBe('pro');
+      errSpy.mockRestore();
+    });
+  });
+
+  describe('customer.subscription.paused / resumed', () => {
+    it('drops to free for the pause and restores the tier on resume', async () => {
+      const user = createUser('paused@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_paused', 'sub_paused');
+      const { findUserById } = await import('../../src/db');
+      const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const paused = await postWebhook(app, {
+        id: 'evt_paused',
+        type: 'customer.subscription.paused',
+        created: T0,
+        data: { object: { id: 'sub_paused', status: 'paused' } },
+      });
+
+      expect(paused.status).toBe(200);
+      expect(findUserById(user.id)!.plan).toBe('free');
+      expect(findUserById(user.id)!.stripe_subscription_status).toBe('paused');
+
+      // The plan to restore is derived from the price id the resume event
+      // carries, not from a remembered value that could have gone stale while
+      // the pause lasted.
+      const resumed = await postWebhook(app, {
+        id: 'evt_resumed',
+        type: 'customer.subscription.resumed',
+        created: T0 + 2_592_000,
+        data: {
+          object: {
+            id: 'sub_paused',
+            status: 'active',
+            items: { data: [{ price: { id: 'price_pro_monthly' } }] },
+          },
+        },
+      });
+
+      expect(resumed.status).toBe(200);
+      const after = findUserById(user.id)!;
+      expect(after.plan).toBe('pro');
+      expect(after.calls_limit).toBe(PLAN_LIMITS.pro);
+      expect(after.stripe_subscription_status).toBe('active');
+      infoSpy.mockRestore();
+    });
+
+    it('fails the delivery when a resumed subscription carries an unmapped price id', async () => {
+      const user = createUser('resumedrift@example.com', 'free');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_resumedrift', 'sub_resumedrift');
+      const { findOrphanedStripeEvent, findUserById } = await import('../../src/db');
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_resume_drift',
+        type: 'customer.subscription.resumed',
+        created: T0,
+        data: {
+          object: {
+            id: 'sub_resumedrift',
+            status: 'active',
+            items: { data: [{ price: { id: 'price_renamed_in_stripe' } }] },
+          },
+        },
+      });
+
+      // A drifted price id here means a customer who has resumed paying is stuck
+      // on free. That is retryable and worth retrying, so it is a 500 and a row,
+      // not a silent 200.
+      expect(res.status).toBe(500);
+      expect(findUserById(user.id)!.plan).toBe('free');
+      expect(findOrphanedStripeEvent('evt_resume_drift')?.price_id).toBe('price_renamed_in_stripe');
+      errSpy.mockRestore();
+    });
+  });
+
+  it('converges when Stripe re-delivers a refund it has already applied', async () => {
+    const user = createUser('replayrefund@example.com', 'pro');
+    createApiKey(user.id);
+    updateStripeInfo(user.id, 'cus_replayrefund', 'sub_replayrefund');
+    const { findUserById } = await import('../../src/db');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const app = await importWebhooksRoute();
+    const refund = {
+      id: 'evt_refund_replay',
+      type: 'charge.refunded',
+      created: T0,
+      data: { object: { id: 'ch_replay', customer: 'cus_replayrefund', amount: 3900, amount_refunded: 3900 } },
+    };
+
+    expect((await postWebhook(app, refund)).status).toBe(200);
+    expect((await postWebhook(app, refund)).status).toBe(200);
+    expect(findUserById(user.id)!.plan).toBe('free');
+    warnSpy.mockRestore();
   });
 });
 
