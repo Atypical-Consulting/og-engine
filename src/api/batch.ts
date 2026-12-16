@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { RenderGateTimeoutError } from '../engine/render-gate';
 import { type RenderResult, renderCard } from '../engine/renderer';
 import { setRenderAudit } from '../middleware/render-audit';
 import { renderSchema } from '../schemas/request';
@@ -131,9 +132,12 @@ batchRoute.post('/render/batch', async (c) => {
       return;
     }
     // Stable slug — the raw renderer message is human text, not a code.
+    // A gate timeout is capacity, not a bad item: the caller must be able to
+    // tell "retry this one" from "this one will never render" without parsing
+    // prose. See src/engine/render-gate.ts.
     errors.push({
       index: dispatched[i].index,
-      error: 'render_failed',
+      error: outcome.reason instanceof RenderGateTimeoutError ? 'service_overloaded' : 'render_failed',
       message: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
     });
   });
@@ -176,7 +180,18 @@ batchRoute.post('/render/batch', async (c) => {
     format: deliveredFormats.size === 1 ? [...deliveredFormats][0] : 'mixed',
   });
 
-  return new Response(new Uint8Array(zipBuffer), {
+  // A *view* of the ZIP, not a copy of it. This used to be
+  // `new Uint8Array(zipBuffer)`, which copies the whole payload: a third full
+  // copy, on top of the 50 retained PNGs and the concatenation `buildZip`
+  // already makes. On a 50-item Story batch that copy is ~40 MB on a 512 MB
+  // machine, and it bought nothing. The cast is safe because `Buffer.concat`
+  // always allocates a plain ArrayBuffer, never a SharedArrayBuffer; it exists
+  // only because `Buffer`'s `ArrayBufferLike` does not narrow to `BodyInit`.
+  // This is not the ZIP-streaming work (still open, ATY-260) — it is deleting a
+  // copy that never had a purpose.
+  const body = new Uint8Array(zipBuffer.buffer as ArrayBuffer, zipBuffer.byteOffset, zipBuffer.byteLength);
+
+  return new Response(body, {
     status: 200,
     headers: {
       'Content-Type': 'application/zip',

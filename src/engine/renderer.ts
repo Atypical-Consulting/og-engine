@@ -5,6 +5,7 @@ import { fontFamilyStack } from './font-catalog';
 import { getFontByName } from './fonts';
 import { FORMATS, type FormatKey } from './formats';
 import { buildPdf } from './pdf';
+import { renderCost, renderGate } from './render-gate';
 import { getTemplate } from './templates';
 
 export interface RenderOptions {
@@ -51,7 +52,29 @@ export interface RenderResult {
   phases?: RenderPhases;
 }
 
+/**
+ * Render one card.
+ *
+ * Every render in the service funnels through here — `/render`,
+ * `/render/batch`, `/render/from-url`, `/triggers/*` and the dashboard preview
+ * — which is why the concurrency gate lives on this function and not on a
+ * route. `fly.toml`'s `[http_service.concurrency]` counts requests and cannot
+ * see the 50 renders inside one batch request; this can. See
+ * `src/engine/render-gate.ts` for the budget and its derivation.
+ */
 export async function renderCard(options: RenderOptions): Promise<RenderResult> {
+  const slot = renderGate.acquire(renderCost(options.format));
+  // Synchronous when uncontended — the `await` only happens for a render that
+  // actually had to queue, so an idle machine pays nothing for the gate.
+  const release = typeof slot === 'function' ? slot : await slot;
+  try {
+    return await renderCardUnguarded(options);
+  } finally {
+    release();
+  }
+}
+
+async function renderCardUnguarded(options: RenderOptions): Promise<RenderResult> {
   const {
     title,
     description,
