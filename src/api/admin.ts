@@ -11,6 +11,7 @@ import {
   listErrors,
   listOrphanedStripeEvents,
   logError,
+  purgeExpiredCheckoutClaims,
   purgeExpiredMagicLinks,
   purgeExpiredSessions,
   resetFreeQuotas,
@@ -54,11 +55,16 @@ adminRoute.post('/admin/reset-free-quotas', async (c) => {
   const reset = resetFreeQuotas();
   const sessionsPurged = purgeExpiredSessions();
   const magicLinksPurged = purgeExpiredMagicLinks();
+  // Checkout claims are the same kind of row as a magic link — a short-lived,
+  // single-use credential — so they are swept by the same job (ATY-562). An
+  // unswept table would hold spent token hashes indefinitely for no purpose.
+  const checkoutClaimsPurged = purgeExpiredCheckoutClaims();
 
   return c.json({
     reset,
     sessionsPurged,
     magicLinksPurged,
+    checkoutClaimsPurged,
     timestamp: new Date().toISOString(),
   });
 });

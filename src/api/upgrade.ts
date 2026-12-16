@@ -20,6 +20,7 @@ import {
   resolvePaymentLink,
   type UpgradePlan,
 } from '../utils/checkout-link';
+import { mintCheckoutClaim } from './checkout-claim';
 
 export const upgradeRoute = new Hono();
 
@@ -99,7 +100,17 @@ upgradeRoute.get('/upgrade/:plan', (c) => {
   }
 
   recordClick(c, plan, 'to_stripe', user);
-  return c.redirect(buildCheckoutUrl(paymentLink, user), 302);
+
+  // Anonymous buyers only (ATY-562). A signed-in buyer already carries
+  // `users.id` into the session and has a dashboard to come back to; minting
+  // them a claim would put a second session-minting credential on the money
+  // path for no gain. `mintCheckoutClaim` returns null if anything goes wrong,
+  // and `buildCheckoutUrl` then emits the bare link exactly as before.
+  //
+  // After `recordClick` on purpose: the claim is a side effect with a cookie,
+  // and the two bounce branches above must not plant one.
+  const claimReferenceId = user ? null : mintCheckoutClaim(c);
+  return c.redirect(buildCheckoutUrl(paymentLink, user, claimReferenceId), 302);
 });
 
 /**

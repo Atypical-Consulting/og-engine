@@ -36,17 +36,61 @@ function signIn(email: string) {
   return { user, cookie: `oge_session=${token}` };
 }
 
+/**
+ * Asserts an anonymous hop landed on `link` carrying a checkout claim and
+ * nothing else (ATY-562).
+ *
+ * These assertions used to read `toBe(PRO_LINK)` — a *bare* link with no query
+ * string — because an anonymous buyer had no identity to carry. They now carry
+ * one: a claim reference, which is what lets the buyer be handed the account
+ * they paid for on return instead of waiting on an email that cannot currently
+ * be delivered. The shape is pinned rather than the value, since the claim id is
+ * random per request.
+ *
+ * `prefilled_email` must stay absent: we genuinely do not know the address yet,
+ * and guessing one would put a wrong value in front of a buyer at the till.
+ */
+function expectAnonymousCheckout(location: string | null, link: string): void {
+  const url = new URL(location ?? '');
+  expect(url.origin + url.pathname).toBe(link);
+  expect(url.searchParams.get('client_reference_id')).toMatch(/^claim_[0-9a-f-]{36}$/);
+  expect(url.searchParams.get('prefilled_email')).toBeNull();
+  expect([...url.searchParams.keys()]).toEqual(['client_reference_id']);
+}
+
 describe('GET /upgrade/:plan — anonymous', () => {
-  it('redirects to the bare Starter Payment Link with no query string', async () => {
+  it('redirects to the Starter Payment Link carrying only a checkout claim', async () => {
     const res = await app.request('/upgrade/starter');
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe(STARTER_LINK);
+    expectAnonymousCheckout(res.headers.get('Location'), STARTER_LINK);
   });
 
-  it('redirects to the bare Pro Payment Link with no query string', async () => {
+  it('redirects to the Pro Payment Link carrying only a checkout claim', async () => {
     const res = await app.request('/upgrade/pro');
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe(PRO_LINK);
+    expectAnonymousCheckout(res.headers.get('Location'), PRO_LINK);
+  });
+
+  it('plants the claim secret as an HttpOnly SameSite=Lax cookie', async () => {
+    const res = await app.request('/upgrade/pro');
+    const setCookie = res.headers.get('Set-Cookie') ?? '';
+
+    expect(setCookie).toContain('oge_claim=');
+    expect(setCookie).toContain('HttpOnly');
+    // Load-bearing, not boilerplate: the buyer returns from stripe.com by
+    // top-level navigation, which `Lax` sends the cookie on and `Strict` does not.
+    expect(setCookie).toContain('SameSite=Lax');
+    expect(setCookie).toContain('Path=/');
+  });
+
+  it('keeps the claim secret out of the redirect URL', async () => {
+    const res = await app.request('/upgrade/pro');
+    const claimToken = (res.headers.get('Set-Cookie') ?? '').match(/oge_claim=([^;]+)/)?.[1];
+
+    expect(claimToken).toBeTruthy();
+    // Only the public claim id travels to Stripe. The secret half stays in the
+    // cookie, which is what makes the id safe to sit in a Stripe dashboard.
+    expect(res.headers.get('Location')).not.toContain(claimToken as string);
   });
 
   it('ignores a stale or forged session cookie instead of failing the purchase', async () => {
@@ -54,7 +98,7 @@ describe('GET /upgrade/:plan — anonymous', () => {
       headers: { Cookie: `oge_session=${crypto.randomUUID()}` },
     });
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe(PRO_LINK);
+    expectAnonymousCheckout(res.headers.get('Location'), PRO_LINK);
   });
 });
 
@@ -70,6 +114,18 @@ describe('GET /upgrade/:plan — authenticated', () => {
     // This is the value the Stripe webhook resolves back to a users.id.
     expect(location.searchParams.get('client_reference_id')).toBe(user.id);
     expect(location.searchParams.get('prefilled_email')).toBe('buyer@example.com');
+  });
+
+  // A signed-in buyer already holds a session and has a dashboard to come back
+  // to, so a claim would be a second session-minting credential on the money
+  // path for no gain. ATY-562 mints one only for the anonymous case.
+  it('does not mint a checkout claim for a signed-in buyer', async () => {
+    const { cookie } = signIn('already-in@example.com');
+
+    const res = await app.request('/upgrade/pro', { headers: { Cookie: cookie } });
+
+    expect(res.headers.get('Set-Cookie') ?? '').not.toContain('oge_claim');
+    expect(res.headers.get('Location')).not.toContain('claim_');
   });
 
   it('percent-encodes the email rather than emitting a raw @ or +', async () => {
@@ -129,7 +185,7 @@ describe('GET /upgrade/:plan — plans we cannot sell', () => {
     process.env.STRIPE_PAYMENT_LINK_PRO = 'not-a-url';
     const res = await app.request('/upgrade/pro');
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe(PRO_LINK);
+    expectAnonymousCheckout(res.headers.get('Location'), PRO_LINK);
   });
 
   it('bounces an unknown plan to /pricing/ rather than 404 or 500', async () => {
@@ -143,6 +199,6 @@ describe('GET /upgrade/:plan — plans we cannot sell', () => {
   it('accepts the plan segment case-insensitively', async () => {
     const res = await app.request('/upgrade/Pro');
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe(PRO_LINK);
+    expectAnonymousCheckout(res.headers.get('Location'), PRO_LINK);
   });
 });

@@ -3,6 +3,7 @@ import Stripe from 'stripe';
 import { getPlanFromPriceId, isPaidPlan, planRank } from '../billing/prices';
 import {
   applySubscriptionTransition,
+  bindCheckoutClaim,
   claimStripeEvent,
   createApiKey,
   createUser,
@@ -19,6 +20,7 @@ import {
   updateStripeInfo,
 } from '../db';
 import { sendDowngradeEmail, sendTierDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
+import { parseClaimReference } from '../utils/checkout-link';
 import { normalizeEmail } from '../utils/email';
 
 export const webhooksRoute = new Hono();
@@ -187,7 +189,14 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       // (stale link, deleted account) falls through to the email join, which is
       // also the path an anonymous purchase from the pricing page takes.
       // See src/utils/checkout-link.ts for the outbound half.
-      const referencedUser = session.client_reference_id ? findUserById(session.client_reference_id) : null;
+      //
+      // `client_reference_id` now carries one of two things, and they must never
+      // be confused (ATY-562). A checkout claim is not an account id: handing it
+      // to findUserById returns null, which would silently fall through to the
+      // email join and undo the guarantee above. `parseClaimReference` is the
+      // single place that tells them apart.
+      const claimId = parseClaimReference(session.client_reference_id);
+      const referencedUser = !claimId && session.client_reference_id ? findUserById(session.client_reference_id) : null;
 
       // A session without a subscription, or with neither an account reference
       // nor an email, is not something a retry can fix (a one-off payment, say),
@@ -246,8 +255,14 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       }
 
       let user = referencedUser;
+      // Whether *this* checkout brought the account into existence. It decides
+      // whether a claim may be bound below, so it is tracked here rather than
+      // re-derived from timestamps.
+      let accountWasCreated = false;
       if (!user && stripeEmail) {
-        user = findUserByEmail(stripeEmail) ?? createUser(stripeEmail, plan);
+        const existing = findUserByEmail(stripeEmail);
+        user = existing ?? createUser(stripeEmail, plan);
+        accountWasCreated = !existing;
       }
       if (!user) {
         // Not reachable today: the guard above guarantees an account reference
@@ -275,6 +290,26 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       let apiKey = listApiKeysByUserId(user.id)[0] ?? findApiKeyByEmail(user.email);
       if (!apiKey) {
         apiKey = createApiKey(user.id);
+      }
+
+      // Hand the account back to the browser that bought it (ATY-562). Only now
+      // — after the key exists — because redemption lands the buyer on the page
+      // that lists it.
+      //
+      // `accountWasCreated` is the security gate, not an optimisation. A claim
+      // may only ever point at an account this checkout brought into existence.
+      // If the payment landed on a pre-existing account, that owner already has
+      // a login path, and minting a session for whichever browser happens to
+      // hold the claim cookie would be an account-takeover vector. The claim
+      // simply stays unbound and expires unspent.
+      //
+      // The bind is idempotent at the SQL level (`user_id IS NULL` in the WHERE
+      // clause), so a Stripe retry of this delivery changes no rows and can
+      // never re-point a claim at a second account.
+      if (claimId && accountWasCreated) {
+        // The claim id is not logged: the public half is useless alone, but
+        // there is no reason to put either half in the Fly log stream.
+        bindCheckoutClaim(claimId, user.id);
       }
 
       // Always the account address: this email carries a live API key, so it
