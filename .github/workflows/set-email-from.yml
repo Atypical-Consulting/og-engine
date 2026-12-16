@@ -1,0 +1,285 @@
+name: Set EMAIL_FROM
+
+# Step 2 of ATY-428, and a named production-write path under CLAUDE.md §4
+# Class C. It sets exactly one Fly secret on the og-engine app and does nothing
+# else.
+#
+# What is broken without it: `src/email/send.ts:12` falls back to
+# `OG Engine <delivered@resend.dev>`, Resend's shared sandbox sender, which
+# delivers only to the Resend account owner. Every other paying customer is
+# charged, provisioned by the webhook, and never receives the API key they paid
+# for — `sendWelcomeEmail` resolves without error and nothing in the app
+# notices. `reportStripePriceConfig()` (src/billing/prices.ts:98) logs the
+# `[billing]` line that names `EMAIL_FROM` at boot for exactly this reason, and
+# ATY-401 Probe 2 read it on the live machine.
+#
+# Three deliberate limits, all load-bearing:
+#
+#   1. The secret NAME is hard-coded below. It is not a dispatch input, for the
+#      same reason as set-scale-payment-link.yml: a job taking (name, value) is
+#      a general production-config write channel for anyone with dispatch rights
+#      on this repo, and that is the thing a Class C sign-off refuses to grant.
+#      The sender is the only input.
+#   2. The sending DOMAIN is checked against an allowlist in this file. A `From`
+#      is the one production value that an outside reader judges us by, and an
+#      unconstrained one makes this a "send mail as any domain" channel. Adding
+#      a domain is an edit to this file, which a reviewer of this file sees.
+#   3. `*.resend.dev` is rejected by name. Accepting it would let this job
+#      re-set the exact fallback it exists to remove, and the job would report
+#      success for it.
+#
+# The value is never echoed. Not because a `From` address is a credential — it
+# is not, it ships in the header of every mail we send — but because this repo
+# is public, the run log is permanent, and the address will be a real inbox we
+# have to keep clean. Only the matched allowlist domain (already written above,
+# in plaintext, in this file) is printed.
+#
+# Not authorised from this workflow: flyctl deploy, any other secret name, any
+# unset other than the rollback.
+#
+# ROLLBACK is pre-authorised and needs no sign-off from anyone:
+#   flyctl secrets unset EMAIL_FROM
+# That restores the previous state exactly — the sandbox fallback comes back,
+# which is broken, but it is the state production is already in today, so the
+# rollback cannot make anything worse than it was before the dispatch.
+#
+# `secrets set` restarts the machine. The verify step therefore waits for
+# /health and then reads the app's own boot log back, because "the secret is
+# set" and "the app booted with it" are different facts and only the second one
+# is the fix.
+
+# `workflow_dispatch` only, deliberately. A workflow file evaluates its own
+# `on:` triggers on push, so a `push:` trigger here would let a production
+# write run before any reviewer could rule on it.
+on:
+  workflow_dispatch:
+    inputs:
+      sender:
+        description: 'Sender in `Name <address@domain>` form, on a Resend-verified domain'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared with set-scale-payment-link.yml: both restart the machine, and two
+  # overlapping restarts are how a verify step reads a cold machine and calls a
+  # healthy tier broken. This does NOT serialise against ci.yml's deploy job,
+  # whose group is `CI-refs/heads/dev`. Read the Actions queue before
+  # dispatching. Aligning ci.yml onto this group is a Tier 0 change to the
+  # deploy machinery and a separate decision — do not bundle it here.
+  group: og-engine-production-config
+  cancel-in-progress: false
+
+env:
+  # Matches `app = "og-engine"` in fly.toml. Not a secret.
+  FLY_APP: og-engine
+  # Domains og-engine may send as. Space-separated, matched whole.
+  ALLOWED_SENDER_DOMAINS: og-engine.com atypical.consulting
+
+jobs:
+  set-secret:
+    name: flyctl secrets set EMAIL_FROM
+    runs-on: ubuntu-latest
+
+    steps:
+      # Validated before flyctl is even installed, so a bad value cannot reach
+      # the Fly token. Input arrives through the env, never interpolated into
+      # the run script — an address is caller-supplied text and `${{ }}` in a
+      # `run:` body is substituted before the shell parses it.
+      - name: Validate the sender
+        env:
+          SENDER: ${{ inputs.sender }}
+        run: |
+          set -euo pipefail
+
+          # One line only. A newline in a `From` is header injection, and
+          # `flyctl secrets set` would accept it.
+          if [ "$(printf '%s' "$SENDER" | wc -l | tr -d ' ')" != "0" ]; then
+            echo "::error::The sender contains a newline. Refusing to set the secret."
+            exit 1
+          fi
+
+          # `Display Name <local@domain>`. The display name may not contain
+          # <, > or a quote; the address is deliberately narrower than RFC 5322,
+          # because this is one hand-copied operational value and not a parser.
+          if ! printf '%s' "$SENDER" \
+            | grep -Eq '^[A-Za-z0-9][A-Za-z0-9 ._&-]{0,62} <[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}>$'; then
+            echo "::error::The sender is not in \`Name <address@domain>\` form. Refusing to set the secret."
+            echo "::error::Expected e.g. \`OG Engine <hello@og-engine.com>\`. The value is not echoed; this repo is public."
+            exit 1
+          fi
+
+          # Everything between the angle brackets, lower-cased for the compare.
+          domain=$(printf '%s' "$SENDER" | sed -E 's/^.*@([^>]+)>$/\1/' | tr 'A-Z' 'a-z')
+
+          # Limit 3. Checked before the allowlist so the message names the real
+          # reason rather than "not an allowed domain".
+          case "$domain" in
+            resend.dev|*.resend.dev)
+              echo "::error::'$domain' is Resend's shared sandbox domain. It delivers only to the Resend account owner, which is the exact failure ATY-428 exists to remove. Refusing to set the secret."
+              exit 1
+              ;;
+          esac
+
+          # Limit 2.
+          allowed=no
+          for candidate in $ALLOWED_SENDER_DOMAINS; do
+            if [ "$domain" = "$candidate" ]; then allowed=yes; fi
+          done
+          if [ "$allowed" != yes ]; then
+            echo "::error::'$domain' is not in ALLOWED_SENDER_DOMAINS ($ALLOWED_SENDER_DOMAINS). Refusing to set the secret."
+            echo "::error::Adding a domain is an edit to .github/workflows/set-email-from.yml and is Class C — it is not a dispatch input."
+            exit 1
+          fi
+
+          echo "::notice::Sender shape OK; domain '$domain' is allowlisted. The value itself is not echoed."
+          echo "SENDER_DOMAIN=$domain" >> "$GITHUB_ENV"
+
+      # Resend will not mark a domain verified until its DKIM TXT record
+      # resolves publicly, and a `From` on an unverified domain is accepted by
+      # the API and then not delivered — the same silent failure, one layer
+      # down. This is a public DNS read; it needs no credential and it is the
+      # only pre-flight available that distinguishes "configured" from "will
+      # actually arrive".
+      #
+      # Resend publishes DKIM at `resend._domainkey.<sending domain>`, where the
+      # sending domain is either the apex or the `send.` subdomain, depending on
+      # which setup the account used. Both are checked.
+      - name: Check the domain is set up for Resend in public DNS
+        run: |
+          set -euo pipefail
+
+          # `dig` ships on the GitHub-hosted Ubuntu images today. Install it if
+          # a future image drops it rather than failing the write on a missing
+          # pre-flight tool — "the check could not run" and "the check failed"
+          # must not be the same exit.
+          if ! command -v dig > /dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bind9-dnsutils
+          fi
+
+          found=no
+          for host in "resend._domainkey.$SENDER_DOMAIN" "resend._domainkey.send.$SENDER_DOMAIN"; do
+            # Record presence only; the key material is public but irrelevant here.
+            if [ -n "$(dig +short TXT "$host" || true)" ]; then
+              echo "::notice::$host has a TXT record."
+              found=yes
+            else
+              echo "$host: no TXT record."
+            fi
+          done
+
+          if [ "$found" != yes ]; then
+            echo "::error::No \`resend._domainkey\` TXT record exists for '$SENDER_DOMAIN' or 'send.$SENDER_DOMAIN'. Resend cannot have verified this domain, so mail from it will not be delivered — setting the secret would replace one silent failure with another."
+            echo "::error::Owner: Chief Operating Officer — publish Resend's DNS records for the chosen sending domain at the registrar, verify it in Resend, then re-dispatch this job."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Record the pre-change state
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${FLY_API_TOKEN:-}" ]; then
+            echo "::error::FLY_API_TOKEN is not available to this job. Owner: Chief Operating Officer — confirm or re-scope the og-engine FLY_API_TOKEN Actions secret."
+            exit 1
+          fi
+
+          # Names and digests only; `secrets list` has no flag that prints a
+          # value, which is the only reason this is safe on a public repo.
+          if flyctl secrets list --app "$FLY_APP" --json > secrets.json 2>/dev/null; then
+            if jq -r '.[] | (.Name // .name)' secrets.json | grep -qxF EMAIL_FROM; then
+              echo "::notice::EMAIL_FROM was already set before this run — this dispatch overwrites it."
+            else
+              echo "::notice::EMAIL_FROM was not set before this run (the ATY-401 Probe 1 finding)."
+            fi
+          else
+            echo "::warning::Could not read the secret name list; continuing to the set."
+          fi
+          rm -f secrets.json
+
+      - name: Set the secret
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          SENDER: ${{ inputs.sender }}
+        run: |
+          set -euo pipefail
+
+          # Name hard-coded. Value from the env, so it never appears in a
+          # logged command line. App from fly.toml in the checkout.
+          flyctl secrets set "EMAIL_FROM=$SENDER"
+
+      - name: Verify the app booted with it
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # The set restarts the machine. Wait for it to answer before reading
+          # the log, or the only boot being judged is the previous one.
+          for attempt in $(seq 1 24); do
+            if [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 https://og-engine.com/health || true)" = "200" ]; then
+              echo "Healthy after ${attempt} attempt(s)."
+              break
+            fi
+            if [ "$attempt" = "24" ]; then
+              echo "::error::og-engine.com/health did not return 200 within ~120s of the restart."
+              echo "::error::Roll back with: flyctl secrets unset EMAIL_FROM"
+              exit 1
+            fi
+            sleep 5
+          done
+
+          # `reportStripePriceConfig()` logs `[billing] EMAIL_FROM is not set …`
+          # once at boot and only when it is unset, so the fix is the ABSENCE of
+          # that line from the boot that just happened. This is the same read
+          # stripe-price-probe.yml Probe 2 takes, inlined here so one dispatch
+          # both writes and proves.
+          #
+          # NEVER cat raw.log. Raw Fly logs carry request paths and can carry
+          # caller-identifying data, and this log is world-readable.
+          if ! timeout 120 flyctl logs --app "$FLY_APP" --no-tail > raw.log 2>/dev/null; then
+            timeout 60 flyctl logs --app "$FLY_APP" > raw.log 2>/dev/null || true
+          fi
+
+          if [ ! -s raw.log ]; then
+            echo "::warning::Could not read logs for $FLY_APP, so the boot line could not be checked. /health is 200 and the secret is set; re-run stripe-price-probe.yml Probe 2 to close this."
+            exit 0
+          fi
+
+          # Projection over an allowlist of env var NAMES, never the verbatim
+          # line: `grep -F '[billing]'` matches that substring anywhere in any
+          # production log line, and src/middleware/error-handler.ts logs
+          # `c.req.path` verbatim. Same reasoning as Probe 2.
+          named=$(grep -F '[billing]' raw.log \
+            | grep -oE '(STRIPE_PRICE_[A-Z_]+|STRIPE_PAYMENT_LINK_[A-Z_]+|EMAIL_FROM)' \
+            | sort -u | paste -sd' ' - || true)
+
+          {
+            echo "## EMAIL_FROM set on \`$FLY_APP\`"
+            echo
+            echo "| fact | value |"
+            echo "| --- | --- |"
+            echo "| sending domain | \`$SENDER_DOMAIN\` |"
+            echo "| \`/health\` after restart | 200 |"
+            echo "| env vars named by \`[billing]\` lines in the window read | \`${named:-(none)}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::notice::[billing] lines name: ${named:-(none)}"
+
+          case " $named " in
+            *" EMAIL_FROM "*)
+              echo "::error::A \`[billing]\` line still names EMAIL_FROM after the restart. The secret did not reach the running process."
+              echo "::error::Roll back with: flyctl secrets unset EMAIL_FROM (pre-authorised, no sign-off needed)."
+              exit 1
+              ;;
+          esac
+
+          echo "No [billing] line names EMAIL_FROM. The running machine booted with the secret."
+          rm -f raw.log

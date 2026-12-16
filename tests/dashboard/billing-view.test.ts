@@ -16,6 +16,7 @@ function userOn(plan: Plan): UserRecord {
     active: 1,
     stripe_subscription_status: null,
     stripe_event_created: null,
+    period_event_created: null,
   };
 }
 

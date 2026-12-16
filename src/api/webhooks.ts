@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import Stripe from 'stripe';
-import { getPlanFromPriceId, planRank } from '../billing/prices';
+import { getPlanFromPriceId, isPaidPlan, planRank } from '../billing/prices';
 import {
   applySubscriptionTransition,
   claimStripeEvent,
@@ -17,7 +17,7 @@ import {
   resetUsage,
   updateStripeInfo,
 } from '../db';
-import { sendDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
+import { sendDowngradeEmail, sendTierDowngradeEmail, sendUpgradeEmail, sendWelcomeEmail } from '../email/send';
 import { normalizeEmail } from '../utils/email';
 
 export const webhooksRoute = new Hono();
@@ -330,16 +330,41 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
 
       // Only congratulate an actual upgrade. A mid-period downgrade (Pro →
       // Starter) also arrives as customer.subscription.updated, and telling that
-      // customer "Plan upgraded!" is simply false. There is no downgrade-
-      // confirmation copy yet, so log the change and send nothing rather than
-      // send the wrong thing.
+      // customer "Plan upgraded!" is simply false — nor is the cancellation
+      // email reusable, since this subscriber is still paying us.
       if (planRank(plan) > planRank(previousPlan)) {
         defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
       } else if (planRank(plan) < planRank(previousPlan)) {
-        console.info(
-          `[webhooks] ${event.type} (${event.id}): downgraded ${user.id} ${previousPlan} -> ${plan}; ` +
-            `no email sent (no downgrade copy)`,
-        );
+        // A step-down to a cheaper paid tier. Its whole message is the deferral:
+        // "your current quota is not cut today". That is only true on the path
+        // where the ceiling was actually held, so check the stored limit rather
+        // than assume it — at a renewal boundary where invoice.paid has already
+        // opened the new period, deferredCallsLimit applies the drop at once
+        // (the period is billed at the new price) and this email would be false.
+        // On that path the email has nothing useful to say either: the quota did
+        // change immediately and the renewal has already happened. So: log it,
+        // send nothing. ATY-332 §7, option 1.
+        const after = findUserById(user.id);
+        const deferred = after !== null && after.calls_limit === user.calls_limit;
+
+        // `plan` comes from a Price id and `previousPlan` outranks it, so both
+        // are paid here; the guards are what let the types say so.
+        if (!deferred) {
+          console.info(
+            `[webhooks] ${event.type} (${event.id}): stepped ${user.id} down ${previousPlan} -> ${plan} ` +
+              `into a period already billed at the new price — quota applied immediately, no email sent`,
+          );
+        } else if (isPaidPlan(plan) && isPaidPlan(previousPlan)) {
+          defer(
+            sendTierDowngradeEmail(user.email, plan, previousPlan, user.calls_used, user.calls_limit),
+            'sendTierDowngradeEmail',
+          );
+        } else {
+          console.error(
+            `[webhooks] ${event.type} (${event.id}): stepped ${user.id} down ${previousPlan} -> ${plan}, ` +
+              `which is not a paid-to-paid switch — no email sent. A Price id mapped to "${plan}" should be impossible.`,
+          );
+        }
       }
       break;
     }
@@ -385,7 +410,12 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       // One reset per invoice, enforced by the event ledger above: replaying
       // the same invoice.paid would otherwise hand out a second quota period
       // after the customer had already spent the first one.
-      resetUsage(user.id);
+      //
+      // The timestamp is the renewal boundary. resetUsage also re-derives
+      // calls_limit from the live plan, which is where a deferred downgrade
+      // lands (ATY-337), and records this invoice so a plan switch delivered
+      // after it is not deferred into a period that is already billed.
+      resetUsage(user.id, eventCreated);
       break;
     }
 

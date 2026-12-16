@@ -13,12 +13,41 @@ import { getCookie } from '../auth/middleware';
 import { getDailySalt, recordUpgradeClick, type UpgradeClickOutcome } from '../db/analytics';
 import { findSessionByToken, findUserById } from '../db/index';
 import { analyticsEnabled } from '../middleware/analytics';
-import { buildCheckoutUrl, type CheckoutIdentity, isUpgradePlan, resolvePaymentLink } from '../utils/checkout-link';
+import {
+  buildCheckoutUrl,
+  type CheckoutIdentity,
+  isUpgradePlan,
+  resolvePaymentLink,
+  type UpgradePlan,
+} from '../utils/checkout-link';
 
 export const upgradeRoute = new Hono();
 
 /** Where every unbuyable `/upgrade/...` lands. Trailing slash matches the Astro build. */
 const PRICING_PAGE = '/pricing/';
+
+/**
+ * The pricing page scrolled to one tier's card (ATY-412, carrying ATY-464).
+ *
+ * This bounce is the last place on the upgrade path that still discarded the
+ * plan. A 402 now names the tier that unlocks the refused call and sends the
+ * caller to `/upgrade/<tier>`; when that tier has no Payment Link — `scale`
+ * today — this route has to fall back, and a bare `/pricing/` throws away the
+ * one fact the refusal had just established. The fragment keeps it: a buyer
+ * refused for Scale lands on the Scale card rather than on four cards.
+ *
+ * The anchors are `id` attributes on `.pricing-card` in `pricing.mdx`, with
+ * `scroll-margin-top` in `custom.css` so the fixed header does not cover the
+ * card the browser just scrolled to. Keep the ids and this function in step: a
+ * fragment matching no element is harmless — the browser stays at the top,
+ * which is exactly the old behaviour — but it is also worth nothing.
+ *
+ * Only for a *known* plan. An unknown `:plan` has no card to point at, so it
+ * keeps bouncing to the bare page.
+ */
+function pricingPageForPlan(plan: UpgradePlan): string {
+  return `${PRICING_PAGE}#${plan}`;
+}
 
 /**
  * Shape an unknown plan segment has to match before it is stored.
@@ -45,7 +74,8 @@ const PLAN_SLUG = /^[a-z0-9][a-z0-9_-]{0,31}$/;
  *  - **No session required.** Anonymous checkout keeps working untouched.
  *    Forcing login first would add a step to the one funnel step that converts.
  *  - **Never 500 and never 404.** These URLs end up in published content, so an
- *    unknown plan or a plan with no Payment Link yet bounces to `/pricing/`.
+ *    unknown plan or a plan with no Payment Link yet bounces to `/pricing/` —
+ *    a known plan to its own card, via {@link pricingPageForPlan}.
  *
  * Because of that last choice the two bounce branches are indistinguishable from
  * the outside: a lost `STRIPE_PAYMENT_LINK_SCALE` returns every €99 buyer to the
@@ -65,7 +95,7 @@ upgradeRoute.get('/upgrade/:plan', (c) => {
   const paymentLink = resolvePaymentLink(plan);
   if (!paymentLink) {
     recordClick(c, plan, 'bounced_no_link', user);
-    return c.redirect(PRICING_PAGE, 302);
+    return c.redirect(pricingPageForPlan(plan), 302);
   }
 
   recordClick(c, plan, 'to_stripe', user);
