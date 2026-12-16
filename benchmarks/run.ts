@@ -1,5 +1,6 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { canvasVersionLine } from '../scripts/lib/canvas-version';
 import { registerFonts } from '../src/engine/fonts';
 import { renderCard } from '../src/engine/renderer';
 import { SCENARIOS, type Scenario } from './scenarios';
@@ -84,7 +85,16 @@ export async function runOgBenchmarks(): Promise<ScenarioResult[]> {
 
 // Allow direct execution
 if (import.meta.url === `file://${process.argv[1]}`) {
-  console.log(`\nOG Engine Benchmark (${ITERATIONS} iterations, ${WARMUP} warmup)\n`);
+  console.log(`\nOG Engine Benchmark (${ITERATIONS} iterations, ${WARMUP} warmup)`);
+  // `bench:full`, `bench:batch` and `bench:startup` all route their numbers
+  // through a report table that already carries the machine block, so they name
+  // the canvas version by construction. This standalone path prints straight to
+  // stdout and named nothing — and the two phases it breaks out below,
+  // `canvasDraw` and `pngEncode`, are precisely the ones the 1.2.1 bump moved
+  // 3.3x (ATY-397). A P50 from here with no version beside it is not a
+  // comparable figure (ATY-504).
+  console.log(canvasVersionLine());
+  console.log('');
   const results = await runOgBenchmarks();
 
   console.log('\n--- Detailed Results ---\n');
