@@ -11,6 +11,7 @@ import { closeDb, findUserByEmail } from '../../src/db';
 import {
   analyticsDb,
   findSignupAttribution,
+  getFunnelTotals,
   getPageFunnel,
   getPageTraffic,
   recordPlanGateRejection,
@@ -118,7 +119,7 @@ describe('page view recording', () => {
     await app.request('/auth/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'User-Agent': BROWSER },
-      body: JSON.stringify({ email: 'json@example.com' }),
+      body: JSON.stringify({ email: 'json@acme.com' }),
     });
 
     expect(getPageTraffic(30)).toEqual([]);
@@ -146,10 +147,10 @@ describe('signup attribution', () => {
     await view('/compare/puppeteer/', { referer: 'https://www.google.com/' });
     await view('/quick-start/', { referer: 'http://localhost/compare/puppeteer/' });
 
-    const res = await register('dev@example.com');
+    const res = await register('dev@acme.com');
     expect(res.status).toBe(201);
 
-    const user = findUserByEmail('dev@example.com');
+    const user = findUserByEmail('dev@acme.com');
     const attribution = findSignupAttribution(user!.id);
     expect(attribution).toMatchObject({
       last_page: '/quick-start/',
@@ -162,10 +163,10 @@ describe('signup attribution', () => {
 
   it('prefers the explicit src the signup form sends', async () => {
     await view('/quick-start/');
-    const res = await register('explicit@example.com', { src: '/compare/puppeteer/' });
+    const res = await register('explicit@acme.com', { src: '/compare/puppeteer/' });
     expect(res.status).toBe(201);
 
-    const user = findUserByEmail('explicit@example.com');
+    const user = findUserByEmail('explicit@acme.com');
     expect(findSignupAttribution(user!.id)).toMatchObject({
       last_page: '/compare/puppeteer/',
       confidence: 'explicit',
@@ -177,10 +178,10 @@ describe('signup attribution', () => {
 
     // Same machine, different client: curl's user agent will never match the
     // browser's, so only the shared public IP can bridge the two.
-    const res = await register('curl@example.com', { ip: '203.0.113.99', ua: OTHER_BROWSER });
+    const res = await register('curl@acme.com', { ip: '203.0.113.99', ua: OTHER_BROWSER });
     expect(res.status).toBe(201);
 
-    const user = findUserByEmail('curl@example.com');
+    const user = findUserByEmail('curl@acme.com');
     expect(findSignupAttribution(user!.id)).toMatchObject({
       last_page: '/quick-start/',
       confidence: 'network',
@@ -188,29 +189,29 @@ describe('signup attribution', () => {
   });
 
   it('records an unattributed signup rather than silently dropping it', async () => {
-    const res = await register('nowhere@example.com', { ip: '192.0.2.44' });
+    const res = await register('nowhere@acme.com', { ip: '192.0.2.44' });
     expect(res.status).toBe(201);
 
-    const user = findUserByEmail('nowhere@example.com');
+    const user = findUserByEmail('nowhere@acme.com');
     expect(findSignupAttribution(user!.id)).toMatchObject({ last_page: null, confidence: 'none' });
   });
 
   it('does not double-count a repeated registration for the same email', async () => {
     await view('/quick-start/');
-    await register('once@example.com');
-    const second = await register('once@example.com', { src: '/pricing/' });
+    await register('once@acme.com');
+    const second = await register('once@acme.com', { src: '/pricing/' });
     // A duplicate registration is refused (409 account_exists) before any write.
     expect(second.status).toBe(409);
 
     const rows = analyticsDb().prepare('SELECT COUNT(*) AS n FROM signup_attribution').get() as { n: number };
     expect(rows.n).toBe(1);
-    const user = findUserByEmail('once@example.com');
+    const user = findUserByEmail('once@acme.com');
     expect(findSignupAttribution(user!.id)?.last_page).toBe('/quick-start/');
   });
 
   it('still issues the API key when attribution is impossible', async () => {
     process.env.ANALYTICS_ENABLED = 'false';
-    const res = await register('noanalytics@example.com');
+    const res = await register('noanalytics@acme.com');
     expect(res.status).toBe(201);
     expect((await res.json()).apiKey).toMatch(/^oge_sk_/);
   });
@@ -220,7 +221,7 @@ describe('page funnel', () => {
   it('reports sessions, signups and conversion rate per page', async () => {
     await view('/compare/puppeteer/', { referer: 'https://www.google.com/' });
     await view('/quick-start/', { referer: 'http://localhost/compare/puppeteer/' });
-    await register('converted@example.com', { src: '/compare/puppeteer/' });
+    await register('converted@acme.com', { src: '/compare/puppeteer/' });
 
     // A second visitor who reads the comparison page but never signs up.
     await view('/compare/puppeteer/', { ip: '198.51.100.1', referer: 'https://www.bing.com/' });
@@ -231,12 +232,95 @@ describe('page funnel', () => {
       sessions: 2,
       signups: 1,
       conversionRate: 50,
+      syntheticSignups: 0,
     });
     expect(funnel.find((r) => r.path === '/quick-start/')).toEqual({
       path: '/quick-start/',
       sessions: 1,
       signups: 0,
       conversionRate: 0,
+      syntheticSignups: 0,
+    });
+  });
+});
+
+/**
+ * ATY-513: the ATY-448 denominator fix stopped at `getFunnelStats()`
+ * (`/admin/stats`). The two readers here attribute signups to pages, so a probe
+ * registration does not just inflate a total — it inflates the per-page
+ * `conversionRate` a landing page is judged on. If any of these flip, the funnel
+ * has started counting probe traffic as customers again.
+ */
+describe('synthetic signup exclusion', () => {
+  it('keeps a probe signup out of its page conversion rate and reports it separately', async () => {
+    await view('/compare/puppeteer/', { referer: 'https://www.google.com/' });
+    await register('real@acme.com', { src: '/compare/puppeteer/' });
+
+    // A second session on the same page whose only "signup" is a probe.
+    await view('/compare/puppeteer/', { ip: '198.51.100.1', referer: 'https://www.bing.com/' });
+    await register('probe-aty112@example.invalid', { ip: '198.51.100.1', src: '/compare/puppeteer/' });
+
+    expect(getPageFunnel(30).find((r) => r.path === '/compare/puppeteer/')).toEqual({
+      path: '/compare/puppeteer/',
+      sessions: 2,
+      signups: 1,
+      // 1/2, not the 100% two raw attribution rows over two sessions would read.
+      conversionRate: 50,
+      syntheticSignups: 1,
+    });
+  });
+
+  it('still lists a page whose only signups were probes, with a zero rate', async () => {
+    await view('/pricing/');
+    await register('smoke@og-engine.test', { src: '/pricing/' });
+
+    expect(getPageFunnel(30).find((r) => r.path === '/pricing/')).toMatchObject({
+      sessions: 1,
+      signups: 0,
+      conversionRate: 0,
+      syntheticSignups: 1,
+    });
+  });
+
+  it('excludes probes from the totals and reports what it removed', async () => {
+    await view('/quick-start/', { referer: 'https://www.google.com/' });
+    await register('real@acme.com');
+    await register('probe@example.invalid', { ip: '192.0.2.44', ua: OTHER_BROWSER });
+
+    const totals = getFunnelTotals(30);
+    expect(totals).toMatchObject({
+      signups: 1,
+      attributedSignups: 1,
+      byConfidence: { explicit: 0, visitor: 1, network: 0, none: 0 },
+      bySource: { organic_search: 1 },
+      syntheticSignupsExcluded: 1,
+    });
+    // The point of reporting it: one reading reconstructs the pre-fix figure.
+    expect(totals.signups + totals.syntheticSignupsExcluded).toBe(2);
+  });
+
+  it('counts an attribution row whose user was deleted as a real signup', async () => {
+    await view('/quick-start/', { referer: 'https://www.google.com/' });
+    await register('deleted@acme.com');
+
+    const user = findUserByEmail('deleted@acme.com');
+    expect(user).not.toBeNull();
+    // `api_keys` carries a real foreign key, so an account deletion has to clear
+    // it first; `signup_attribution.user_id` does not, so that row is left behind.
+    analyticsDb().prepare('DELETE FROM api_keys WHERE user_id = ?').run(user!.id);
+    analyticsDb().prepare('DELETE FROM users WHERE id = ?').run(user!.id);
+    expect(findUserByEmail('deleted@acme.com')).toBeNull();
+    expect(findSignupAttribution(user!.id)).not.toBeNull();
+
+    const totals = getFunnelTotals(30);
+    // A LEFT JOIN keeps the orphan; an inner join would have dropped it and
+    // under-counted a real signup, trading one bias for another.
+    expect(totals.signups).toBe(1);
+    expect(totals.syntheticSignupsExcluded).toBe(0);
+    expect(getPageFunnel(30).find((r) => r.path === '/quick-start/')).toMatchObject({
+      signups: 1,
+      conversionRate: 100,
+      syntheticSignups: 0,
     });
   });
 });
@@ -264,7 +348,7 @@ describe('GET /admin/analytics/*', () => {
 
   it('serves the funnel table with attribution confidence broken out', async () => {
     await view('/compare/puppeteer/', { referer: 'https://www.google.com/' });
-    await register('funnel@example.com');
+    await register('funnel@acme.com');
 
     const res = await app.request('/admin/analytics/funnel?days=30', {
       headers: { Authorization: `Bearer ${ADMIN_SECRET}` },
@@ -279,12 +363,32 @@ describe('GET /admin/analytics/*', () => {
       attributedSignups: 1,
       byConfidence: { explicit: 0, visitor: 1, network: 0, none: 0 },
       bySource: { organic_search: 1 },
+      syntheticSignupsExcluded: 0,
     });
     expect(body.rows).toContainEqual({
       path: '/compare/puppeteer/',
       sessions: 1,
       signups: 1,
       conversionRate: 100,
+      syntheticSignups: 0,
+    });
+  });
+
+  it('reports the synthetic exclusion over the wire, not only in the reader', async () => {
+    await view('/pricing/', { referer: 'https://www.google.com/' });
+    await register('probe-aty112@example.invalid', { src: '/pricing/' });
+
+    const body = await (
+      await app.request('/admin/analytics/funnel', { headers: { Authorization: `Bearer ${ADMIN_SECRET}` } })
+    ).json();
+
+    expect(body.totals).toMatchObject({ signups: 0, attributedSignups: 0, syntheticSignupsExcluded: 1 });
+    expect(body.rows).toContainEqual({
+      path: '/pricing/',
+      sessions: 1,
+      signups: 0,
+      conversionRate: 0,
+      syntheticSignups: 1,
     });
   });
 

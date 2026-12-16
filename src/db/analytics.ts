@@ -7,6 +7,7 @@
  * no query strings. See docs/analysis/ANALYTICS.md.
  */
 
+import { syntheticEmailSql } from '../utils/synthetic-email';
 import { getDb } from './index';
 import type { SqliteDatabase } from './sqlite';
 
@@ -315,6 +316,35 @@ export function findSignupAttribution(userId: string): SignupAttributionRecord |
 
 // ─── Reporting ───────────────────────────────────────────────
 
+/**
+ * Attribution rows that count as a signup, read through a join onto `users`.
+ *
+ * ATY-448 removed reserved-domain probe accounts from `getFunnelStats()` in
+ * src/db/index.ts, but that fix stopped at `/admin/stats`. The funnel this file
+ * serves reads `signup_attribution`, which stores a `user_id` and no email, so
+ * every attributed probe registration was still inflating `signups`,
+ * `attributedSignups`, `byConfidence`, `bySource` and — the number a landing
+ * page is actually judged on — the per-page `conversionRate`.
+ *
+ * `signup_attribution` and `users` live in the same SQLite database
+ * (`analyticsDb()` returns `getDb()`), so this is a read-time join: no write-path
+ * stamp, no migration, and it applies retroactively to rows already recorded.
+ *
+ * `user_id` is a bare `TEXT PRIMARY KEY` with no foreign key, so the join is a
+ * LEFT JOIN and an orphan row — an attribution whose user was deleted — counts
+ * as **real**. An inner join would silently drop it and trade one bias for
+ * another. Deliberately only a deleted probe is miscounted that way, and that is
+ * the safer direction: under-reporting a real signup is the worse error.
+ */
+const REAL_SIGNUP_SQL = `(u.email IS NULL OR NOT (${syntheticEmailSql('u.email')}))`;
+
+/** `CASE` arms that split a joined attribution row into real vs. synthetic. */
+const REAL_SIGNUP_CASE = `CASE WHEN ${REAL_SIGNUP_SQL} THEN 1 ELSE 0 END`;
+const SYNTHETIC_SIGNUP_CASE = `CASE WHEN ${REAL_SIGNUP_SQL} THEN 0 ELSE 1 END`;
+
+/** `signup_attribution` joined to the account it belongs to, if that row survives. */
+const SIGNUP_ATTRIBUTION_JOIN = `FROM signup_attribution sa LEFT JOIN users u ON u.id = sa.user_id`;
+
 export interface PageTrafficRow {
   path: string;
   pageviews: number;
@@ -382,11 +412,21 @@ export interface PageFunnelRow {
   sessions: number;
   signups: number;
   conversionRate: number;
+  /**
+   * Reserved-domain registrations attributed to this page and excluded from
+   * `signups`/`conversionRate`. Per-page rather than total-only so a single
+   * contaminated page is identifiable instead of just a corrected grand total.
+   */
+  syntheticSignups: number;
 }
 
 /**
  * Question 2: sessions → signups, per page. A signup lands on the page the
  * visitor last read before calling POST /auth/register.
+ *
+ * Probe registrations are excluded from `signups` and therefore from
+ * `conversionRate` — see {@link REAL_SIGNUP_SQL}. A page whose only signups were
+ * probes still appears, with `signups: 0` and a non-zero `syntheticSignups`.
  */
 export function getPageFunnel(days: number): PageFunnelRow[] {
   const d = analyticsDb();
@@ -403,20 +443,29 @@ export function getPageFunnel(days: number): PageFunnelRow[] {
 
   const signups = d
     .prepare(
-      `SELECT last_page AS path, COUNT(*) AS signups
-       FROM signup_attribution
-       WHERE created_at >= datetime('now', ?) AND last_page IS NOT NULL
-       GROUP BY last_page`,
+      `SELECT sa.last_page AS path,
+              SUM(${REAL_SIGNUP_CASE}) AS signups,
+              SUM(${SYNTHETIC_SIGNUP_CASE}) AS synthetic
+       ${SIGNUP_ATTRIBUTION_JOIN}
+       WHERE sa.created_at >= datetime('now', ?) AND sa.last_page IS NOT NULL
+       GROUP BY sa.last_page`,
     )
-    .all(since) as { path: string; signups: number }[];
+    .all(since) as { path: string; signups: number; synthetic: number }[];
 
   const paths = new Set<string>([...sessions.map((s) => s.path), ...signups.map((s) => s.path)]);
 
   return [...paths]
     .map((path) => {
       const s = sessions.find((r) => r.path === path)?.sessions ?? 0;
-      const c = signups.find((r) => r.path === path)?.signups ?? 0;
-      return { path, sessions: s, signups: c, conversionRate: s === 0 ? 0 : Number(((c / s) * 100).toFixed(2)) };
+      const signup = signups.find((r) => r.path === path);
+      const c = signup?.signups ?? 0;
+      return {
+        path,
+        sessions: s,
+        signups: c,
+        conversionRate: s === 0 ? 0 : Number(((c / s) * 100).toFixed(2)),
+        syntheticSignups: signup?.synthetic ?? 0,
+      };
     })
     .sort((a, b) => b.signups - a.signups || b.sessions - a.sessions);
 }
@@ -428,6 +477,20 @@ export interface FunnelTotals {
   attributedSignups: number;
   byConfidence: Record<AttributionConfidence, number>;
   bySource: Record<string, number>;
+  /**
+   * Reserved-domain registrations removed from every signup counter above.
+   *
+   * Reported, not hidden, for the same reason as the `synthetic_*_excluded`
+   * counters on `/admin/stats`: `signups + syntheticSignupsExcluded` reproduces
+   * the pre-fix figure, so one reading reconstructs the contaminated number by
+   * addition and week-over-week comparisons against readings taken before this
+   * deploy stay possible without a second query.
+   *
+   * `byConfidence` and `bySource` are not individually reconstructible that way
+   * — the exclusion is reported as one total, not per bucket. When this is 0,
+   * every bucket is provably identical with or without the exclusion.
+   */
+  syntheticSignupsExcluded: number;
 }
 
 export function getFunnelTotals(days: number): FunnelTotals {
@@ -443,17 +506,21 @@ export function getFunnelTotals(days: number): FunnelTotals {
 
   const confidence = d
     .prepare(
-      `SELECT confidence, COUNT(*) AS count
-       FROM signup_attribution WHERE created_at >= datetime('now', ?)
-       GROUP BY confidence`,
+      `SELECT sa.confidence AS confidence,
+              SUM(${REAL_SIGNUP_CASE}) AS count,
+              SUM(${SYNTHETIC_SIGNUP_CASE}) AS synthetic
+       ${SIGNUP_ATTRIBUTION_JOIN}
+       WHERE sa.created_at >= datetime('now', ?)
+       GROUP BY sa.confidence`,
     )
-    .all(since) as { confidence: AttributionConfidence; count: number }[];
+    .all(since) as { confidence: AttributionConfidence; count: number; synthetic: number }[];
 
   const source = d
     .prepare(
-      `SELECT COALESCE(source, 'unknown') AS source, COUNT(*) AS count
-       FROM signup_attribution WHERE created_at >= datetime('now', ?)
-       GROUP BY source`,
+      `SELECT COALESCE(sa.source, 'unknown') AS source, SUM(${REAL_SIGNUP_CASE}) AS count
+       ${SIGNUP_ATTRIBUTION_JOIN}
+       WHERE sa.created_at >= datetime('now', ?)
+       GROUP BY sa.source`,
     )
     .all(since) as { source: string; count: number }[];
 
@@ -468,7 +535,10 @@ export function getFunnelTotals(days: number): FunnelTotals {
     signups,
     attributedSignups: signups - byConfidence.none,
     byConfidence,
-    bySource: Object.fromEntries(source.map((r) => [r.source, r.count])),
+    // A source whose every signup was a probe would otherwise report `0`, which
+    // reads as a live channel that converted nobody. Drop the bucket instead.
+    bySource: Object.fromEntries(source.filter((r) => r.count > 0).map((r) => [r.source, r.count])),
+    syntheticSignupsExcluded: confidence.reduce((sum, r) => sum + r.synthetic, 0),
   };
 }
 
