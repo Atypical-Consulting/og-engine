@@ -1321,6 +1321,18 @@ export interface UnpricedApiKeyCount {
  * Counts only — no key material, no email, no id — so this is safe to expose on
  * the admin funnel endpoint, on the same terms as
  * {@link countSplitIdentityEmails}.
+ *
+ * **Synthetic accounts are deliberately counted here** — the second exception to
+ * the exclusion described on {@link getFunnelStats}, alongside
+ * {@link countSplitIdentityEmails}. This is not an oversight and not a technical
+ * limit: `api_keys.email` is `NOT NULL`, so `syntheticEmailSql('k.email')` would
+ * filter all three classes, including the unlinked and orphaned ones that have
+ * no `users` row to join. It is left off because this counter measures an
+ * entitlement hole, not customer demand. A probe's unlinked key authenticates,
+ * renders unmetered and bypasses `planGate` exactly like anyone else's; hiding
+ * it would report the hole as smaller than it is, which is the same false green
+ * as filtering {@link countSplitIdentityEmails} would report an unsafe unique
+ * index as safe to create. Pinned by `tests/api/admin.test.ts`.
  */
 export function countUnpricedApiKeys(): UnpricedApiKeyCount {
   const d = getDb();
@@ -1360,9 +1372,15 @@ export function countUnpricedApiKeys(): UnpricedApiKeyCount {
  * WebP counts there are a lower bound.
  *
  * Synthetic accounts — reserved domains such as `.invalid`, used by production
- * register probes — are excluded from every counter and reported separately as
- * `synthetic_users_excluded`. See `src/utils/synthetic-email.ts`. The one
- * exception is `split_identity_emails`; see {@link countSplitIdentityEmails}.
+ * register probes — are excluded from every *growth* counter and reported
+ * separately as `synthetic_users_excluded`. See `src/utils/synthetic-email.ts`.
+ *
+ * Two counters deliberately still count them, because neither is a rate about
+ * customers — both are integrity alarms, and a probe row trips them for real:
+ * `split_identity_emails` (see {@link countSplitIdentityEmails}) and
+ * `unpriced_api_keys` (see {@link countUnpricedApiKeys}). Read "excluded" as
+ * scoped to the growth counters, not as universal; a new counter added here
+ * must decide which of the two kinds it is rather than inherit a default.
  */
 export function getFunnelStats(): FunnelStats {
   const d = getDb();
