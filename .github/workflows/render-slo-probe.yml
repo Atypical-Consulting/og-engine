@@ -184,14 +184,29 @@ jobs:
           # split here without measuring twice. Running it twice would also mean
           # the report and the JSON described different measurements, which is a
           # bad thing to hand someone investigating a breach.
+          #
+          # `|| code=$?` is load-bearing, and the reason is not obvious (ATY-545).
+          # GitHub runs this body as `bash -e {0}`. `-e` therefore arrives from
+          # the shell invocation, and `set -uo pipefail` does NOT clear it — it
+          # only adds -u and -o pipefail. Without the `||`, a non-zero probe
+          # aborts the script ON the probe line, so `echo "exit_code=$?"` never
+          # runs and the step publishes NO output at all. Every downstream gate
+          # then compares against the empty string: the breach comment and the
+          # rolling breach issue are both skipped, and the final step reports
+          # "the probe never ran, so nothing was measured" for a run that
+          # measured perfectly well and found a real regression. Measured on
+          # 2026-12-16: 12 of 12 executed runs skipped the breach step, because
+          # `exit_code` could only ever be `0` or empty — never `1` or `2`.
+          # Keep the `||`, or the alerting this workflow exists for is off.
+          code=0
           bun run scripts/render-slo-probe.ts \
             --target http://localhost:3000 \
             --platform linux/amd64 \
             --iterations "${ITERATIONS:-15}" \
             ${EMIT:+--emit-baselines} \
             --json \
-            > probe-report.json 2> probe-report.txt
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+            > probe-report.json 2> probe-report.txt || code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           cat probe-report.txt
         env:
           ITERATIONS: ${{ inputs.iterations }}
@@ -379,8 +394,18 @@ jobs:
       # exists to end — so it becomes an issue, on one rolling thread so a
       # persistent breach appends instead of filing a new card every morning.
       # Same mechanism as reset-free-quotas-watchdog.yml.
+      #
+      # `workflow_dispatch` is on this gate as well as `schedule`, and that is
+      # the only way this branch is ever exercisable on purpose (ATY-545). It
+      # fires only on an actual breach, so a green scheduled run never reaches
+      # it; gated on `schedule` alone, the first time `issues.create` and
+      # `listForRepo({ labels: 'render-slo' })` would run against the real API is
+      # the morning they are needed, from a channel nobody is watching. A manual
+      # dispatch against a deliberately wrong baseline proves the path instead.
+      # The cost is that a dispatch breach also files — which is correct: a
+      # breach is a breach whoever pressed the button.
       - name: File or append the rolling breach issue
-        if: github.event_name == 'schedule' && steps.probe.outputs.exit_code == '1'
+        if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.probe.outputs.exit_code == '1' }}
         uses: actions/github-script@v8
         with:
           script: |
@@ -437,8 +462,10 @@ jobs:
       # Actions — "nobody reads a failed scheduled Actions run" is the premise
       # of ATY-490, reproduced inside the check built to end it. Found by the
       # COO in review of this PR, fixed under the same Tier 0 clearance.
+      # Same `workflow_dispatch` widening as the breach step above, for the same
+      # reason and with the same consequence (ATY-545).
       - name: File or append the rolling could-not-measure issue
-        if: ${{ !cancelled() && github.event_name == 'schedule' && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1' }}
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1' }}
         uses: actions/github-script@v8
         with:
           script: |
