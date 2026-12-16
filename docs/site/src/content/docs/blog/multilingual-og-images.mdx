@@ -26,7 +26,7 @@ head:
           }
         },
         "datePublished": "2026-04-01",
-        "dateModified": "2026-12-15",
+        "dateModified": "2026-12-16",
         "image": "https://og-engine.com/og-image.svg",
         "mainEntityOfPage": "https://og-engine.com/blog/multilingual-og-images/"
       }
@@ -47,7 +47,7 @@ If your product serves users who write in Japanese, Arabic, Chinese or Korean, y
 
 Most OG image solutions use one of two approaches:
 
-1. **HTML/CSS in headless Chrome** — works for all scripts, but costs ~130ms warm and ~660ms cold ([benchmarked](/benchmarks/)), and 200MB per render
+1. **HTML/CSS in headless Chrome** — works for all scripts, but costs ~130ms warm and ~660ms cold ([benchmarked](/benchmarks/)). Its per-render memory footprint is commonly quoted at 200–500MB; that range is not ours and we have not measured it.
 2. **Simple Canvas text drawing** — fast, but breaks on:
    - CJK line wrapping (breaks mid-word or at wrong characters)
    - Arabic bidirectional text (renders backwards or disconnects letter forms)
@@ -65,7 +65,7 @@ CJK text doesn't use spaces between words. Line breaking follows specific rules:
 - **Cannot break** after opening punctuation like `(`, `「`
 - **Mixed text** (CJK + Latin) requires break opportunities at script boundaries
 
-Three CJK faces are pre-loaded: **Noto Sans JP** (Japanese), **Noto Sans SC** (Simplified Chinese) and **Noto Sans KR** (Korean). Pick the one that matches your content — Han glyphs differ in shape between the Japanese, Chinese and Korean regional forms, and each face draws its own. Pre-loaded is not automatic, though: the engine draws with the single family named in `style.font` and does not fall back to another family when that one has no glyph for a character. `style.font` defaults to **Outfit**, which is Latin-only, so a request that leaves it alone comes back with every CJK character drawn as an empty box (`▯`) — ask for the face by name.
+Three CJK faces are pre-loaded: **Noto Sans JP** (Japanese), **Noto Sans SC** (Simplified Chinese) and **Noto Sans KR** (Korean). Pick the one that matches your content — Han glyphs differ in shape between the Japanese, Chinese and Korean regional forms, and each face draws its own. Pre-loaded is not automatic, though. Every render draws with the family named in `style.font` followed by a deliberately short glyph-fallback chain — [`GLYPH_FALLBACK_CHAIN`](https://github.com/Atypical-Consulting/og-engine/blob/dev/src/engine/font-catalog.ts) holds `Noto Color Emoji` and `Inter`, and nothing else. The CJK and Arabic Noto faces are **not** in that chain, so when the named family has no glyph for a Japanese, Chinese, Korean or Arabic character, nothing else supplies one. `style.font` defaults to **Outfit**, which is Latin-only, so a request that leaves it alone comes back with every CJK character drawn as an empty box (`▯`) — ask for the face by name.
 
 ### Example
 
