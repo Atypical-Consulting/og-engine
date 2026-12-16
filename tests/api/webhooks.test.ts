@@ -441,6 +441,64 @@ describe('POST /webhooks/stripe', () => {
     });
   });
 
+  // The switch answered 200 for a type it had no case for, and left no trace of
+  // any kind: the drop helpers are only reachable from inside a handled case, so
+  // the missing branch was invisible. Stripe reads the 2xx as delivered and
+  // never retries, which is why the log line is the whole recovery path.
+  describe('an event type with no handler is logged, not silently accepted', () => {
+    it('names the type and the event id for invoice.payment_failed', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_unhandled_payment_failed',
+        type: 'invoice.payment_failed',
+        data: { object: { parent: { subscription_details: { subscription: 'sub_declined' } } } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('no handler for invoice.payment_failed (evt_unhandled_payment_failed)'),
+      );
+      warnSpy.mockRestore();
+    });
+
+    it('logs any other unhandled type the endpoint is subscribed to', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_unhandled_refund',
+        type: 'charge.refunded',
+        data: { object: { id: 'ch_refunded' } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('no handler for charge.refunded (evt_unhandled_refund)'),
+      );
+      warnSpy.mockRestore();
+    });
+
+    it('does not log the unhandled line for a type that has a handler', async () => {
+      const user = createUser('handled@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_handled', 'sub_handled');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+      const res = await postWebhook(app, {
+        id: 'evt_handled_invoice',
+        type: 'invoice.paid',
+        data: { object: { parent: { subscription_details: { subscription: 'sub_handled' } } } },
+      });
+
+      expect(res.status).toBe(200);
+      expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('no handler for'));
+      warnSpy.mockRestore();
+    });
+  });
+
   describe('customer.subscription.updated — upgrade vs downgrade', () => {
     it('emails the customer when the plan actually goes up', async () => {
       const user = createUser('goingup@example.com', 'starter');
