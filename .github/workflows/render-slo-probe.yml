@@ -1,0 +1,338 @@
+name: Render SLO probe
+
+# Watches render latency and payload size, so the next 3.3x regression is caught
+# by a check instead of by someone reconciling a docs table eight days later
+# (ATY-490, from ATY-397).
+#
+# ── What it measures, and why not on the Fly machine ─────────────────────────
+# It builds the production image, runs it with AUTH_ENABLED=false exactly as
+# container-render-probe.yml already does, and renders a fixed workload through
+# the real service. `X-Render-Time-Ms` gives latency; the response body length
+# gives size. No API key is involved, which is why this is not blocked on one.
+#
+# A container is also the better instrument than the live machine for this job.
+# The regression being hunted is a code/dependency change, so everything else
+# wants holding still; Fly's shared CPU and concurrent customer traffic move the
+# number with no commit moving. The live machine answers "how does production
+# feel right now" — a real question, and still unmeasured — while this answers
+# "did our code get slower", which is the only one that can gate a merge.
+#
+# ── Why `bun.lock` is the first path trigger ─────────────────────────────────
+# Because that is how the regression arrived. A lockfile-maintenance PR moved
+# @napi-rs/canvas 1.0.3 -> 1.2.1, the ci.yml deploy job shipped it the moment it
+# merged to `dev`, and nothing between the bump and the invoice could see it. A
+# render-path probe that does not trigger on dependency changes would have
+# watched that exact PR go by.
+#
+# ── The verdict is per-case and per-signal ───────────────────────────────────
+# Latency and bytes are judged independently against per-platform, per-case
+# baselines in scripts/lib/render-slo.ts. ATY-397 proved they are separable: the
+# same bump inflated gradient PNGs 5.85x, left a flat tile at 0.99x, and made
+# WebP *smaller* at 0.80x. A single global threshold would miss the flat
+# templates or false-alarm on the gradient ones.
+#
+# ── First run will not gate, on purpose ──────────────────────────────────────
+# BASELINES['linux/amd64'] starts empty, because no linux/amd64 measurement
+# exists yet — the darwin numbers were taken on a laptop and provably cannot
+# catch this regression (the same payload is byte-identical across canvas 1.0.11
+# and 1.2.1 on darwin/arm64, while it tripled inside the linux/amd64 image). So
+# the first run reports and exits 0 with a baseline block to commit. That
+# follows the house posture for probes: fail only when the probe could not be
+# taken, because a green check meaning "I measured nothing" is the lie to avoid.
+#
+# ── Where a breach is reported ───────────────────────────────────────────────
+#   PR run        -> the failing check, plus a comment on the PR. The reviewer is
+#                    the destination; they are already looking.
+#   scheduled run -> one rolling GitHub issue labelled `render-slo`, appended to
+#                    rather than duplicated, same as reset-free-quotas-watchdog.yml.
+#                    Nobody reads a scheduled Actions failure; an issue is the
+#                    channel this team actually works from.
+# Full runbook, including the escalation path: docs/analysis/render-slo.md
+
+on:
+  pull_request:
+    paths:
+      # The regression's actual carrier. First for a reason.
+      - 'bun.lock'
+      - 'package.json'
+      # The render path itself.
+      - 'src/engine/**'
+      - 'src/api/render.ts'
+      - 'src/api/render-from-url.ts'
+      - 'src/api/batch.ts'
+      - 'src/middleware/rate-limit.ts'
+      # Fonts change ink, and ink changes bytes.
+      - 'fonts/**'
+      - 'scripts/download-fonts.ts'
+      # The image the probe measures, and the probe itself.
+      - 'Dockerfile'
+      - 'scripts/render-slo-probe.ts'
+      - 'scripts/lib/render-slo.ts'
+      - '.github/workflows/render-slo-probe.yml'
+
+  # Daily, because a PR trigger cannot see everything that moves these numbers:
+  # the `oven/bun:1` base image is a floating tag, and a rebuild can pick up a
+  # new Bun, a new libc or new system libraries with no commit of ours involved.
+  # ATY-397 was live for eight days; daily caps that exposure at about one.
+  # 05:17 UTC rather than on the hour — GitHub delays cron heavily at :00.
+  schedule:
+    - cron: '17 5 * * *'
+
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to probe
+        required: false
+        default: ''
+      iterations:
+        description: Samples per case (default 15)
+        required: false
+        default: '15'
+      emit-baselines:
+        description: Always print the baseline block, even when nothing is missing
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: render-slo-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  probe:
+    name: Measure render latency and payload size
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      # The probe is a few hundred lines of TypeScript with no dependencies
+      # beyond the standard library, so it runs on the runner's Bun rather than
+      # inside the image. Only the *service* needs to be the production image.
+      - name: Build the production image
+        run: docker build -t og-engine:slo .
+
+      - name: Record what is inside the image
+        run: |
+          set -euo pipefail
+          echo "canvas version inside the image:"
+          docker run --rm og-engine:slo \
+            sh -c 'cat node_modules/@napi-rs/canvas/package.json | grep -m1 "\"version\""'
+          echo "probed ref: ${{ inputs.ref || github.ref }} ($GITHUB_SHA)"
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+
+      # AUTH_ENABLED=false is what makes this measurable without a credential.
+      #
+      # RATE_LIMIT_MAX is raised because the probe makes CASES x (iterations +
+      # warmup) requests — 68 at the defaults — against a 100-per-60s limiter,
+      # so a single pass fits but leaves no room, and any retry or a second pass
+      # does not. Measured: the second consecutive run died on a 429 mid-case.
+      # The probe handles a 429 by waiting it out, but waiting 60s four times is
+      # not a measurement worth taking when the limit is ours to set here.
+      - name: Start the image
+        run: |
+          set -euo pipefail
+          docker run -d --name og-slo -p 3000:3000 \
+            -e AUTH_ENABLED=false \
+            -e RATE_LIMIT_MAX=100000 \
+            og-engine:slo
+
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 5 http://localhost:3000/health > /dev/null 2>&1; then
+              echo "service up after ${attempt}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::the image never became healthy — the probe could not be taken"
+          docker logs og-slo
+          exit 1
+
+      # `continue-on-error` so the report and artifact steps still run on a
+      # breach. The job's verdict is restored by the final step, which re-reads
+      # the exit code — a breach must still turn the check red.
+      - name: Run the render SLO probe
+        id: probe
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          # ONE run, both artifacts. Under --json the script writes the JSON
+          # document to stdout and the human report to stderr, so the two can be
+          # split here without measuring twice. Running it twice would also mean
+          # the report and the JSON described different measurements, which is a
+          # bad thing to hand someone investigating a breach.
+          bun run scripts/render-slo-probe.ts \
+            --target http://localhost:3000 \
+            --platform linux/amd64 \
+            --iterations "${ITERATIONS:-15}" \
+            ${EMIT:+--emit-baselines} \
+            --json \
+            > probe-report.json 2> probe-report.txt
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          cat probe-report.txt
+        env:
+          ITERATIONS: ${{ inputs.iterations }}
+          EMIT: ${{ inputs.emit-baselines == true && '1' || '' }}
+
+      - name: Capture server logs
+        if: always()
+        run: docker logs og-slo > server.log 2>&1 || true
+
+      - name: Publish the report to the job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Render SLO probe"
+            echo ""
+            echo '```'
+            cat probe-report.txt 2>/dev/null || echo "no report produced"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the measurement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-slo-probe
+          path: |
+            probe-report.txt
+            probe-report.json
+            server.log
+          if-no-files-found: warn
+          retention-days: 90
+
+      # On a PR the reviewer is the destination and is already looking, so the
+      # comment is a convenience on top of the failing check. Only on a breach:
+      # a green comment on every lockfile PR is how a channel gets muted.
+      - name: Comment on the PR
+        if: github.event_name == 'pull_request' && steps.probe.outputs.exit_code != '0'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const report = fs.readFileSync('probe-report.txt', 'utf8');
+            const body = [
+              '## Render SLO probe: breach',
+              '',
+              'Render latency or payload size moved past its baseline on `linux/amd64`.',
+              'This is the check ATY-490 added because the 7 Dec canvas regression ran live',
+              'for eight days with nothing watching these two numbers.',
+              '',
+              'Before merging, decide which of these it is:',
+              '',
+              '- **a regression** — fix or pin it, and say which in the PR body;',
+              '- **an intended change** — update the baseline in `scripts/lib/render-slo.ts`',
+              '  in this PR, and say in the PR body what moved and why it is acceptable.',
+              '',
+              'Do not merge past a red probe without doing one of those. Runbook:',
+              '`docs/analysis/render-slo.md`.',
+              '',
+              '<details><summary>Full report</summary>',
+              '',
+              '```',
+              report.trim(),
+              '```',
+              '',
+              '</details>',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      # A scheduled run has no PR and no reviewer. A failed Actions schedule is
+      # not a channel anybody reads, which is the exact failure mode this card
+      # exists to end — so it becomes an issue, on one rolling thread so a
+      # persistent breach appends instead of filing a new card every morning.
+      # Same mechanism as reset-free-quotas-watchdog.yml.
+      - name: File or append the rolling breach issue
+        if: github.event_name == 'schedule' && steps.probe.outputs.exit_code != '0'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const LABEL = 'render-slo';
+            const TITLE = 'Render SLO breach: latency or payload size moved';
+            const { owner, repo } = context.repo;
+            const report = fs.readFileSync('probe-report.txt', 'utf8');
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            const body = [
+              `**Probed \`${context.sha}\` on \`linux/amd64\`.** Run: ${runUrl}`,
+              '',
+              'One or both render SLO signals moved past baseline on the scheduled daily run.',
+              'No PR introduced this, so the cause is something a PR trigger cannot see —',
+              'most likely the floating `oven/bun:1` base image picking up a new Bun, libc or',
+              'system library on rebuild.',
+              '',
+              'What to check, in order:',
+              '',
+              '1. `@napi-rs/canvas` version inside the image (printed in the run log) — this is',
+              '   how ATY-397 happened, and `^` ranges on every runtime dependency still admit it.',
+              '2. The base image digest versus the previous green run.',
+              '3. Whether `bytes` moved, `latency` moved, or both. Bytes alone is an encoder or',
+              '   font change; latency alone is usually the runtime or the runner.',
+              '',
+              'Escalation and suppression rules: `docs/analysis/render-slo.md`.',
+              '',
+              '```',
+              report.trim(),
+              '```',
+            ].join('\n');
+
+            const open = await github.rest.issues.listForRepo({ owner, repo, state: 'open', labels: LABEL });
+            const existing = open.data.find((i) => i.title === TITLE);
+
+            if (existing) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: existing.number, body });
+              core.setFailed(`Render SLO breach — appended to #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({ owner, repo, title: TITLE, body, labels: [LABEL] });
+              core.setFailed(`Render SLO breach — filed #${created.data.number}`);
+            }
+
+      # The probe step swallowed its exit code so the reporting steps could run.
+      # Restore the verdict here, and keep the three outcomes distinguishable:
+      # 0 measured and fine, 1 measured and bad, 2 could not measure. Conflating
+      # 1 and 2 is how a probe that stopped working reads as a probe that is
+      # happy — which is worse than having no probe.
+      - name: Fail the job on a breach
+        if: always()
+        run: |
+          set -euo pipefail
+          case "${{ steps.probe.outputs.exit_code }}" in
+            0)
+              echo "Render SLO probe: within threshold (or no baseline yet for linux/amd64)."
+              ;;
+            1)
+              echo "::error::Render SLO breach — see the job summary for the per-case report."
+              exit 1
+              ;;
+            2)
+              echo "::error::The render SLO probe could not take a measurement at all (target unreachable, auth required, or the cache assertion tripped). This is NOT a latency or size finding — do not update a baseline in response to it. See the job summary."
+              exit 1
+              ;;
+            *)
+              echo "::error::The probe exited ${{ steps.probe.outputs.exit_code }}, which this workflow has no diagnosis for."
+              exit 1
+              ;;
+          esac
+
+      - name: Stop the image
+        if: always()
+        run: docker rm -f og-slo || true

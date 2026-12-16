@@ -80,7 +80,8 @@ On success, the response body is the raw binary image. HTTP status: `200`. Respo
 | 401 | `unauthorized` | Missing or invalid API key |
 | 422 | `fetch_failed` | OG Engine could not fetch the URL (network error, timeout, or non-2xx HTTP response) |
 | 422 | `no_content` | Page was fetched but no usable title could be extracted |
-| 429 | `rate_limited` | Monthly quota exceeded |
+| 429 | `quota_exceeded` | Monthly render quota exceeded |
+| 429 | `rate_limit_exceeded` | Per-IP request window exhausted (100 per minute) |
 | 500 | `server_error` | Internal error |
 
 ### `fetch_failed` Details

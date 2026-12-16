@@ -64,14 +64,16 @@ const HTML_TAG =
   /<\/?(?:p|div|span|a|b|i|em|strong|small|br|hr|h[1-6]|center|sub|sup|u|s|mark|code|pre|kbd|abbr|blockquote|img|picture|source|figure|figcaption|details|summary|table|thead|tbody|tr|td|th|ul|ol|li|nav|section|article|header|footer|main|aside)(?:\s[^<>]*)?\/?>/gi;
 
 function stripInlineMd(s: string): string {
-  return s
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '') // inline images
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // links -> text
-    .replace(HTML_TAG, '') // HTML tags (whitelist only, preserve <T>, <API_KEY>, etc.)
-    .replace(/`/g, '') // backticks only
-    .replace(/\*\*(.+?)\*\*/g, '$1') // **bold**
-    .replace(/\*(.+?)\*/g, '$1') // *italic*
-    // PRESERVE underscores for snake_case identifiers (API_KEY, DB_HOST, etc.)
-    .replace(/\s+/g, ' ')
-    .trim();
+  return (
+    s
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '') // inline images
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // links -> text
+      .replace(HTML_TAG, '') // HTML tags (whitelist only, preserve <T>, <API_KEY>, etc.)
+      .replace(/`/g, '') // backticks only
+      .replace(/\*\*(.+?)\*\*/g, '$1') // **bold**
+      .replace(/\*(.+?)\*/g, '$1') // *italic*
+      // PRESERVE underscores for snake_case identifiers (API_KEY, DB_HOST, etc.)
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
 }

@@ -46,6 +46,29 @@ Common picks:
 
 **Default:** `Outfit`
 
+### Non-Latin scripts: you have to name the family
+
+Every render draws with the family you put in `style.font`, followed by a short
+fixed fallback chain — `Noto Color Emoji` and `Inter`, in that order. Nothing else
+is reachable. The server-side Canvas does not fall back across the whole registered
+font set the way a browser falls back across system fonts, so a Japanese, Chinese,
+Korean or Arabic character draws as an empty box (`▯`) on the Latin-only `Outfit`
+default. The Noto script faces are bundled, but they are deliberately *not* in the
+fallback chain — ask for them by name:
+
+| Script | `style.font` |
+|---|---|
+| Japanese | `Noto Sans JP` |
+| Simplified Chinese | `Noto Sans SC` |
+| Korean | `Noto Sans KR` |
+| Arabic | `Noto Sans Arabic` |
+
+Each of those covers Latin too, so a mixed Latin/CJK title renders in one family.
+Note the Arabic family is `Noto Sans Arabic` — `Noto Sans AR` is rejected with a
+`400`. Emoji are the one exception that needs nothing: the bundled colour emoji
+font is in the fallback chain of every render, and `Noto Color Emoji` is not a
+value you can pass to `style.font`.
+
 See the [Available Fonts](/fonts/available-fonts/) page for full details including weights and script coverage.
 
 ## style.titleSize

@@ -1,6 +1,4 @@
-export function renderContactSheet(
-  items: Array<{ file: string; name: string; owner: string }>,
-): string {
+export function renderContactSheet(items: Array<{ file: string; name: string; owner: string }>): string {
   const cards = items
     .map(
       (it) => `<figure>

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import Stripe from 'stripe';
-import { getPlanFromPriceId } from '../billing/prices';
+import { getPlanFromPriceId, planRank } from '../billing/prices';
 import {
   applySubscriptionTransition,
   claimStripeEvent,
@@ -11,6 +11,8 @@ import {
   findUserById,
   findUserByStripeSubscription,
   listApiKeysByUserId,
+  type OrphanedStripeEventReason,
+  recordOrphanedStripeEvent,
   releaseStripeEvent,
   resetUsage,
   updateStripeInfo,
@@ -35,6 +37,52 @@ function defer(promise: Promise<unknown>, context: string): void {
 // silent 200, this is invisible to Stripe, so name the event that was ignored.
 function stale(event: Stripe.Event, detail: Record<string, unknown>): void {
   console.warn(`[webhooks] ignored stale ${event.type} (${event.id}): a newer event was already applied`, detail);
+}
+
+// A branch that answers 200 without provisioning anything, for a reason a retry
+// cannot fix (a payload shape we do not handle, a subscription no account is
+// linked to). Stripe treats the 2xx as delivered and never retries, so the only
+// trace left is this log — name the event id so it is findable afterwards.
+// Unmapped price ids are *not* dropped here; they fail the delivery via
+// UnprocessableEvent below, because that one is fixable and worth retrying.
+function dropped(event: Stripe.Event, reason: string, detail: Record<string, unknown> = {}): void {
+  console.error(
+    `[webhooks] dropped ${event.type} (${event.id}): ${reason}`,
+    Object.keys(detail).length > 0 ? detail : '',
+  );
+}
+
+/**
+ * Record an event that cost the customer money and provisioned nothing, so it
+ * survives the log retention window.
+ *
+ * A log line is a notification, not a recovery path: Fly's retention is shorter
+ * than the lag between "card charged" and "customer notices they have no key",
+ * so by the time anyone looks, the only evidence is gone. The row carries the
+ * ids needed to replay provisioning against Stripe and deliberately carries no
+ * email.
+ *
+ * Writing is best-effort on purpose. This is called from branches that are
+ * already failing, and a SQLite error here must not convert a logged drop into
+ * an unhandled 500 — the log line is still emitted by the caller either way.
+ */
+function orphan(
+  event: Stripe.Event,
+  reason: OrphanedStripeEventReason,
+  ids: { customerId?: string | null; subscriptionId?: string | null; priceId?: string | null } = {},
+): void {
+  try {
+    recordOrphanedStripeEvent({
+      eventId: event.id,
+      eventType: event.type,
+      reason,
+      customerId: ids.customerId ?? null,
+      subscriptionId: ids.subscriptionId ?? null,
+      priceId: ids.priceId ?? null,
+    });
+  } catch (err) {
+    console.error(`[webhooks] could not persist orphaned ${event.type} (${event.id}) as "${reason}":`, err);
+  }
 }
 
 /**
@@ -138,10 +186,36 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
             `account=${referencedUser ? 'present' : 'absent'} email=${stripeEmail ? 'present' : 'absent'} ` +
             `subscription=${subscriptionId ? 'present' : 'absent'}. No account was created.`,
         );
+        // Which field was missing decides how it is recovered: no subscription
+        // means there is nothing to entitle, whereas a subscription with no
+        // identity can be replayed once the buyer is matched in Stripe.
+        orphan(event, subscriptionId ? 'missing_email' : 'missing_subscription', {
+          customerId,
+          subscriptionId,
+        });
         break;
       }
 
-      const sub = await stripe.subscriptions.retrieve(subscriptionId);
+      let sub: Stripe.Subscription;
+      try {
+        sub = await stripe.subscriptions.retrieve(subscriptionId);
+      } catch (err) {
+        // Money has already changed hands here. The route releases the event
+        // claim and answers non-2xx, so Stripe will retry — but who we failed to
+        // provision is only recoverable from this log.
+        // Identify the buyer by id, never by email. These lines land in Fly's
+        // log stream, which is not a place customer addresses belong; the
+        // account id and the Stripe customer id resolve to the same person for
+        // anyone who is allowed to look.
+        console.error(
+          `[webhooks] ${event.type} (${event.id}): could not retrieve ${subscriptionId} for ` +
+            `${referencedUser ? `account ${referencedUser.id}` : `customer ${customerId ?? '<none>'}`} — ` +
+            `provisioning deferred to Stripe's retry.`,
+          err,
+        );
+        throw err;
+      }
+
       const priceId = sub.items.data[0]?.price?.id;
       const plan = priceId ? getPlanFromPriceId(priceId) : null;
       if (!plan) {
@@ -151,6 +225,10 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
             `Check STRIPE_PRICE_STARTER / STRIPE_PRICE_PRO / STRIPE_PRICE_SCALE against Stripe ` +
             `(GET /admin/stripe-price-check).`,
         );
+        // Answering non-2xx means Stripe retries, so this is not lost yet — but
+        // every retry hits the same unmapped id and Stripe eventually stops. The
+        // row is what outlives both the retries and the log.
+        orphan(event, 'unknown_price_id', { customerId, subscriptionId, priceId: priceId ?? null });
         throw new UnprocessableEvent('Price id is not mapped to a plan.');
       }
 
@@ -158,11 +236,23 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       if (!user && stripeEmail) {
         user = findUserByEmail(stripeEmail) ?? createUser(stripeEmail, plan);
       }
-      if (!user) break;
+      if (!user) {
+        // Not reachable today: the guard above guarantees an account reference
+        // or an email, and createUser() always returns a row. It is instrumented
+        // anyway because the cost is one log line and the failure it would
+        // represent — a charged card falling out of the only provisioning path
+        // we have — is the exact shape this whole handler exists to make visible.
+        console.error(
+          `[webhooks] ${event.type} (${event.id}): resolved no account to provision for ` +
+            `customer ${customerId ?? '<none>'} on subscription ${subscriptionId}. No account was created.`,
+        );
+        orphan(event, 'unresolved_account', { customerId, subscriptionId, priceId: priceId ?? null });
+        break;
+      }
 
       updateStripeInfo(user.id, customerId, subscriptionId);
       if (!applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
-        stale(event, { email: user.email, plan, subscriptionId });
+        stale(event, { userId: user.id, plan, subscriptionId });
       }
 
       // Look the key up against the resolved account, not against the email
@@ -185,7 +275,10 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       const subId = sub.id;
       const priceId = sub.items?.data?.[0]?.price?.id;
 
-      if (!subId || !priceId) break;
+      if (!subId || !priceId) {
+        dropped(event, 'subscription carries no id or no price', { subId, priceId });
+        break;
+      }
 
       // Same mapping, same failure, different blast radius: this guard also
       // covers upgrades and downgrades, so a drifted price id silently freezes
@@ -198,6 +291,7 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
             `Check STRIPE_PRICE_STARTER / STRIPE_PRICE_PRO / STRIPE_PRICE_SCALE against Stripe ` +
             `(GET /admin/stripe-price-check).`,
         );
+        orphan(event, 'unknown_price_id', { subscriptionId: subId, priceId });
         throw new UnprocessableEvent('Price id is not mapped to a plan.');
       }
 
@@ -209,10 +303,31 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
         );
         break;
       }
-      if (applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
-        defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
-      } else {
+
+      // Read the entitlement we are about to replace before the transition
+      // writes the new one: it is the only thing that tells an upgrade from a
+      // mid-period downgrade.
+      const previousPlan = user.plan;
+
+      if (!applySubscriptionTransition(user.id, { plan, status: sub.status ?? 'active', eventCreated })) {
+        // Stale or out of order: nothing was written, so there is nothing to
+        // announce either. Replaying this delivery must not mail the customer.
         stale(event, { subId, plan });
+        break;
+      }
+
+      // Only congratulate an actual upgrade. A mid-period downgrade (Pro →
+      // Starter) also arrives as customer.subscription.updated, and telling that
+      // customer "Plan upgraded!" is simply false. There is no downgrade-
+      // confirmation copy yet, so log the change and send nothing rather than
+      // send the wrong thing.
+      if (planRank(plan) > planRank(previousPlan)) {
+        defer(sendUpgradeEmail(user.email, plan), 'sendUpgradeEmail');
+      } else if (planRank(plan) < planRank(previousPlan)) {
+        console.info(
+          `[webhooks] ${event.type} (${event.id}): downgraded ${user.id} ${previousPlan} -> ${plan}; ` +
+            `no email sent (no downgrade copy)`,
+        );
       }
       break;
     }
@@ -220,15 +335,21 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
     case 'customer.subscription.deleted': {
       const sub = event.data.object as Stripe.Subscription;
       const subId = sub.id;
-      if (!subId) break;
+      if (!subId) {
+        dropped(event, 'subscription carries no id');
+        break;
+      }
 
       const user = findUserByStripeSubscription(subId);
-      if (user) {
-        if (applySubscriptionTransition(user.id, { plan: 'free', status: 'canceled', eventCreated })) {
-          defer(sendDowngradeEmail(user.email), 'sendDowngradeEmail');
-        } else {
-          stale(event, { subId });
-        }
+      if (!user) {
+        dropped(event, 'no local account is linked to this subscription', { subId });
+        break;
+      }
+
+      if (applySubscriptionTransition(user.id, { plan: 'free', status: 'canceled', eventCreated })) {
+        defer(sendDowngradeEmail(user.email), 'sendDowngradeEmail');
+      } else {
+        stale(event, { subId });
       }
       break;
     }
@@ -236,15 +357,23 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
     case 'invoice.paid': {
       const invoice = event.data.object as Stripe.Invoice;
       const subId = (invoice.parent?.subscription_details?.subscription as string) ?? null;
-      if (!subId) break;
+      if (!subId) {
+        dropped(event, 'invoice is not tied to a subscription', { invoiceId: invoice.id });
+        break;
+      }
 
       const user = findUserByStripeSubscription(subId);
-      if (user) {
-        // One reset per invoice, enforced by the event ledger above: replaying
-        // the same invoice.paid would otherwise hand out a second quota period
-        // after the customer had already spent the first one.
-        resetUsage(user.id);
+      if (!user) {
+        // A paid invoice whose quota period nobody receives. Not fixable by a
+        // retry, but it is exactly the drop worth finding in the logs.
+        dropped(event, 'no local account is linked to this subscription', { subId });
+        break;
       }
+
+      // One reset per invoice, enforced by the event ledger above: replaying
+      // the same invoice.paid would otherwise hand out a second quota period
+      // after the customer had already spent the first one.
+      resetUsage(user.id);
       break;
     }
   }

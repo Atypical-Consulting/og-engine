@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { UserRecord } from '../db';
 import { type RenderResult, renderCard } from '../engine/renderer';
+import { setRenderAudit } from '../middleware/render-audit';
 import { renderSchema } from '../schemas/request';
 
 const ERRORS_DOC = 'https://og-engine.com/api-reference/errors#invalid_request';
@@ -96,7 +97,7 @@ batchRoute.post('/render/batch', async (c) => {
   // Validate each item, then dispatch the ones that passed. `index` is the
   // item's position in the request, which is what errors.json reports.
   const errors: BatchItemError[] = [];
-  const dispatched: { index: number; render: Promise<RenderResult> }[] = [];
+  const dispatched: { index: number; format: string; render: Promise<RenderResult> }[] = [];
 
   items.forEach((rawItem, index) => {
     const item = renderSchema.safeParse(rawItem);
@@ -115,8 +116,25 @@ batchRoute.post('/render/batch', async (c) => {
     }
 
     const data = item.data;
+
+    // `renderSchema` is shared with /render, where `custom:<name>` is valid and
+    // resolved. Batch never called findCustomTemplate, so the string reached
+    // the renderer unresolved and getTemplate() fell back to `default` — a
+    // silently wrong, still-billed image (ATY-252). Report it as a per-item
+    // error instead, per the partial-failure contract.
+    if (data.template.startsWith('custom:')) {
+      errors.push({
+        index,
+        error: 'invalid_request',
+        message: 'Custom templates ("custom:<name>") are only supported on POST /render, not in a batch item.',
+        details: { fields: [{ field: 'template', message: 'Custom templates are not supported in batch items.' }] },
+      });
+      return;
+    }
+
     dispatched.push({
       index,
+      format: data.format,
       render: renderCard({
         title: data.title,
         description: data.description,
@@ -142,9 +160,11 @@ batchRoute.post('/render/batch', async (c) => {
   const settled = await Promise.allSettled(dispatched.map((d) => d.render));
 
   const results: RenderResult[] = [];
+  const deliveredFormats = new Set<string>();
   settled.forEach((outcome, i) => {
     if (outcome.status === 'fulfilled') {
       results.push(outcome.value);
+      deliveredFormats.add(dispatched[i].format);
       return;
     }
     // Stable slug — the raw renderer message is human text, not a code.
@@ -182,6 +202,16 @@ batchRoute.post('/render/batch', async (c) => {
 
   const zipBuffer = buildZip(files);
   const totalMs = (performance.now() - t0).toFixed(2);
+
+  // One render_history row covers the whole request (see usageTracking), so the
+  // card format is only meaningful when every delivered item agreed on one;
+  // otherwise say so rather than picking a winner. `template` stays unset for
+  // the same reason. The per-item detail lives in requestPayload under
+  // `$.items[*]`, which is how getFunnelStats() recognises a batch row.
+  setRenderAudit(c, {
+    requestPayload: raw,
+    format: deliveredFormats.size === 1 ? [...deliveredFormats][0] : 'mixed',
+  });
 
   return new Response(new Uint8Array(zipBuffer), {
     status: 200,

@@ -162,7 +162,7 @@ The quota check runs before the first render and asks whether you have room for 
 
 Because the check counts requested items and failed items are never billed, a batch is measured against its worst case. Read `details.remaining` (or [`GET /usage`](/api-reference/usage/)) and split the batch to use up the rest of a period.
 
-`X-RateLimit-Remaining` is **not** your monthly quota — it counts requests left in the current per-minute window. Read the monthly figure from [`GET /usage`](/api-reference/usage/).
+The `X-RateLimit-*` headers on the response do **not** report quota — they track the request rate limit, which counts the batch as a single request no matter how many items it contains. That is what makes batching the right way to stay under 100 requests per 60 seconds. To read quota after a batch, call [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`.
 
 ## Error Responses
 
@@ -175,7 +175,7 @@ Because the check counts requested items and failed items are never billed, a ba
 | 402 | `plan_required` | Batch endpoint not available on Free or Starter plan |
 | 429 | `quota_exceeded` | Monthly render quota already exhausted when the batch arrived |
 | 429 | `quota_exceeded` | Fewer renders remain this period than the batch requested |
-| 429 | `rate_limited` | Per-minute request window exhausted |
+| 429 | `rate_limit_exceeded` | Per-minute request window exhausted |
 | 500 | `server_error` | Internal error |
 
 ## SDK Example
