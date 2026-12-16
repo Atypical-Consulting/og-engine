@@ -58,9 +58,12 @@ export async function sendUpgradeEmail(email: string, plan: Plan): Promise<void>
     html: `
       <h2>Plan upgraded!</h2>
       <p>Your plan is now <strong>${plan}</strong> with <strong>${limit.toLocaleString()}</strong> renders/month.</p>
-      <p>Manage your subscription anytime via the billing portal:</p>
-      <pre style="background:#f0f0f0;padding:12px;border-radius:4px;overflow-x:auto;">curl https://og-engine.com/billing/portal \\
-  -H "Authorization: Bearer YOUR_API_KEY"</pre>
+      <p>Manage your subscription — change plan, update your card, or cancel — from your dashboard:</p>
+      <p><a href="https://og-engine.com/dashboard/billing"
+           style="display:inline-block;background:#38ef7d;color:#111;font-weight:bold;text-decoration:none;padding:12px 24px;border-radius:6px;margin:8px 0;">
+          Manage subscription
+        </a></p>
+      <p style="color:#888;font-size:13px;">Or copy this link: https://og-engine.com/dashboard/billing</p>
       <p><a href="https://og-engine.com/pricing">View all plans →</a></p>
     `,
   });
