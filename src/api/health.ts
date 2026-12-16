@@ -25,6 +25,35 @@ function buildInfo() {
 }
 
 /**
+ * Reports which admin credentials are *configured*, never their values.
+ *
+ * `requireAdminBearer()` answers `500` when none of a route's accepted env vars
+ * is set, and `401` when one is set but the presented bearer does not match.
+ * That split makes presence externally readable for a route gated on a single
+ * credential, and unreadable for one gated on two: `/admin/stats` accepts
+ * `ADMIN_STATS_TOKEN` *or* `ADMIN_CRON_SECRET`, so a deployment holding only
+ * `ADMIN_CRON_SECRET` answers with a `401` byte-identical to the one a fully
+ * provisioned deployment answers with. Those two states call for opposite
+ * remedies — provision a value and redeploy, versus hand out the value already
+ * running — and no external probe separates them. One read here does, which is
+ * the same reason `build` and `clientIp` are echoed.
+ *
+ * Booleans only, and the truthiness test is deliberately the one
+ * `requireAdminBearer()` applies to the same variables, so an empty string
+ * reads as unset in both places and this block cannot drift from the gate it
+ * describes. Presence is not the credential: knowing a bearer is configured
+ * brings a caller no closer to guessing it, and every route gated on one
+ * credential already discloses exactly this much by construction.
+ */
+function adminAuthInfo() {
+  return {
+    statsToken: !!process.env.ADMIN_STATS_TOKEN,
+    cronSecret: !!process.env.ADMIN_CRON_SECRET,
+    errorLogToken: !!process.env.ERROR_LOG_TOKEN,
+  };
+}
+
+/**
  * Echoes the rate limiter's own verdict on who the caller is.
  *
  * `resolveClientIp()` computes `{ key, source }` on every limited request and
@@ -51,6 +80,7 @@ healthRoute.get('/health', (c) => {
     templates: TEMPLATE_NAMES,
     version: pkg.version,
     build: buildInfo(),
+    adminAuth: adminAuthInfo(),
     clientIp: resolveClientIp(c),
   });
 });
