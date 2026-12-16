@@ -562,9 +562,10 @@ describe('POST /webhooks/stripe', () => {
       createApiKey(user.id);
       updateStripeInfo(user.id, 'cus_ab', 'sub_ab');
       incrementUsage(user.id, 31_402);
-      const { sendTierDowngradeEmail, sendUpgradeEmail } = await import('../../src/email/send');
+      const { sendDowngradeEmail, sendTierDowngradeEmail, sendUpgradeEmail } = await import('../../src/email/send');
       vi.mocked(sendTierDowngradeEmail).mockClear();
       vi.mocked(sendUpgradeEmail).mockClear();
+      vi.mocked(sendDowngradeEmail).mockClear();
       const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
 
       const app = await importWebhooksRoute();
@@ -595,6 +596,8 @@ describe('POST /webhooks/stripe', () => {
       expect(after!.calls_used).toBe(0);
       expect(sendTierDowngradeEmail).not.toHaveBeenCalled();
       expect(sendUpgradeEmail).not.toHaveBeenCalled();
+      // Kept from `dev`: the cancellation email is not reused here either.
+      expect(sendDowngradeEmail).not.toHaveBeenCalled();
       expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('already billed at the new price'));
       infoSpy.mockRestore();
     });

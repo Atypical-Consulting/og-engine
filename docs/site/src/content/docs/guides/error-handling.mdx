@@ -150,11 +150,13 @@ Returned when a background image upload is rejected.
     "feature": "batch",
     "currentPlan": "free",
     "requiredPlans": ["pro", "scale"],
-    "upgradeUrl": "https://og-engine.com/pricing"
+    "upgradeUrl": "https://og-engine.com/upgrade/pro"
   },
   "docs": "https://og-engine.com/api-reference/errors#plan_required"
 }
 ```
+
+`details.upgradeUrl` names the cheapest plan that unlocks `details.feature`, so you can send a user straight to the tier they need instead of to the pricing page.
 
 ### quota_exceeded (429)
 
