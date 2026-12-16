@@ -1,0 +1,105 @@
+name: Read orphaned Stripe event count
+
+# The read path for `GET /admin/orphaned-events` (ATY-515).
+#
+# `src/api/webhooks.ts` persists every paid Stripe event that provisioned
+# nobody, and `src/api/admin.ts` exposes the tail of that table behind
+# ERROR_LOG_TOKEN. Until this job existed the table had a write path and no
+# reader: `grep orphaned-events .github/` returned nothing, and the only way to
+# take the count was to hand ERROR_LOG_TOKEN to someone. GitHub already holds
+# the value as a repo secret — `ci.yml`'s deploy job stages it into Fly from
+# `secrets.ERROR_LOG_TOKEN` — so the read can happen here instead, and no
+# credential has to leave the repo.
+#
+# Same four conditions as `read-stripe-refusal.yml`, which is the sibling job
+# for the other ERROR_LOG_TOKEN route:
+#
+#   1. `workflow_dispatch`, no inputs. The route is hard-coded in the URL.
+#      A job taking a path or a limit is a general read channel into the admin
+#      surface for anyone with dispatch rights; the authorisation covers one
+#      read of one route.
+#   2. `permissions: {}`. ERROR_LOG_TOKEN arrives through `env:` and is never
+#      interpolated into a `run:` string.
+#   3. A count and a status code reach the log. Nothing else does. The response
+#      body stays in `response.json` and is never printed, uploaded or
+#      attached: `orphaned_stripe_events` rows carry `stripe_customer_id`,
+#      `stripe_subscription_id`, `price_id` and `event_id`, and this repo is
+#      public with world-readable Actions logs (ATY-256). `?limit=1` keeps the
+#      fetched body to a single row — `.stored` is `COUNT(*)` over the whole
+#      table and does not depend on `limit`, so the count is unaffected.
+#   4. A non-200 fails the job, so a missing or diverged secret is loud.
+#
+# Why this count may be published when `reset-free-quotas.yml`'s may not: that
+# job's `reset` field is the free-tier headcount on a monthly cron, i.e. a
+# business time series. This one is a count of provisioning defects. It names
+# no customer, and ATY-515 asks for it explicitly as the number ATY-380 needs.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: read-orphaned-events
+  cancel-in-progress: false
+
+jobs:
+  read:
+    name: GET /admin/orphaned-events (count only)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Count the orphaned Stripe events
+        env:
+          ERROR_LOG_TOKEN: ${{ secrets.ERROR_LOG_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${ERROR_LOG_TOKEN:-}" ]; then
+            echo "::error::ERROR_LOG_TOKEN is not available to this job. Set the repo secret; do not rotate the value."
+            exit 1
+          fi
+
+          # The only network call in the job, isolated in a function so the
+          # branch logic below can be exercised without it (tests/ci/).
+          fetch_count() {
+            curl -sS -o response.json -w '%{http_code}' \
+              'https://og-engine.com/admin/orphaned-events?limit=1' \
+              -H "Authorization: Bearer $ERROR_LOG_TOKEN"
+          }
+
+          # A connection-level failure prints no code at all; normalise it to
+          # 000 so it lands in the non-200 arm with a status rather than
+          # tripping errexit silently.
+          http_code=$(fetch_count) || http_code='000'
+
+          echo "Status: $http_code"
+
+          if [ "$http_code" != "200" ]; then
+            echo "::error::GET /admin/orphaned-events returned $http_code, expected 200. No count taken. Body withheld — it carries Stripe ids."
+            exit 1
+          fi
+
+          # `.stored` is the whole payload this job is allowed to read. It is
+          # validated as a non-negative integer BEFORE it is echoed, so a
+          # changed response shape cannot push arbitrary response text into a
+          # world-readable log through this echo.
+          stored=$(jq -r '.stored // empty' response.json)
+
+          if ! printf '%s' "$stored" | grep -Eq '^[0-9]+$'; then
+            echo "::error::The 200 carried no numeric .stored field. Nothing echoed — the body is never printed. Check the route's response shape."
+            exit 1
+          fi
+
+          echo "orphaned_stripe_events: $stored"
+
+          {
+            echo "## Orphaned Stripe events"
+            echo
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| HTTP status | \`$http_code\` |"
+            echo "| Rows stored | \`$stored\` |"
+            echo
+            echo "Count only. The rows themselves carry Stripe customer and subscription ids and are never printed here."
+          } >> "$GITHUB_STEP_SUMMARY"
