@@ -3,9 +3,11 @@
  * or starts being recorded without its outcome, this file fails.
  *
  * `GET /upgrade/:plan` never 404s and never 500s — an unknown plan and a plan
- * whose Payment Link is unset both answer the same 302 to `/pricing/`. From the
+ * whose Payment Link is unset both answer a 302 to the pricing page. From the
  * outside those are indistinguishable from a healthy funnel, so the outcome
  * column is the only thing standing between us and a silent revenue outage.
+ * The `#plan` fragment ATY-412 added to the sellable-plan bounce does not
+ * change that: a fragment is never sent to the server.
  */
 
 import { Hono } from 'hono';
@@ -82,7 +84,10 @@ describe('GET /upgrade/:plan — the three outcomes', () => {
     const res = await click('/upgrade/scale');
 
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe('/pricing/');
+    // The fragment is ATY-412: a known plan bounces to its own pricing card.
+    // It changes nothing here — a fragment never reaches the server, so the
+    // outcome column is still the only thing that can see this branch.
+    expect(res.headers.get('Location')).toBe('/pricing/#scale');
     expect(rows()[0]).toMatchObject({ plan: 'scale', outcome: 'bounced_no_link' });
   });
 
@@ -182,14 +187,14 @@ describe('GET /upgrade/:plan — the write can never cost us the sale', () => {
     logged.mockRestore();
   });
 
-  it('still bounces to /pricing/ when the insert fails on an unsellable plan', async () => {
+  it('still bounces to the pricing page when the insert fails on an unsellable plan', async () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
     analyticsDb().exec('DROP TABLE upgrade_clicks');
 
     const res = await click('/upgrade/scale');
 
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe('/pricing/');
+    expect(res.headers.get('Location')).toBe('/pricing/#scale');
     logged.mockRestore();
   });
 

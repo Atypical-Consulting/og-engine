@@ -172,6 +172,36 @@ describe('planGate', () => {
     expect(body.error).toBe('plan_required');
   });
 
+  it('points the refusal at the cheapest unlocking tier, not /pricing (ATY-412)', async () => {
+    const user = createUser('upgrade-url@example.com'); // free plan
+    const record = createApiKey(user.id);
+    const app = new Hono();
+    app.use('/gated', authMiddleware(), planGate('batch'));
+    app.get('/gated', (c) => c.text('ok'));
+
+    const res = await app.request('/gated', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+
+    expect(res.status).toBe(402);
+    // The whole body, not just upgradeUrl: the 402 payload is a published
+    // contract (api-reference/errors.mdx), so a key renamed or dropped while
+    // the destination changed has to fail here.
+    expect(await res.json()).toEqual({
+      error: 'plan_required',
+      message: 'This feature requires a higher plan. Your plan: free.',
+      details: {
+        feature: 'batch',
+        currentPlan: 'free',
+        requiredPlans: ['pro', 'scale'],
+        // `batch` opens at Pro, so Pro is what this refusal sells. Scale would
+        // be upselling a caller who does not need it.
+        upgradeUrl: 'https://og-engine.com/upgrade/pro',
+      },
+      docs: 'https://og-engine.com/api-reference/errors#plan_required',
+    });
+  });
+
   it('allows when plan is sufficient', async () => {
     const user = createUser('pro@example.com');
     const record = createApiKey(user.id);
@@ -358,6 +388,33 @@ describe('custom_templates gate (ATY-252)', () => {
         { feature: 'custom_templates', plan: 'free', method: 'GET', endpoint: '/templates', rejections: 1 },
       ]),
     );
+  });
+
+  // ATY-412: both refusal sites share planRequiredResponse(), so both must
+  // offer Scale — the only plan in FEATURE_GATES.custom_templates — instead of
+  // the generic pricing page. Asserted at each site rather than on the helper,
+  // because ATY-252 was a gate that was correct in the map and dead at the route.
+  it('offers /upgrade/scale when /templates refuses', async () => {
+    const key = keyFor('upgrade-url-templates@example.com', 'free');
+    const res = await templatesApp().request('/templates', body(key, { name: 'probe', layers: LAYERS }));
+
+    expect(res.status).toBe(402);
+    const json = await res.json();
+    expect(json.details.requiredPlans).toEqual(['scale']);
+    expect(json.details.upgradeUrl).toBe('https://og-engine.com/upgrade/scale');
+  });
+
+  it('offers /upgrade/scale when the custom: branch of /render refuses', async () => {
+    const key = keyFor('upgrade-url-render@example.com', 'pro');
+    const res = await renderApp().request(
+      '/render',
+      body(key, { format: 'og', template: 'custom:owned', title: 'Gate me' }),
+    );
+
+    expect(res.status).toBe(402);
+    const json = await res.json();
+    expect(json.details.requiredPlans).toEqual(['scale']);
+    expect(json.details.upgradeUrl).toBe('https://og-engine.com/upgrade/scale');
   });
 
   it('rejects custom: on /render/from-url, which never resolved it', async () => {
