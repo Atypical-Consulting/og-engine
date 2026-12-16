@@ -752,17 +752,19 @@ describe('POST /admin/reset-free-quotas', () => {
 
 describe('GET /admin/stats', () => {
   it('reports signups, plan mix, activation and time to first value', async () => {
+    // Fixture emails must sit on real-looking domains: reserved domains such as
+    // `example.com` are excluded from the funnel on purpose (ATY-144).
     // free, signed up 10d ago, activated 2h after signup, rendered again 1d ago
-    const a = seedUser('a@example.com', 'free', 240);
+    const a = seedUser('a@acme.com', 'free', 240);
     seedRender(a.user.id, a.apiKey.id, 238);
     seedRender(a.user.id, a.apiKey.id, 24);
     // starter, signed up 2d ago, activated 4h after signup
-    const b = seedUser('b@example.com', 'starter', 48);
+    const b = seedUser('b@acme.com', 'starter', 48);
     seedRender(b.user.id, b.apiKey.id, 44);
     // free, signed up 40d ago, never activated
-    seedUser('c@example.com', 'free', 960);
+    seedUser('c@acme.com', 'free', 960);
     // pro with a Stripe customer, signed up 3d ago, never activated
-    seedUser('d@example.com', 'pro', 72, 'cus_test_1');
+    seedUser('d@acme.com', 'pro', 72, 'cus_test_1');
 
     const app = await createApp();
     const res = await getStats(app, 'test_admin_secret');
@@ -787,7 +789,111 @@ describe('GET /admin/stats', () => {
     expect(body.api_keys_active).toBe(4);
     // median of a 2h and a 4h time-to-first-render
     expect(body.median_hours_signup_to_first_render).toBeCloseTo(3, 1);
+    expect(body.synthetic_users_excluded).toBe(0);
     expect(new Date(body.generated_at).toString()).not.toBe('Invalid Date');
+  });
+
+  // ATY-144: production register probes create real accounts on reserved
+  // domains. They must not land in the signup denominator.
+  it('excludes synthetic probe accounts from every counter', async () => {
+    const real = seedUser('dev@acme.com', 'free', 48);
+    seedRender(real.user.id, real.apiKey.id, 44);
+
+    const app = await createApp();
+    const before = await (await getStats(app, 'test_admin_secret')).json();
+
+    // The ATY-78 register probe, plus one of each other reserved family. The
+    // probe renders WebP on purpose: that is the counter the paywall decision
+    // hinges on, so a leak there would read as free-tier WebP demand.
+    const probe = seedUser('probe-aty112@example.invalid', 'free', 24);
+    seedRender(probe.user.id, probe.apiKey.id, 20, { output: { format: 'webp' } });
+    seedUser('smoke@example.com', 'starter', 24, 'cus_probe_1');
+    seedUser('smoke@og-engine.test', 'pro', 24);
+
+    const after = await (await getStats(app, 'test_admin_secret')).json();
+
+    // Every funnel counter is unchanged by the three synthetic signups.
+    expect(after.users_total).toBe(before.users_total);
+    expect(after.users_by_plan).toEqual(before.users_by_plan);
+    expect(after.users_created_last_7d).toBe(before.users_created_last_7d);
+    expect(after.users_created_last_30d).toBe(before.users_created_last_30d);
+    expect(after.activated_users_total).toBe(before.activated_users_total);
+    expect(after.activated_last_7d).toBe(before.activated_last_7d);
+    expect(after.active_users_last_7d).toBe(before.active_users_last_7d);
+    expect(after.renders_total).toBe(before.renders_total);
+    expect(after.renders_last_7d).toBe(before.renders_last_7d);
+    expect(after.users_with_stripe_customer_id).toBe(before.users_with_stripe_customer_id);
+    expect(after.median_hours_signup_to_first_render).toBe(before.median_hours_signup_to_first_render);
+    // Counters added after this predicate was first written (#63, #77). A new
+    // counter that forgets the filter reintroduces the bug silently.
+    expect(after.api_keys_total).toBe(before.api_keys_total);
+    expect(after.api_keys_active).toBe(before.api_keys_active);
+    expect(after.renders_by_output_format).toEqual(before.renders_by_output_format);
+    expect(after.output_format_attribution).toEqual(before.output_format_attribution);
+    expect(after.webp_users_by_plan).toEqual(before.webp_users_by_plan);
+    // The probe's WebP render in particular must not read as free-tier demand.
+    expect(after.webp_users_by_plan).toEqual([]);
+
+    // …and the exclusion is reported rather than silent.
+    expect(before.synthetic_users_excluded).toBe(0);
+    expect(after.synthetic_users_excluded).toBe(3);
+    // The probe's single render, and the probe itself as a would-be activation.
+    expect(before.synthetic_renders_excluded).toBe(0);
+    expect(after.synthetic_renders_excluded).toBe(1);
+    expect(after.synthetic_activated_users_excluded).toBe(1);
+
+    // The rows are still in the database — excluded, not deleted.
+    expect(findUserByEmail('probe-aty112@example.invalid')).not.toBeNull();
+  });
+
+  // The reason the three `synthetic_*_excluded` counters ship in the same
+  // payload as the totals they were removed from: one reading reconstructs the
+  // pre-exclusion funnel, so closing ATY-144 never needs a second reading taken
+  // against the pre-deploy build.
+  it('reports exclusions that add back to the unfiltered database counts', async () => {
+    const real = seedUser('dev@acme.com', 'free', 48);
+    seedRender(real.user.id, real.apiKey.id, 44);
+    const probe = seedUser('probe-aty112@example.invalid', 'free', 24);
+    seedRender(probe.user.id, probe.apiKey.id, 20);
+    seedRender(probe.user.id, probe.apiKey.id, 19);
+
+    const app = await createApp();
+    const body = await (await getStats(app, 'test_admin_secret')).json();
+
+    const d = getDb();
+    const countRaw = (sql: string) => (d.prepare(sql).get() as { n: number }).n;
+    const rawUsers = countRaw('SELECT COUNT(*) AS n FROM users');
+    const rawRenders = countRaw('SELECT COUNT(*) AS n FROM render_history');
+    const rawActivated = countRaw('SELECT COUNT(DISTINCT user_id) AS n FROM render_history');
+
+    expect(body.users_total + body.synthetic_users_excluded).toBe(rawUsers);
+    expect(body.renders_total + body.synthetic_renders_excluded).toBe(rawRenders);
+    expect(body.activated_users_total + body.synthetic_activated_users_excluded).toBe(rawActivated);
+
+    // Two probe renders collapse to one would-be activation, so the render and
+    // activation exclusions are genuinely separate numbers, not a duplicate.
+    expect(body.synthetic_renders_excluded).toBe(2);
+    expect(body.synthetic_activated_users_excluded).toBe(1);
+  });
+
+  // The deliberate exception to the exclusion. `split_identity_emails` gates the
+  // unique NOCASE index, which applies to probe rows as well, so filtering them
+  // out here would report the index as safe to create when it is not.
+  it('still counts synthetic rows in split_identity_emails', async () => {
+    seedUser('dev@acme.com', 'free', 48);
+    // Raw insert: `createUser` normalises on write, and the point here is a row
+    // that predates that, which is what non_canonical_rows exists to count.
+    getDb()
+      .prepare("INSERT INTO users (id, email, plan, created_at) VALUES (?, ?, 'free', datetime('now'))")
+      .run('u_probe_mixed', 'Probe-ATY112@Example.Invalid');
+
+    const app = await createApp();
+    const body = await (await getStats(app, 'test_admin_secret')).json();
+
+    expect(body.synthetic_users_excluded).toBe(1);
+    expect(body.users_total).toBe(1);
+    // Not filtered: the row is non-canonical and the index would still see it.
+    expect(body.split_identity_emails.non_canonical_rows).toBe(1);
   });
 
   it('returns zeros and a null median on an empty database', async () => {
@@ -807,8 +913,8 @@ describe('GET /admin/stats', () => {
   });
 
   it('counts revoked keys in api_keys_total but not in api_keys_active', async () => {
-    const live = seedUser('live@example.com', 'free', 10);
-    seedUser('revoked@example.com', 'free', 10);
+    const live = seedUser('live@acme.com', 'free', 10);
+    seedUser('revoked@acme.com', 'free', 10);
     getDb().prepare('UPDATE api_keys SET active = 0 WHERE user_id != ?').run(live.user.id);
 
     const app = await createApp();
@@ -818,8 +924,95 @@ describe('GET /admin/stats', () => {
     expect(body.api_keys_active).toBe(1);
   });
 
+  // ATY-396 step 1. These three counters exist because the row classes they
+  // count are invisible to every other counter on this endpoint: a key that
+  // resolves no account is never metered, so it writes no `render_history` row
+  // and moves no `calls_used`. Without this read the only honest answer to "is
+  // anyone holding an unlimited key today" is "we cannot tell".
+  describe('unpriced_api_keys', () => {
+    it('counts an active key whose user_id is NULL', async () => {
+      const orphan = seedUser('unlinked@example.com', 'free', 10);
+      seedUser('linked@example.com', 'free', 10);
+      getDb().prepare('UPDATE api_keys SET user_id = NULL WHERE id = ?').run(orphan.apiKey.id);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 1,
+        active_orphaned_user: 0,
+        active_inactive_user: 0,
+      });
+    });
+
+    it('counts an active key whose users row is gone', async () => {
+      const gone = seedUser('deleted@example.com', 'free', 10);
+      seedUser('present@example.com', 'free', 10);
+      const db = getDb();
+      // The only window in which this state is reachable: `src/db/index.ts`
+      // drops FK enforcement for the ATY-78 legacy rebuild. Reproduced exactly,
+      // because with `PRAGMA foreign_keys=ON` SQLite refuses the DELETE.
+      db.exec('PRAGMA foreign_keys=OFF');
+      db.prepare('DELETE FROM users WHERE id = ?').run(gone.user.id);
+      db.exec('PRAGMA foreign_keys=ON');
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 0,
+        active_orphaned_user: 1,
+        active_inactive_user: 0,
+      });
+    });
+
+    it('counts an active key linked to a soft-deleted account', async () => {
+      const closed = seedUser('closed@example.com', 'free', 10);
+      seedUser('open@example.com', 'free', 10);
+      // `DELETE /dashboard/account` sets `api_keys.active = 0` in the same
+      // handler, which is the only thing closing this class today. Leave the key
+      // active to count what happens if that one flag is ever missed.
+      getDb().prepare('UPDATE users SET active = 0 WHERE id = ?').run(closed.user.id);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 0,
+        active_orphaned_user: 0,
+        active_inactive_user: 1,
+      });
+    });
+
+    it('ignores revoked keys in all three classes', async () => {
+      const unlinked = seedUser('revoked-unlinked@example.com', 'free', 10);
+      const closed = seedUser('revoked-closed@example.com', 'free', 10);
+      const db = getDb();
+      db.prepare('UPDATE api_keys SET user_id = NULL, active = 0 WHERE id = ?').run(unlinked.apiKey.id);
+      db.prepare('UPDATE users SET active = 0 WHERE id = ?').run(closed.user.id);
+      db.prepare('UPDATE api_keys SET active = 0 WHERE id = ?').run(closed.apiKey.id);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 0,
+        active_orphaned_user: 0,
+        active_inactive_user: 0,
+      });
+    });
+
+    it('is all zeros on a healthy database', async () => {
+      seedUser('healthy@example.com', 'free', 10);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 0,
+        active_orphaned_user: 0,
+        active_inactive_user: 0,
+      });
+    });
+  });
+
   it('never mutates data', async () => {
-    const user = seedUser('read-only@example.com', 'free', 10);
+    const user = seedUser('read-only@acme.com', 'free', 10);
     seedRender(user.user.id, user.apiKey.id, 5);
     const db = getDb();
     const snapshot = () =>
@@ -836,17 +1029,17 @@ describe('GET /admin/stats', () => {
 
   it('breaks renders down by plan x output format and reports what it could not attribute', async () => {
     // Explicit WebP from a free user — the render the paywall decision hinges on.
-    const a = seedUser('webp@example.com', 'free', 240);
+    const a = seedUser('webp@acme.com', 'free', 240);
     seedRender(a.user.id, a.apiKey.id, 24, { output: { format: 'webp' } });
     // A real body with no `output` block: the schema defaults it to png, so this
     // is honestly attributed, not unattributed.
-    const b = seedUser('plain@example.com', 'free', 240);
+    const b = seedUser('plain@acme.com', 'free', 240);
     seedRender(b.user.id, b.apiKey.id, 48, { title: 'Hello' });
     // No body captured at all — genuinely unattributable, lands in the png bucket.
-    const c = seedUser('nobody@example.com', 'free', 240);
+    const c = seedUser('nobody@acme.com', 'free', 240);
     seedRender(c.user.id, c.apiKey.id, 72, {});
     // Batch: the format lives per item, so the top-level lookup misses it.
-    const dUser = seedUser('batch@example.com', 'free', 240);
+    const dUser = seedUser('batch@acme.com', 'free', 240);
     seedRender(
       dUser.user.id,
       dUser.apiKey.id,
@@ -855,10 +1048,10 @@ describe('GET /admin/stats', () => {
       '/render/batch',
     );
     // PDF stays free on every plan; it should still show up in the breakdown.
-    const e = seedUser('pdf@example.com', 'starter', 240);
+    const e = seedUser('pdf@acme.com', 'starter', 240);
     seedRender(e.user.id, e.apiKey.id, 24, { output: { format: 'pdf' } });
     // Outside the 30-day window — must not appear anywhere.
-    const old = seedUser('stale@example.com', 'free', 2400);
+    const old = seedUser('stale@acme.com', 'free', 2400);
     seedRender(old.user.id, old.apiKey.id, 45 * 24, { output: { format: 'webp' } });
 
     const app = await createApp();
@@ -988,6 +1181,31 @@ describe('GET /admin/stripe-price-check', () => {
     expect(starter.problems).toEqual(['Price is archived in Stripe.', 'Price is 1500 minor units, expected 1000.']);
     const scale = body.checks.find((c: { plan: string }) => c.plan === 'scale');
     expect(scale.problems).toEqual(['Price is in usd, expected eur.']);
+  });
+
+  // ATY-457. `unit_amount` alone does not say whether €99 is the total or a base
+  // VAT is added to, and ATY-456 turns on exactly that. The three values are
+  // reported verbatim, including the `unspecified` Stripe writes as a null.
+  it('reports each Price tax_behavior, defaulting a null to unspecified', async () => {
+    stripePrices.retrieve = async (id: string) => {
+      if (id === 'price_starter') return { ...livePrice(id, 1000), tax_behavior: 'inclusive' };
+      if (id === 'price_pro') return { ...livePrice(id, 3900), tax_behavior: 'exclusive' };
+      if (id === 'price_scale') return { ...livePrice(id, 9900), tax_behavior: null };
+      throw resourceMissing(id);
+    };
+
+    const res = await getPriceCheck(await createApp(), 'test_admin_secret');
+    const body = await res.json();
+    expect(
+      body.checks.map((c: { plan: string; stripe: { taxBehavior: string } }) => [c.plan, c.stripe.taxBehavior]),
+    ).toEqual([
+      ['starter', 'inclusive'],
+      ['pro', 'exclusive'],
+      ['scale', 'unspecified'],
+    ]);
+    // Reported, not judged: which behaviour is correct is a tax question, so an
+    // `exclusive` Price must not turn the money-path verdict red.
+    expect(body.ok).toBe(true);
   });
 
   it('never echoes the Stripe secret key', async () => {
@@ -1122,6 +1340,46 @@ describe('GET /admin/stripe-price-check — Payment Link linkage', () => {
     expect(tier.status).toBe('error');
     expect(tier.linkedPriceMatchesConfigured).toBeNull();
     expect(tier.problems[0]).toContain('unproven, not broken');
+  });
+
+  // ATY-457. Before this, the only read of these three on a live link came out
+  // of a Payment Link *create* response (`settingsMirroredFrom`), so answering
+  // "does Pro collect a VAT id?" cost a live write. Read-only now.
+  it("reports each live link's own tax, tax-id and address collection", async () => {
+    stripeLinks.list = [
+      { id: 'plink_starter', url: STARTER_LINK, active: true, billing_address_collection: 'required' },
+      {
+        id: 'plink_pro',
+        url: PRO_LINK,
+        active: true,
+        automatic_tax: { enabled: true },
+        tax_id_collection: { enabled: true, required: 'if_supported' },
+      },
+    ];
+
+    const { body, tier } = await linkage('pro');
+    expect(tier.taxSettings).toEqual({
+      automaticTax: true,
+      taxIdCollection: 'if_supported',
+      billingAddressCollection: 'auto',
+    });
+    // Stripe's own documented defaults, not nulls: a link that reports nothing
+    // for these fields does collect nothing, and that is the answer.
+    expect(body.paymentLinks.checks.find((c: { plan: string }) => c.plan === 'starter').taxSettings).toEqual({
+      automaticTax: false,
+      taxIdCollection: 'disabled',
+      billingAddressCollection: 'required',
+    });
+    // Still nothing a world-readable log may not carry.
+    expect(JSON.stringify(body.paymentLinks)).not.toContain('price_');
+    expect(JSON.stringify(body.paymentLinks)).not.toContain('plink_');
+  });
+
+  it('leaves the settings null for a tier with no resolved link, rather than reporting defaults', async () => {
+    const { body } = await linkage('scale');
+    // Scale has no link here. `{ automaticTax: false }` would read as "measured
+    // and off" for a link that was never found at all.
+    expect(body.paymentLinks.checks.find((c: { plan: string }) => c.plan === 'scale').taxSettings).toBeNull();
   });
 });
 
