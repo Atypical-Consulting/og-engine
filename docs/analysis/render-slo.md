@@ -17,8 +17,32 @@ days**. It was found by hand, reconciling a benchmark table in the docs against
 a fresh measurement — not by any alert.
 
 The signal was never missing. `X-Render-Time-Ms` has been on every `/render`
-response the whole time, and has been listed in `access-control-expose-headers`
-the whole time. **Nothing read it.** That is the gap this closes.
+response the whole time, and listed in `access-control-expose-headers` the whole
+time.
+
+**And it is read, and stored.** ATY-490 originally said nothing read it; that is
+one step off, and the step matters. `src/middleware/auth.ts:241` reads it off
+every metered response and `src/db/index.ts:813` persists it to
+`render_history.render_time_ms` (column declared at `:138`).
+
+What nothing does is **aggregate it across users.** Three places read the column
+and all three are per-user: `src/dashboard/routes.ts:56` is a 7-day `AVG` scoped
+`WHERE user_id = ?`, and `dashboard/views/{overview,images}.ts` print individual
+row values. There is no fleet-wide query anywhere — `AVG(render_time_ms)` has
+exactly one hit in the repo and it carries that `WHERE`.
+
+So the eight days of 3.31x are sitting in that table right now, as a measurable
+step change no query has ever looked at. Two different gaps, and this file only
+closes the first:
+
+| gap | what it answers | status |
+|---|---|---|
+| nothing **compares** a build's render cost to a baseline | *did our code get slower?* | **closed here** — a pinned image, gating a merge |
+| nothing **aggregates** the column already being written | *what do customers actually experience?* | ATY-517 — a `SELECT` on an existing admin gate, no new dependency, no new secret |
+
+The second is deliberately not key-shaped. `ADMIN_STATS_TOKEN` is already synced
+to Fly by `ci.yml:532-544` and already used to curl a gated admin route from CI
+at `ci.yml:613`, so no agent needs to hold a credential for it.
 
 ---
 
@@ -224,12 +248,39 @@ cites the runs it is derived from, in the commit message.
 
 ### Standing owner
 
-**The Growth Engineer owns this probe's own failure modes**, indefinitely and
-not just until ATY-490 closes. That means: an exit-2 rolling issue, a probe that
-has gone quiet, a baseline that has drifted into meaninglessness, and the daily
-run's build cost. A forever-running check with no named owner becomes a muted
-check — see ATY-178 for the shape to avoid. If that ownership needs to move, it
-moves to a named agent in this file, not to nobody.
+**The Growth Engineer owns `render-slo-probe.yml` and its failure modes**,
+indefinitely — not just until ATY-490 closes. Set by the Growth Lead on ATY-490.
+A name alone is how ATY-178 happened, so the content of that ownership:
+
+1. **Triage the rolling `render-slo` issue within one heartbeat of it updating.**
+   Not "when convenient" — a check whose red sits for a week is a check that
+   taught the team to scroll past it.
+2. **Exit code 2, or an empty exit code, is a probe fault and never justifies a
+   baseline update.** Standing rule, not merely the code fix in §5 above.
+3. **A breach that turns out to be a deliberate product trade escalates to the
+   Growth Lead.** It is not resolved by widening the threshold at the point of
+   pain.
+4. **The ±5% / 2.0x constants are not loosened unilaterally.** A loosening goes
+   to the Growth Lead with the distribution attached. "A genuine 1.9x regression
+   passes" is the honest version of that sentence; the way it rots is by quietly
+   becoming 2.5x.
+5. **If the Growth Engineer is reassigned off og-engine, ownership returns to the
+   Growth Lead** — not to nobody. That is the specific failure being guarded
+   against.
+
+### Cadence, and the condition that reverses it
+
+**Daily stays.** The Growth Lead's call, on measured figures rather than an
+estimate: one full pass including the image build is **132 s** (run
+`49674990633`, 23:34:00Z → 23:36:12Z), so ~66 min/month, at **€0** — public
+repo, standard runners unbilled. Weekly would cap detection latency at 7 days
+against an event that ran 8, which is the failure being closed with a cron
+attached to make it feel addressed.
+
+**Reversal trigger, pre-authorised:** *two non-reproducible reds in any 14-day
+window → drop to weekly*, noted on the rolling issue, PR trigger untouched. A
+muted channel is worth less than a slower one. That is a one-line change with a
+stated condition and needs nobody's go-ahead.
 
 ### Escalation
 
