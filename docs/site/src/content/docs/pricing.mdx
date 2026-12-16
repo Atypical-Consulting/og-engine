@@ -214,7 +214,11 @@ Render requests return `429` with error code `quota_exceeded`. `/validate` stays
 
 ### Can I downgrade?
 
-Yes. Downgrades apply at the start of the next billing cycle. You keep current features until then.
+Yes. Switch plans anytime from the Stripe customer portal (`GET /billing/portal`). Moving to a cheaper paid plan never locks you out of renders you have already paid for: your quota ceiling stays where it is until your next billing cycle starts, and the new plan's lower limit applies from that renewal, when your counter also resets to zero. Step down from Pro to Starter 31,000 renders into the month and you keep rendering against the 50,000 ceiling for the rest of that month, then start the next one on Starter's 10,000.
+
+Plan-gated endpoints are the exception — they follow the new plan immediately, not at renewal. Step below Pro and `POST /render/batch` answers `402` with error code `plan_required`; step below Scale and the `/templates` endpoints do the same.
+
+Cancelling is not the same as switching. A cancellation moves you to the Free plan straight away, with its 500 renders a month, because there is no paid period left to hold open. Upgrades are not deferred either — a higher limit applies the moment you switch. Call `GET /usage` if you want to see where your counter stands before you change anything.
 
 ### Do batch items count individually?
 
