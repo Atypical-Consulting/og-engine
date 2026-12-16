@@ -932,8 +932,8 @@ describe('GET /admin/stats', () => {
   // anyone holding an unlimited key today" is "we cannot tell".
   describe('unpriced_api_keys', () => {
     it('counts an active key whose user_id is NULL', async () => {
-      const orphan = seedUser('unlinked@example.com', 'free', 10);
-      seedUser('linked@example.com', 'free', 10);
+      const orphan = seedUser('unlinked@acme.com', 'free', 10);
+      seedUser('linked@acme.com', 'free', 10);
       getDb().prepare('UPDATE api_keys SET user_id = NULL WHERE id = ?').run(orphan.apiKey.id);
 
       const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
@@ -946,8 +946,8 @@ describe('GET /admin/stats', () => {
     });
 
     it('counts an active key whose users row is gone', async () => {
-      const gone = seedUser('deleted@example.com', 'free', 10);
-      seedUser('present@example.com', 'free', 10);
+      const gone = seedUser('deleted@acme.com', 'free', 10);
+      seedUser('present@acme.com', 'free', 10);
       const db = getDb();
       // The only window in which this state is reachable: `src/db/index.ts`
       // drops FK enforcement for the ATY-78 legacy rebuild. Reproduced exactly,
@@ -966,8 +966,8 @@ describe('GET /admin/stats', () => {
     });
 
     it('counts an active key linked to a soft-deleted account', async () => {
-      const closed = seedUser('closed@example.com', 'free', 10);
-      seedUser('open@example.com', 'free', 10);
+      const closed = seedUser('closed@acme.com', 'free', 10);
+      seedUser('open@acme.com', 'free', 10);
       // `DELETE /dashboard/account` sets `api_keys.active = 0` in the same
       // handler, which is the only thing closing this class today. Leave the key
       // active to count what happens if that one flag is ever missed.
@@ -983,8 +983,8 @@ describe('GET /admin/stats', () => {
     });
 
     it('ignores revoked keys in all three classes', async () => {
-      const unlinked = seedUser('revoked-unlinked@example.com', 'free', 10);
-      const closed = seedUser('revoked-closed@example.com', 'free', 10);
+      const unlinked = seedUser('revoked-unlinked@acme.com', 'free', 10);
+      const closed = seedUser('revoked-closed@acme.com', 'free', 10);
       const db = getDb();
       db.prepare('UPDATE api_keys SET user_id = NULL, active = 0 WHERE id = ?').run(unlinked.apiKey.id);
       db.prepare('UPDATE users SET active = 0 WHERE id = ?').run(closed.user.id);
@@ -1000,12 +1000,38 @@ describe('GET /admin/stats', () => {
     });
 
     it('is all zeros on a healthy database', async () => {
-      seedUser('healthy@example.com', 'free', 10);
+      seedUser('healthy@acme.com', 'free', 10);
 
       const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
 
       expect(body.unpriced_api_keys).toEqual({
         active_unlinked: 0,
+        active_orphaned_user: 0,
+        active_inactive_user: 0,
+      });
+    });
+
+    // The second deliberate exception to the synthetic exclusion, after
+    // `split_identity_emails`. `api_keys.email` is NOT NULL, so filtering this
+    // counter is possible — it is left off on purpose, because an unlinked probe
+    // key authenticates and renders unmetered exactly like anyone else's. This
+    // test exists so that "harmonising" the inconsistency fails loudly instead
+    // of silently shrinking an entitlement hole.
+    it('still counts a synthetic account in unpriced_api_keys', async () => {
+      seedUser('dev@acme.com', 'free', 48);
+      const probe = seedUser('probe-aty112@example.invalid', 'free', 24);
+      getDb().prepare('UPDATE api_keys SET user_id = NULL WHERE id = ?').run(probe.apiKey.id);
+
+      const body = await (await getStats(await createApp(), 'test_admin_secret')).json();
+
+      // The growth counters do exclude it — this is the same probe, same read.
+      expect(body.users_total).toBe(1);
+      expect(body.synthetic_users_excluded).toBe(1);
+      expect(body.api_keys_total).toBe(1);
+
+      // …and the entitlement alarm still sees it.
+      expect(body.unpriced_api_keys).toEqual({
+        active_unlinked: 1,
         active_orphaned_user: 0,
         active_inactive_user: 0,
       });
