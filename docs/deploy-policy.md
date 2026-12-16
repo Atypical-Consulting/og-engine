@@ -35,6 +35,14 @@ Named and excluded, with the reason:
 - `container-memory-probe.yml`, `container-render-probe.yml`,
   `dependency-submission.yml` — build and measure in the runner; no production
   credential.
+- `read-stripe-refusal.yml`, `read-orphaned-events.yml` — dispatch-only reads of
+  the two `ERROR_LOG_TOKEN` admin routes. They carry a production credential but
+  issue one `GET` each against a hard-coded route and mutate nothing, so there is
+  nothing to walk back. What they *can* do is publish to a world-readable log, so
+  their limit is what reaches it: `read-stripe-refusal.yml` prints only
+  `/admin/payment-links/` rows with Stripe ids masked, and
+  `read-orphaned-events.yml` prints a count and a status code and never the body
+  (ATY-256, ATY-515). Both are asserted in `tests/ci/`.
 
 ## Before you dispatch
 
