@@ -93,7 +93,7 @@ export default defineConfig({
                   name: 'Free',
                   price: '0',
                   priceCurrency: 'EUR',
-                  description: '500 renders/month, all fonts, all formats, all templates',
+                  description: '500 renders/month — PNG, WebP and PDF output, all 53 fonts, all 6 formats, all 13 templates',
                 },
                 {
                   '@type': 'Offer',
@@ -114,7 +114,7 @@ export default defineConfig({
                   name: 'Scale',
                   price: '99',
                   priceCurrency: 'EUR',
-                  description: '200,000 renders/month with custom templates and dedicated support',
+                  description: '200,000 renders/month with custom JSON templates and priority email support',
                 },
               ],
               featureList: [
