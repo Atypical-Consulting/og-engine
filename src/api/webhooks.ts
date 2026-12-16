@@ -52,6 +52,18 @@ function dropped(event: Stripe.Event, reason: string, detail: Record<string, unk
   );
 }
 
+// An event type with no `case` at all. This is the gap the other three helpers
+// could not describe: `stale()` and `dropped()` are only ever reached from
+// inside a handled case, so a type we never wrote a branch for fell straight out
+// of the switch, answered 200, wrote nothing and logged nothing — and Stripe,
+// seeing a 2xx, never retried it. `invoice.payment_failed` went unhandled that
+// way. Warn rather than error: unlike a drop, nothing was charged and nothing
+// was refused, the endpoint simply has no opinion yet. The line's whole job is
+// to make the next missing branch findable by type and event id.
+function unhandled(event: Stripe.Event): void {
+  console.warn(`[webhooks] no handler for ${event.type} (${event.id}) — answered 200 without acting`);
+}
+
 /**
  * Record an event that cost the customer money and provisioned nothing, so it
  * survives the log retention window.
@@ -376,5 +388,9 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       resetUsage(user.id);
       break;
     }
+
+    default:
+      unhandled(event);
+      break;
   }
 }
