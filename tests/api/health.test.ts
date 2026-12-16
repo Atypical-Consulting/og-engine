@@ -66,6 +66,56 @@ describe('GET /health', () => {
     delete process.env.FLY_IMAGE_REF;
   });
 
+  // `/admin/stats` accepts ADMIN_STATS_TOKEN *or* ADMIN_CRON_SECRET, so a
+  // deployment holding only the cron secret answers 401 exactly as a fully
+  // provisioned one does. The two states need opposite remedies and no external
+  // probe separates them. See src/api/health.ts.
+  describe('admin credential presence', () => {
+    const VARS = ['ADMIN_STATS_TOKEN', 'ADMIN_CRON_SECRET', 'ERROR_LOG_TOKEN'] as const;
+    const ORIGINAL = Object.fromEntries(VARS.map((name) => [name, process.env[name]]));
+
+    afterEach(() => {
+      for (const name of VARS) {
+        if (ORIGINAL[name] === undefined) delete process.env[name];
+        else process.env[name] = ORIGINAL[name];
+      }
+    });
+
+    it('separates a stats-token deployment from a cron-secret-only one', async () => {
+      process.env.ADMIN_CRON_SECRET = 'cron-value';
+      delete process.env.ADMIN_STATS_TOKEN;
+      delete process.env.ERROR_LOG_TOKEN;
+
+      const body = await (await app.request('/health')).json();
+      expect(body.adminAuth).toEqual({ statsToken: false, cronSecret: true, errorLogToken: false });
+
+      process.env.ADMIN_STATS_TOKEN = 'stats-value';
+      const provisioned = await (await app.request('/health')).json();
+      expect(provisioned.adminAuth.statsToken).toBe(true);
+    });
+
+    // requireAdminBearer() filters on `!!value`, so an empty string never
+    // authenticates. If this block ever reported it as present, /health would
+    // claim a credential works that the gate rejects.
+    it('reads an empty string as unset, exactly as the gate does', async () => {
+      process.env.ADMIN_STATS_TOKEN = '';
+      const body = await (await app.request('/health')).json();
+      expect(body.adminAuth.statsToken).toBe(false);
+    });
+
+    // The one assertion that must never stop holding: this route is public.
+    it('never serialises a credential value', async () => {
+      for (const name of VARS) process.env[name] = `super-secret-${name}`;
+      const raw = await (await app.request('/health')).text();
+      for (const name of VARS) expect(raw).not.toContain(`super-secret-${name}`);
+      expect(JSON.parse(raw).adminAuth).toEqual({
+        statsToken: true,
+        cronSecret: true,
+        errorLogToken: true,
+      });
+    });
+  });
+
   // The limiter resolves {key, source} per request and then drops `source`.
   // Echoing it here is what makes "is the key caller-controlled?" one curl
   // instead of an inference across several rate-limited requests, two of whose
