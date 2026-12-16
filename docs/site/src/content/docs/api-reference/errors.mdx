@@ -244,7 +244,7 @@ The monthly render quota on your account has been exhausted. The ceiling that wa
 | `details.periodStart` | ISO 8601 timestamp of when the **current** period began — not when it resets |
 | `details.upgradeUrl` | Where to change plan |
 
-**Fix:** [Upgrade your plan](/pricing/), or wait for the period to roll over. The payload reports `periodStart`, the beginning of the current period — it carries **no** reset timestamp, so do not try to read one out of the response. Paid plans reset when Stripe settles the next invoice, on your subscription's billing anniversary; free plans reset on the 1st of each month at 00:05 UTC. Remember that `/validate` is always free and does not count toward your quota.
+**Fix:** [Upgrade your plan](/pricing/), or wait for the period to roll over. The payload reports `periodStart`, the beginning of the current period — it carries **no** reset timestamp, so do not try to read one out of the response. Paid plans reset when Stripe settles the next invoice, on your subscription's billing anniversary. Free plan quotas reset on your first request in a new UTC month, and a scheduled sweep on the 1st at 00:05 UTC catches any account that has not called since. Remember that `/validate` is always free and does not count toward your quota.
 
 Branch on `error`, never on the status code alone — all three 429s below would otherwise collapse into one case:
 
@@ -333,7 +333,7 @@ These headers describe the **request rate limit**, not your monthly render quota
 
 These are two separate limits. The headers above track how fast you are calling the API. Your monthly render quota is a different counter: it is keyed to your account, while these headers are keyed to your IP address. No response header reports quota, and no header value changes when you upgrade your plan.
 
-**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary; Free plan quotas reset on the 1st of each month at 00:05 UTC.
+**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary. Free plan quotas reset on your first request in a new UTC month, and a scheduled sweep on the 1st at 00:05 UTC catches any account that has not called since.
 
 ## Next Steps
 

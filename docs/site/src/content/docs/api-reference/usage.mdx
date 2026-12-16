@@ -100,7 +100,7 @@ A customer who stepped down from Pro to Starter 31,402 renders into the month:
 
 `usage.byFormat` counts one entry per request, so a `/render/batch` request contributes a single entry — keyed by the card format its items shared, or `mixed` when they differ.
 
-`quota.periodStart` is the start of the current period, not a reset time — it is stamped when the counter resets. The response does not carry a reset timestamp. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary; Free plan quotas reset on the 1st of each month at 00:05 UTC.
+`quota.periodStart` is the start of the current period, not a reset time — it is stamped when the counter resets. The response does not carry a reset timestamp. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary. Free plan quotas reset on your first request in a new UTC month, and a scheduled sweep on the 1st at 00:05 UTC catches any account that has not called since.
 
 `quota.limit` is always the ceiling you can render against right now. Read it — not `quota.planLimit` — when you are deciding whether the next call will succeed. The two differ only after a step-down to a cheaper paid plan: moving down never takes away renders you have already paid for, so your ceiling stays where it was until your next invoice is paid, and the new plan's limit takes over when the counter resets to zero. While that is true, `quota.heldUntilInvoicePaid` is `true` and `quota.planLimit` reports the limit that is coming. Both fields are absent at every other time, including after a cancellation — a cancellation moves you to the Free plan immediately and has no paid period left to hold open.
 
