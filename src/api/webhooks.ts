@@ -373,7 +373,12 @@ async function handleEvent(stripe: Stripe, event: Stripe.Event, eventCreated: nu
       // One reset per invoice, enforced by the event ledger above: replaying
       // the same invoice.paid would otherwise hand out a second quota period
       // after the customer had already spent the first one.
-      resetUsage(user.id);
+      //
+      // The timestamp is the renewal boundary. resetUsage also re-derives
+      // calls_limit from the live plan, which is where a deferred downgrade
+      // lands (ATY-337), and records this invoice so a plan switch delivered
+      // after it is not deferred into a period that is already billed.
+      resetUsage(user.id, eventCreated);
       break;
     }
   }

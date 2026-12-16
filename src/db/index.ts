@@ -37,6 +37,15 @@ export interface UserRecord {
   stripe_subscription_status: string | null;
   /** `event.created` (unix seconds) of that event; the ordering watermark. */
   stripe_event_created: number | null;
+  /**
+   * `event.created` (unix seconds) of the `invoice.paid` that opened the
+   * current quota period, or null if no invoice has ever opened one.
+   *
+   * The renewal-boundary watermark. It is the only thing that tells a
+   * mid-period downgrade — which must be deferred (ATY-337) — from one Stripe
+   * generated for a period this account has already been billed for.
+   */
+  period_event_created: number | null;
 }
 
 export interface SessionRecord {
@@ -239,17 +248,23 @@ function createIndexes(d: SqliteDatabase): void {
   // Ordering watermark for subscription-lifecycle events. Stripe does not
   // guarantee ordering, so a retried `updated` must not undo a `deleted`.
   //
-  // Rollback path: both columns are nullable and additive, and no code outside
-  // applySubscriptionTransition() reads them, so reverting the commit is a
-  // complete rollback — an older binary ignores the columns and the extra
-  // table. To also drop the schema (SQLite >= 3.35, shipped in Bun and
+  // `period_event_created` is the same idea one level down: the renewal
+  // boundary itself, so a downgrade can tell "mid-period, defer the quota drop"
+  // from "the new period is already paid for, apply it" (ATY-337).
+  //
+  // Rollback path: all three columns are nullable and additive, and no code
+  // outside applySubscriptionTransition()/resetUsage() reads them, so reverting
+  // the commit is a complete rollback — an older binary ignores the columns and
+  // the extra table. To also drop the schema (SQLite >= 3.35, shipped in Bun and
   // better-sqlite3):
   //   DROP TABLE IF EXISTS stripe_events;
   //   DROP TABLE IF EXISTS orphaned_stripe_events;
   //   ALTER TABLE users DROP COLUMN stripe_subscription_status;
   //   ALTER TABLE users DROP COLUMN stripe_event_created;
+  //   ALTER TABLE users DROP COLUMN period_event_created;
   addColumnIfMissing(d, 'users', 'stripe_subscription_status', 'TEXT');
   addColumnIfMissing(d, 'users', 'stripe_event_created', 'INTEGER');
+  addColumnIfMissing(d, 'users', 'period_event_created', 'INTEGER');
   enforceEmailCaseInsensitivity(d);
 }
 
@@ -454,11 +469,12 @@ export function createUser(email: string, plan: Plan = 'free'): UserRecord {
     active: 1,
     stripe_subscription_status: null,
     stripe_event_created: null,
+    period_event_created: null,
   };
 
   d.prepare(`
-    INSERT INTO users (id, email, plan, stripe_customer_id, stripe_subscription_id, calls_limit, calls_used, period_start, created_at, active, stripe_subscription_status, stripe_event_created)
-    VALUES ($id, $email, $plan, $stripe_customer_id, $stripe_subscription_id, $calls_limit, $calls_used, $period_start, $created_at, $active, $stripe_subscription_status, $stripe_event_created)
+    INSERT INTO users (id, email, plan, stripe_customer_id, stripe_subscription_id, calls_limit, calls_used, period_start, created_at, active, stripe_subscription_status, stripe_event_created, period_event_created)
+    VALUES ($id, $email, $plan, $stripe_customer_id, $stripe_subscription_id, $calls_limit, $calls_used, $period_start, $created_at, $active, $stripe_subscription_status, $stripe_event_created, $period_event_created)
   `).run(record);
 
   return record;
@@ -595,9 +611,34 @@ export function updatePlan(userId: string, plan: Plan): void {
   d.prepare('UPDATE users SET plan = ?, calls_limit = ? WHERE id = ?').run(plan, PLAN_LIMITS[plan], userId);
 }
 
-export function resetUsage(userId: string): void {
+/**
+ * Opens a fresh quota period on a paid invoice: clears the meter and re-derives
+ * `calls_limit` from the plan the account is actually on.
+ *
+ * Re-deriving the limit here is what makes a deferred downgrade finally land.
+ * `applySubscriptionTransition` keeps the old, higher ceiling on a mid-period
+ * step-down so the customer is not 429'd on capacity they already paid for
+ * (ATY-337); `invoice.paid` is the boundary at which the lower ceiling is
+ * genuinely owed, so this is the one place that lowers it.
+ *
+ * `eventCreated` is the Stripe timestamp of that invoice. It is recorded so a
+ * `customer.subscription.updated` arriving *after* the boundary — Stripe does
+ * not order the two — can see that the period it would have deferred into has
+ * already been billed, and apply its drop immediately instead. `MAX` so a
+ * replayed older invoice cannot walk the watermark backwards.
+ */
+export function resetUsage(userId: string, eventCreated = 0): void {
   const d = getDb();
-  d.prepare('UPDATE users SET calls_used = 0, period_start = ? WHERE id = ?').run(new Date().toISOString(), userId);
+  const row = d.prepare('SELECT plan FROM users WHERE id = ?').get(userId) as { plan: Plan } | undefined;
+  if (!row) return;
+  d.prepare(
+    `UPDATE users
+        SET calls_used = 0,
+            period_start = ?,
+            calls_limit = ?,
+            period_event_created = MAX(COALESCE(period_event_created, 0), ?)
+      WHERE id = ?`,
+  ).run(new Date().toISOString(), PLAN_LIMITS[row.plan], eventCreated, userId);
 }
 
 export function resetFreeQuotas(): number {
@@ -765,6 +806,9 @@ export function countOrphanedStripeEvents(): number {
  * cancelled customer back on a paid plan. Entitlement has to converge on the
  * newest event, not the last one to arrive.
  *
+ * The plan label always follows the event. The *quota ceiling* does not: see
+ * `deferredCallsLimit` below for why a mid-period step-down keeps the old one.
+ *
  * Returns `false` when the event was stale and nothing was written.
  */
 export function applySubscriptionTransition(
@@ -773,8 +817,16 @@ export function applySubscriptionTransition(
 ): boolean {
   const d = getDb();
   const row = d
-    .prepare('SELECT stripe_subscription_status AS status, stripe_event_created AS created FROM users WHERE id = ?')
-    .get(userId) as { status: string | null; created: number | null } | undefined;
+    .prepare(
+      `SELECT stripe_subscription_status AS status,
+              stripe_event_created AS created,
+              calls_limit AS callsLimit,
+              period_event_created AS periodCreated
+         FROM users WHERE id = ?`,
+    )
+    .get(userId) as
+    | { status: string | null; created: number | null; callsLimit: number; periodCreated: number | null }
+    | undefined;
   if (!row) return false;
 
   const lastApplied = row.created ?? 0;
@@ -793,8 +845,50 @@ export function applySubscriptionTransition(
 
   d.prepare(
     'UPDATE users SET plan = ?, calls_limit = ?, stripe_subscription_status = ?, stripe_event_created = ? WHERE id = ?',
-  ).run(opts.plan, PLAN_LIMITS[opts.plan], opts.status, opts.eventCreated, userId);
+  ).run(
+    opts.plan,
+    deferredCallsLimit(opts, { callsLimit: row.callsLimit, periodCreated: row.periodCreated }),
+    opts.status,
+    opts.eventCreated,
+    userId,
+  );
   return true;
+}
+
+/**
+ * The `calls_limit` a transition should write — the new plan's, except when
+ * lowering it now would bill the customer for capacity and then take it away.
+ *
+ * A Pro subscriber 31,402 renders into the month who moves to Starter used to
+ * get `calls_limit = 10_000` on the spot, which the auth middleware reads as
+ * `calls_used >= calls_limit` and answers `429 quota_exceeded` — for the rest of
+ * a period they had already paid €39 for (ATY-337). So a step-down keeps the
+ * ceiling it had; `resetUsage` re-derives it from the live plan at the next
+ * `invoice.paid`, which is when the smaller plan is actually what was bought.
+ *
+ * Two cases deliberately apply the drop immediately:
+ *
+ * - **A terminal status** (`customer.subscription.deleted`). There is no paid
+ *   period left to protect and no future `invoice.paid` to converge at, so
+ *   deferring would hand out Pro capacity for free, indefinitely.
+ * - **An event older than the current period's invoice.** Stripe emits the
+ *   plan switch and the renewal invoice at a boundary without ordering them. If
+ *   the invoice that opened this period was generated *at or after* this event,
+ *   the period has already been billed at the new price and owes the new
+ *   ceiling. A null watermark means no invoice has ever opened a period here,
+ *   which is not a boundary — defer.
+ *
+ * Raising the limit is never deferred: more capacity cannot strand anyone.
+ */
+function deferredCallsLimit(
+  opts: { plan: Plan; status: string; eventCreated: number },
+  current: { callsLimit: number; periodCreated: number | null },
+): number {
+  const newLimit = PLAN_LIMITS[opts.plan];
+  if (newLimit >= current.callsLimit) return newLimit;
+  if (TERMINAL_SUBSCRIPTION_STATUSES.has(opts.status)) return newLimit;
+  if (current.periodCreated !== null && current.periodCreated >= opts.eventCreated) return newLimit;
+  return current.callsLimit;
 }
 
 // ─── Render History ──────────────────────────────────────────
