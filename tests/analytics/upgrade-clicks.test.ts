@@ -68,14 +68,45 @@ function rows(): UpgradeClickRecord[] {
   return analyticsDb().prepare('SELECT * FROM upgrade_clicks ORDER BY created_at, plan').all() as UpgradeClickRecord[];
 }
 
+/**
+ * Asserts an anonymous buyer reached Stripe.
+ *
+ * This read `toBe(PRO_LINK)` — a bare link — until ATY-562, because an
+ * anonymous buyer had no identity to carry. The hop now carries a checkout
+ * claim, which is what hands a logged-out buyer the key they paid for when
+ * they come back. The link is asserted by shape rather than by value, since
+ * the claim id is minted per request.
+ *
+ * What this file is about does not change: the click row and its outcome
+ * column are still the only things that can see a silent revenue outage.
+ */
+function expectReachedStripe(location: string | null, link: string): void {
+  const url = new URL(location ?? '');
+  expect(url.origin + url.pathname).toBe(link);
+  expect(url.searchParams.get('client_reference_id')).toMatch(/^claim_[0-9a-f-]{36}$/);
+}
+
+/** The claim secret the hop planted, which must never reach a click row. */
+function claimSecretFrom(res: Response): string | undefined {
+  return (res.headers.get('Set-Cookie') ?? '').match(/oge_claim=([^;]+)/)?.[1];
+}
+
 describe('GET /upgrade/:plan — the three outcomes', () => {
   it('records to_stripe when the buyer actually reaches Stripe', async () => {
     const res = await click('/upgrade/pro');
 
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe(PRO_LINK);
+    expectReachedStripe(res.headers.get('Location'), PRO_LINK);
     expect(rows()).toHaveLength(1);
     expect(rows()[0]).toMatchObject({ plan: 'pro', outcome: 'to_stripe' });
+
+    // ATY-562: a claim is a credential, so no half of it may land in an
+    // analytics row. Asserted over the whole row rather than a column list, so
+    // a future column that carried one fails here — in the file that owns the
+    // click row — rather than in a security review after the fact.
+    const row = JSON.stringify(rows()[0]);
+    expect(row).not.toContain('claim_');
+    expect(row).not.toContain(claimSecretFrom(res) as string);
   });
 
   it('records bounced_no_link when the plan is sellable but its Payment Link is unset', async () => {
@@ -165,7 +196,7 @@ describe('GET /upgrade/:plan — what we refuse to count', () => {
 
     const res = await click('/upgrade/pro');
 
-    expect(res.headers.get('Location')).toBe(PRO_LINK);
+    expectReachedStripe(res.headers.get('Location'), PRO_LINK);
     expect(rows()).toHaveLength(0);
   });
 });
