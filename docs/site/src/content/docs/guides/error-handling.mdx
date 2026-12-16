@@ -228,7 +228,7 @@ Two different `429`s can stop you, and they need different handling. Branch on t
 
 1. Retrying will not help. The counter is monthly, and `X-RateLimit-Reset` tells you nothing about it
 2. Poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit` to see this coming — no response header reports quota
-3. [Upgrade your plan](/pricing/) to restore capacity immediately, or wait for the reset: paid plans reset when Stripe settles your next invoice, the Free plan resets on the 1st of each month at 00:05 UTC
+3. [Upgrade your plan](/pricing/) to restore capacity immediately, or wait for the reset: paid plans reset when Stripe settles your next invoice, the Free plan resets on your first request in a new UTC month
 
 The `/validate` endpoint is **not** metered and does not consume your render quota. Use it freely even when you are near your quota — it is still subject to the 100-requests-per-minute request limit.
 

@@ -23,7 +23,7 @@ head:
             "name": "Does unused OG Engine quota roll over?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. Quotas reset to zero on your subscription's billing anniversary (paid plans) or on the 1st of each month at 00:05 UTC (Free plan)."
+              "text": "No. Quotas reset to zero on your subscription's billing anniversary (paid plans), and the Free plan resets on your first request in a new UTC month."
             }
           },
           {
@@ -178,7 +178,7 @@ All plans share the same engine — same speed, same quality, same fonts, same f
 
 These are two separate limits.
 
-**Monthly quota** — how many renders your plan includes. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary — the day your paid plan started, which is not always the day you created your account. Free plan quotas reset on the 1st of each month at 00:05 UTC.
+**Monthly quota** — how many renders your plan includes. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary — the day your paid plan started, which is not always the day you created your account. Free plan quotas reset on your first request in a new UTC month, and a scheduled sweep on the 1st at 00:05 UTC catches any account that has not called since.
 
 **Request rate limit** — how fast you may call the API. `/render`, `/render/batch`, `/render/from-url` and `/validate` are limited to **100 requests per 60 seconds per IP address**. This applies on every plan, including paid plans, and it is independent of your remaining monthly quota.
 
@@ -206,7 +206,7 @@ Yes. You immediately get the higher quota and new features. Billing is prorated 
 
 ### Does unused quota roll over?
 
-No. Quotas reset to zero on your subscription's billing anniversary (paid plans) or on the 1st of each month at 00:05 UTC (Free plan).
+No. Quotas reset to zero on your subscription's billing anniversary (paid plans), and the Free plan resets on your first request in a new UTC month.
 
 ### What happens when I exceed my quota?
 

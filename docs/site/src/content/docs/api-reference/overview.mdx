@@ -43,7 +43,7 @@ Content-Type: multipart/form-data
 
 ## Rate Limiting
 
-Render quota is metered monthly. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary; free plans reset on the 1st of each month at 00:05 UTC. Each successful `/render` or `/render/batch` call consumes quota. `/validate` calls never consume quota, but they are not unlimited: like the render endpoints, `/validate` is rate limited to 100 requests per minute per IP.
+Render quota is metered monthly. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary. Free plan quotas reset on your first request in a new UTC month, and a scheduled sweep on the 1st at 00:05 UTC catches any account that has not called since. Each successful `/render` or `/render/batch` call consumes quota. `/validate` calls never consume quota, but they are not unlimited: like the render endpoints, `/validate` is rate limited to 100 requests per minute per IP.
 
 | Plan | Monthly Renders | Batch | Custom Templates |
 |---|---|---|---|
