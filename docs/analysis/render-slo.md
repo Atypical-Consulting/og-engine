@@ -201,7 +201,30 @@ it turns out too tight. A flag is reversible in one edit.
 |---|---|---|
 | **PR** touching `bun.lock`, `package.json`, `src/engine/**`, the render routes, `fonts/**`, `Dockerfile`, or the probe | The failing check **plus a comment on the PR** | The reviewer is already looking. Comment only on a breach — a green comment on every lockfile PR is how a channel gets muted. |
 | **Daily schedule** (05:17 UTC) | **One rolling GitHub issue** labelled `render-slo` | Nobody reads a failed scheduled Actions run. An issue is the channel this team actually works from. Same mechanism as `reset-free-quotas-watchdog.yml`. |
-| **`workflow_dispatch`** | Job summary + artifact | On-demand, no alert. |
+| **`workflow_dispatch`** | Job summary + artifact, **and the rolling issue on a breach** | On-demand. It reports like a schedule because it is the only way to exercise the filing path on purpose — see below. |
+
+#### Why `workflow_dispatch` files too
+
+Originally it did not: the two filing steps were gated on `schedule` alone, so a
+manual run reported to the job summary and nowhere else. That left the filing
+path unexercisable, because the breach step fires only on an actual breach and a
+green scheduled run never reaches it. Twenty-eight unit tests covered the
+decision logic and nothing had ever called `issues.create` or
+`listForRepo({ labels: 'render-slo' })` against the real API — the first live
+invocation would have been the morning of a real breach, through the one channel
+nobody watches. That is the shape of failure this whole document exists to end,
+so it was not an acceptable place to leave it (ATY-545).
+
+Both gates now accept `workflow_dispatch`. To re-prove the path after changing
+either filing step: falsify one `linux/amd64` baseline on a branch so the probe
+exits 1, dispatch the workflow at that branch, confirm the issue arrives, then
+**revert the falsified baseline and close the demonstration issue** so the
+rolling thread is clean before the next cron. A demonstration issue left open
+makes the next real breach append to a fake one.
+
+The cost is that any dispatch breach now files. That is the correct behaviour: a
+breach is a breach whoever pressed the button. If you are dispatching to collect
+figures rather than to gate, the run is green and files nothing.
 
 ### Three outcomes, three messages
 
@@ -220,6 +243,23 @@ will reasonably update a baseline, which pins a fiction. The exit-2 thread is
 separate from the breach thread for the same reason: a silently broken daily
 probe is the exact failure shape ATY-490 exists to end, so it gets its own card
 rather than reading as more of an ongoing regression.
+
+#### The exit code must survive `bash -e`
+
+The probe step ends with `|| code=$?`, and that is not decoration. GitHub runs a
+`run:` body as `bash -e {0}`, so `-e` arrives from the shell invocation and
+`set -uo pipefail` does not clear it. Written as a bare command, a non-zero probe
+aborts the script on the probe line, `echo "exit_code=$?"` never executes, and
+the step publishes **no output at all**. Every gate below then compares against
+the empty string, so a breach silently takes the "probe never ran" branch: no PR
+comment, no rolling issue, and a job summary that says nothing was measured
+about a run that measured fine and caught a real regression.
+
+This was live from `78eae37` until ATY-545 found it. Across the 12 runs that
+ever executed a job, the breach step was skipped 12 times, because `exit_code`
+could only ever be `0` or empty — never `1` or `2`. The alerting was off for the
+whole window. If you touch that step, dispatch a falsified-baseline run and
+confirm the issue still arrives.
 
 `bun.lock` is the **first** path trigger because that is how the regression
 arrived. A render-path probe that does not trigger on dependency changes would
