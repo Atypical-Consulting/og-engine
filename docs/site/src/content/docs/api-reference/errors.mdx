@@ -219,7 +219,7 @@ Three distinct errors share this status, and they are not interchangeable. `quot
 
 #### `quota_exceeded`
 
-Your plan's monthly render quota has been exhausted.
+The monthly render quota on your account has been exhausted. The ceiling that was checked is `details.limit`, which is your plan's included renders unless a higher one is still being held for you — see [Usage](/api-reference/usage/).
 
 ```json
 {
@@ -238,9 +238,9 @@ Your plan's monthly render quota has been exhausted.
 
 | Field | Meaning |
 |---|---|
-| `details.limit` | Renders included in your plan for one monthly period |
+| `details.limit` | The ceiling that was checked — renders included in your plan, unless a higher ceiling from a plan you left is still being held until your next invoice is paid |
 | `details.used` | Renders metered so far in the current period |
-| `details.plan` | Plan in force — `free`, `starter`, `pro` or `scale` |
+| `details.plan` | Plan in force for features and billing — `free`, `starter`, `pro` or `scale`. While a ceiling is held this is the plan you moved to, not the plan `details.limit` came from |
 | `details.periodStart` | ISO 8601 timestamp of when the **current** period began — not when it resets |
 | `details.upgradeUrl` | Where to change plan |
 
@@ -333,7 +333,7 @@ These headers describe the **request rate limit**, not your monthly render quota
 
 These are two separate limits. The headers above track how fast you are calling the API. Your monthly render quota is a different counter: it is keyed to your account, while these headers are keyed to your IP address. No response header reports quota, and no header value changes when you upgrade your plan.
 
-**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:05 UTC.
+**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary; Free plan quotas reset on the 1st of each month at 00:05 UTC.
 
 ## Next Steps
 

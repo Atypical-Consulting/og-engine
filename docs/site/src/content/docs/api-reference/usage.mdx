@@ -40,6 +40,43 @@ curl https://og-engine.com/usage \
     "byFormat": {
       "og": 118,
       "twitter": 24
+    },
+    "byTemplate": {
+      "(none)": 120,
+      "blog-hero": 22
+    }
+  }
+}
+```
+
+### Response — ceiling held after a mid-period step-down
+
+A customer who stepped down from Pro to Starter 31,402 renders into the month:
+
+```json
+{
+  "plan": "starter",
+  "quota": {
+    "limit": 50000,
+    "used": 31402,
+    "remaining": 18598,
+    "periodStart": "2026-12-01T00:00:00.000Z",
+    "planLimit": 10000,
+    "heldUntilInvoicePaid": true
+  },
+  "usage": {
+    "total": 31402,
+    "byEndpoint": {
+      "/render": 30000,
+      "/render/batch": 1402
+    },
+    "byFormat": {
+      "og": 28000,
+      "twitter": 3402
+    },
+    "byTemplate": {
+      "(none)": 29000,
+      "social-card": 2402
     }
   }
 }
@@ -50,19 +87,26 @@ curl https://og-engine.com/usage \
 | Field | Type | Description |
 |---|---|---|
 | `plan` | string | Current plan: `free`, `starter`, `pro`, or `scale` |
-| `quota.limit` | number | Total monthly render quota for your plan |
+| `quota.limit` | number | The ceiling you can render against right now. Equal to your plan's limit unless a ceiling is being held above it |
 | `quota.used` | number | Renders consumed in the current period |
 | `quota.remaining` | number | Renders remaining (`limit - used`, floored at `0`) |
 | `quota.periodStart` | string | ISO 8601 timestamp of when the current quota period **began** |
+| `quota.planLimit` | number | Catalogue limit of the plan named in `plan`. Present only while your ceiling is held above it |
+| `quota.heldUntilInvoicePaid` | boolean | `true` while you are rendering against a ceiling carried over from a plan you have left. Present only while that is the case |
 | `usage.total` | number | Total recorded renders in your history |
 | `usage.byEndpoint` | object | Render counts keyed by endpoint path |
 | `usage.byFormat` | object | Render counts keyed by **card** format (`og`, `twitter`, `square`, ...), not by output file type |
+| `usage.byTemplate` | object | Render counts keyed by template name, with `(none)` counting renders that named no template |
 
 `usage.byFormat` counts one entry per request, so a `/render/batch` request contributes a single entry — keyed by the card format its items shared, or `mixed` when they differ.
 
-`quota.periodStart` is the start of the current period, not a reset time — it is stamped when the counter resets. The response does not carry a reset timestamp. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:00 UTC.
+`quota.periodStart` is the start of the current period, not a reset time — it is stamped when the counter resets. The response does not carry a reset timestamp. Paid plan quotas reset when Stripe settles your next invoice, on your subscription's billing anniversary; Free plan quotas reset on the 1st of each month at 00:05 UTC.
 
-`usage.byEndpoint` and `usage.byFormat` are computed from your full render history, so `usage.total` can exceed `quota.used` once a period has rolled over. Use `quota.*` for anything that needs to know how much capacity is left.
+`quota.limit` is always the ceiling you can render against right now. Read it — not `quota.planLimit` — when you are deciding whether the next call will succeed. The two differ only after a step-down to a cheaper paid plan: moving down never takes away renders you have already paid for, so your ceiling stays where it was until your next invoice is paid, and the new plan's limit takes over when the counter resets to zero. While that is true, `quota.heldUntilInvoicePaid` is `true` and `quota.planLimit` reports the limit that is coming. Both fields are absent at every other time, including after a cancellation — a cancellation moves you to the Free plan immediately and has no paid period left to hold open.
+
+Plan-gated endpoints do not follow the hold. `POST /render/batch` and the `/templates` endpoints answer to the plan named in `plan` from the moment you switch, so a held ceiling never means held features. See [Pricing & Limits](/pricing/).
+
+`usage.byEndpoint`, `usage.byFormat` and `usage.byTemplate` are computed from your full render history, so `usage.total` can exceed `quota.used` once a period has rolled over. Use `quota.*` for anything that needs to know how much capacity is left.
 
 ## Error Responses
 
@@ -77,6 +121,12 @@ const { plan, quota } = await og.usage()
 
 console.log(`Plan: ${plan}`)
 console.log(`Used: ${quota.used} / ${quota.limit} renders`)
+
+if (quota.heldUntilInvoicePaid) {
+  console.log(
+    `Ceiling held at ${quota.limit} until your next invoice is paid — ${plan} allows ${quota.planLimit} after that`,
+  )
+}
 
 if (quota.remaining < quota.limit * 0.1) {
   console.warn(`Only ${quota.remaining} renders left this period`)

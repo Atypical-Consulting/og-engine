@@ -48,7 +48,7 @@ registered families.
 | 401 | `unauthorized` | The API key is invalid or does not exist |
 | 401 | `unauthorized` | The API key has been revoked |
 | 402 | `plan_required` | The requested feature (batch rendering, custom templates) requires a higher plan |
-| 429 | `quota_exceeded` | Your plan's monthly render quota has been exceeded |
+| 429 | `quota_exceeded` | The monthly render quota on your account has been exceeded — `details.limit` is the ceiling that was checked |
 | 429 | `rate_limit_exceeded` | Too many requests from your IP inside the rate-limit window |
 | 500 | `server_error` | An unexpected internal error occurred on the server |
 
@@ -160,7 +160,7 @@ Returned when a background image upload is rejected.
 
 ### quota_exceeded (429)
 
-Your plan's monthly render quota is spent. `details.periodStart` is when the current period **began**; the payload does not carry a reset timestamp.
+The monthly render quota on your account is spent. `details.limit` is the ceiling that was checked — your plan's included renders, unless a higher one is being held for you after a step-down. `details.periodStart` is when the current period **began**; the payload does not carry a reset timestamp.
 
 ```json
 {
@@ -228,7 +228,7 @@ Two different `429`s can stop you, and they need different handling. Branch on t
 
 1. Retrying will not help. The counter is monthly, and `X-RateLimit-Reset` tells you nothing about it
 2. Poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit` to see this coming — no response header reports quota
-3. [Upgrade your plan](/pricing/) to restore capacity immediately, or wait for the reset: paid plans reset each billing cycle, the Free plan resets on the 1st of each month at 00:00 UTC
+3. [Upgrade your plan](/pricing/) to restore capacity immediately, or wait for the reset: paid plans reset when Stripe settles your next invoice, the Free plan resets on the 1st of each month at 00:05 UTC
 
 The `/validate` endpoint is **not** metered and does not consume your render quota. Use it freely even when you are near your quota — it is still subject to the 100-requests-per-minute request limit.
 
