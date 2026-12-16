@@ -7,6 +7,7 @@ import {
   countOrphanedStripeEvents,
   ERROR_LOG_MAX_ROWS,
   getFunnelStats,
+  getTemplateUsage,
   listErrors,
   listOrphanedStripeEvents,
   logError,
@@ -71,6 +72,27 @@ adminRoute.get('/admin/stats', async (c) => {
   if (denied) return denied;
 
   return c.json(getFunnelStats());
+});
+
+/** Widest window the template aggregate will scan, to keep one query bounded. */
+const TEMPLATE_USAGE_MAX_DAYS = 365;
+
+// Read-only per-template render share across every key (ATY-233).
+//
+// `render_history.template` has been populated since the column shipped but was
+// never aggregated, so template-priority calls were being made blind. This is
+// the company-wide view; `GET /usage` carries the same breakdown per key.
+//
+// Same read-only credential as /admin/stats: it returns counts only — no
+// emails, keys, or request payloads.
+adminRoute.get('/admin/template-usage', async (c) => {
+  const denied = requireAdminBearer(c, ['ADMIN_STATS_TOKEN', 'ADMIN_CRON_SECRET']);
+  if (denied) return denied;
+
+  const requested = Number(c.req.query('days') ?? 30);
+  const days = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 1), TEMPLATE_USAGE_MAX_DAYS) : 30;
+
+  return c.json({ max_window_days: TEMPLATE_USAGE_MAX_DAYS, ...getTemplateUsage(days) });
 });
 
 type PriceCheck = {

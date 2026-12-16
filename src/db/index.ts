@@ -919,10 +919,27 @@ export function logRender(opts: {
   );
 }
 
+/**
+ * Bucket key for rows whose `render_history.template` is NULL or blank.
+ *
+ * It must stay distinguishable from the built-in template literally named
+ * `default`: a row with no `template` key renders as `default` but was never
+ * *asked* for by name, and collapsing the two would overstate `default`.
+ *
+ * `(none)` cannot collide with a real stored value. `renderSchema.template`
+ * only accepts a name from `TEMPLATE_NAMES` or a `custom:<name>` string, so no
+ * accepted request can ever store the bare string `(none)`.
+ */
+export const NO_TEMPLATE_BUCKET = '(none)';
+
+/** `NULL` and `''` both mean "no template was named" — fold them into one bucket. */
+const TEMPLATE_BUCKET_SQL = `COALESCE(NULLIF(TRIM(template), ''), '${NO_TEMPLATE_BUCKET}')`;
+
 export function getUsageStats(userId: string): {
   total: number;
   byEndpoint: Record<string, number>;
   byFormat: Record<string, number>;
+  byTemplate: Record<string, number>;
 } {
   const d = getDb();
 
@@ -938,10 +955,20 @@ export function getUsageStats(userId: string): {
     .prepare('SELECT format, COUNT(*) as count FROM render_history WHERE user_id = ? GROUP BY format')
     .all(userId) as { format: string; count: number }[];
 
+  const byTemplate = d
+    .prepare(
+      `SELECT ${TEMPLATE_BUCKET_SQL} AS template, COUNT(*) as count
+         FROM render_history
+        WHERE user_id = ?
+        GROUP BY 1`,
+    )
+    .all(userId) as { template: string; count: number }[];
+
   return {
     total,
     byEndpoint: Object.fromEntries(byEndpoint.map((r) => [r.endpoint, r.count])),
     byFormat: Object.fromEntries(byFormat.map((r) => [r.format, r.count])),
+    byTemplate: Object.fromEntries(byTemplate.map((r) => [r.template, r.count])),
   };
 }
 
@@ -968,6 +995,117 @@ export function getDailyUsage(userId: string, days = 30): { date: string; count:
        ORDER BY date ASC`,
     )
     .all(userId, `-${days}`) as { date: string; count: number }[];
+}
+
+// ─── Template Usage (admin) ──────────────────────────────────
+
+export interface TemplateUsageRow {
+  /** Template name as stored, or `(none)` for rows that named no template. */
+  template: string;
+  /** `render_history` rows in the window — one per API request, not per delivered image. */
+  renders: number;
+  /** Distinct users who made those requests. */
+  users: number;
+  /** `renders` as a percentage of every row in the window, to two decimals. */
+  share_pct: number;
+}
+
+/**
+ * Why the per-template shares below are a floor and not an exact census.
+ *
+ * `usageTracking` reads the *top-level* `template` key off the request body, so
+ * two kinds of row land in the `(none)` bucket for different reasons:
+ *   - `no_template_key_renders`: a `/render` body that omitted `template`. The
+ *     schema defaults it to `default`, so these really did render `default` —
+ *     they just never asked for it by name.
+ *   - `batch_payload_renders`: `/render/batch` rows. A batch names its template
+ *     per item under `$.items[*].template`, never at the top level, so one row
+ *     stands in for up to 50 renders whose templates are not aggregated here.
+ *
+ * A template's true share is therefore at least its reported share. Read
+ * `batch_payload_renders` before treating a small share as a dead template.
+ */
+export interface TemplateUsageAttribution {
+  renders_in_window: number;
+  renders_with_explicit_template: number;
+  no_template_key_renders: number;
+  batch_payload_renders: number;
+  /** Rows whose request body was never captured (`{}`) — see `usageTracking`. */
+  empty_payload_renders: number;
+}
+
+export interface TemplateUsageStats {
+  window_days: number;
+  /** Inclusive lower bound of the window, as a SQLite datetime string. */
+  since: string;
+  rows: TemplateUsageRow[];
+  attribution: TemplateUsageAttribution;
+  generated_at: string;
+}
+
+/**
+ * Company-wide render counts per template over a trailing window.
+ *
+ * This is the aggregate that answers "what share of production renders use the
+ * `event` template?" across every key, which `getUsageStats` cannot — that one
+ * is scoped to a single caller. Counts only: no emails, keys, or payloads.
+ */
+export function getTemplateUsage(days = 30): TemplateUsageStats {
+  const d = getDb();
+  const offset = `-${days} days`;
+
+  const rows = d
+    .prepare(
+      `SELECT ${TEMPLATE_BUCKET_SQL} AS template,
+              COUNT(*) AS renders,
+              COUNT(DISTINCT user_id) AS users
+         FROM render_history
+        WHERE datetime(created_at) >= datetime('now', ?)
+        GROUP BY 1
+        ORDER BY renders DESC, template ASC`,
+    )
+    .all(offset) as { template: string; renders: number; users: number }[];
+
+  const attribution = d
+    .prepare(
+      `SELECT
+         COUNT(*) AS renders_in_window,
+         COALESCE(SUM(CASE WHEN NULLIF(TRIM(template), '') IS NOT NULL THEN 1 ELSE 0 END), 0) AS explicit_renders,
+         COALESCE(SUM(CASE WHEN endpoint = '/render/batch' AND NULLIF(TRIM(template), '') IS NULL
+                           THEN 1 ELSE 0 END), 0) AS batch_renders,
+         COALESCE(SUM(CASE WHEN NOT json_valid(request_payload)
+                             OR json_type(request_payload) <> 'object'
+                             OR request_payload = '{}'
+                           THEN 1 ELSE 0 END), 0) AS empty_renders
+       FROM render_history
+      WHERE datetime(created_at) >= datetime('now', ?)`,
+    )
+    .get(offset) as {
+    renders_in_window: number;
+    explicit_renders: number;
+    batch_renders: number;
+    empty_renders: number;
+  };
+
+  const since = (d.prepare("SELECT datetime('now', ?) AS since").get(offset) as { since: string }).since;
+  const total = attribution.renders_in_window;
+
+  return {
+    window_days: days,
+    since,
+    rows: rows.map((r) => ({
+      ...r,
+      share_pct: total === 0 ? 0 : Math.round((r.renders / total) * 10_000) / 100,
+    })),
+    attribution: {
+      renders_in_window: total,
+      renders_with_explicit_template: attribution.explicit_renders,
+      no_template_key_renders: total - attribution.explicit_renders - attribution.batch_renders,
+      batch_payload_renders: attribution.batch_renders,
+      empty_payload_renders: attribution.empty_renders,
+    },
+    generated_at: new Date().toISOString(),
+  };
 }
 
 // ─── Funnel Stats (admin) ────────────────────────────────────
