@@ -279,8 +279,16 @@ jobs:
       # because the reviewer's correct action differs — fix the probe, do not
       # touch a baseline — and because a reviewer who learns that a red probe
       # sometimes means nothing is a reviewer who stops reading it.
+      #
+      # `!cancelled() &&` is load-bearing, not decoration. Without a status
+      # function a step carries an implicit `success()`, so when an earlier step
+      # fails — `Start the image` is cause #1 — `exit_code` is `''`, which
+      # satisfies both inequalities, and the step is skipped anyway. The two
+      # fallbacks below are written for exactly that case and would never be
+      # reached. `!cancelled()` rather than `always()`: a run someone cancelled
+      # by hand is not a probe fault and does not deserve a report.
       - name: Comment on the PR when the probe could not measure
-        if: github.event_name == 'pull_request' && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1' }}
         uses: actions/github-script@v8
         with:
           script: |
@@ -423,8 +431,14 @@ jobs:
       # "the probe stopped working" do not interleave in a single thread where
       # the second reads as more of the first. A silently broken daily probe is
       # the exact shape of the failure ATY-490 exists to end, so it gets a card.
+      #
+      # This is the cell the `!cancelled()` fixes: on `schedule`, an earlier
+      # step failing used to file nothing at all. The run just went red in
+      # Actions — "nobody reads a failed scheduled Actions run" is the premise
+      # of ATY-490, reproduced inside the check built to end it. Found by the
+      # COO in review of this PR, fixed under the same Tier 0 clearance.
       - name: File or append the rolling could-not-measure issue
-        if: github.event_name == 'schedule' && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1'
+        if: ${{ !cancelled() && github.event_name == 'schedule' && steps.probe.outputs.exit_code != '0' && steps.probe.outputs.exit_code != '1' }}
         uses: actions/github-script@v8
         with:
           script: |

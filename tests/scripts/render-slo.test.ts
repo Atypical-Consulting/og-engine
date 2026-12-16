@@ -237,6 +237,24 @@ describe('render-slo-probe.yml — exit codes are not conflated', () => {
     }
   });
 
+  /**
+   * A step whose `if:` contains no status function carries an implicit
+   * `success()`. Both could-not-measure reporters gate on `exit_code` being
+   * neither '0' nor '1' — which `''` satisfies — but `''` only happens when an
+   * earlier step FAILED, so without a status function the implicit `success()`
+   * skips them and nothing is reported. On `schedule` that means no issue is
+   * filed at all and the run merely goes red in Actions, which is the exact
+   * failure ATY-490 exists to end. Found by the COO in review of #214.
+   */
+  it('reports a probe fault even when an earlier step failed', () => {
+    for (const step of [
+      'Comment on the PR when the probe could not measure',
+      'File or append the rolling could-not-measure issue',
+    ]) {
+      expect(gate(step), `${step} would be skipped by the implicit success()`).toMatch(/!cancelled\(\)|always\(\)/);
+    }
+  });
+
   it('files the could-not-measure issue on a separate rolling thread', () => {
     const titles = [...workflow.matchAll(/const TITLE = '([^']+)'/g)].map((m) => m[1]);
     expect(titles).toHaveLength(2);
