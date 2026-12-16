@@ -8,6 +8,7 @@ import {
   findApiKeyByEmail,
   findOrphanedStripeEvent,
   findUserByEmail,
+  incrementUsage,
   listOrphanedStripeEvents,
   PLAN_LIMITS,
   type Plan,
@@ -42,6 +43,7 @@ vi.mock('../../src/email/send', () => ({
   sendWelcomeEmail: vi.fn().mockResolvedValue(undefined),
   sendUpgradeEmail: vi.fn().mockResolvedValue(undefined),
   sendDowngradeEmail: vi.fn().mockResolvedValue(undefined),
+  sendTierDowngradeEmail: vi.fn().mockResolvedValue(undefined),
 }));
 
 beforeEach(() => {
@@ -459,13 +461,15 @@ describe('POST /webhooks/stripe', () => {
       expect(sendUpgradeEmail).toHaveBeenCalledWith('goingup@example.com', 'pro');
     });
 
-    it('does not congratulate a mid-period downgrade', async () => {
+    it('does not congratulate a mid-period downgrade, and confirms the held ceiling instead', async () => {
       const user = createUser('goingdown@example.com', 'pro');
       createApiKey(user.id);
       updateStripeInfo(user.id, 'cus_down', 'sub_down');
-      const { sendDowngradeEmail, sendUpgradeEmail } = await import('../../src/email/send');
+      incrementUsage(user.id, 31_402);
+      const { sendDowngradeEmail, sendTierDowngradeEmail, sendUpgradeEmail } = await import('../../src/email/send');
       vi.mocked(sendUpgradeEmail).mockClear();
       vi.mocked(sendDowngradeEmail).mockClear();
+      vi.mocked(sendTierDowngradeEmail).mockClear();
 
       const app = await importWebhooksRoute();
       const res = await postWebhook(app, {
@@ -484,11 +488,118 @@ describe('POST /webhooks/stripe', () => {
       // paid Pro for this period and must not be 429'd on it (ATY-337, pinned
       // end to end in tests/api/plan-downgrade-quota.test.ts).
       expect(updated!.calls_limit).toBe(PLAN_LIMITS.pro);
-      // …and the customer is not told they were upgraded. Nor is the
-      // cancellation email reused: this subscriber is still paying us.
-      // ATY-332 owns the copy for what should be sent instead.
+      // …the customer is not told they were upgraded, and the cancellation email
+      // is not reused either: this subscriber is still paying us.
       expect(sendUpgradeEmail).not.toHaveBeenCalled();
       expect(sendDowngradeEmail).not.toHaveBeenCalled();
+      // What they get is the step-down confirmation, carrying the ceiling that
+      // was actually held (ATY-332). `heldLimit` is the stored column, read
+      // before the transition — not PLAN_LIMITS[previousPlan].
+      expect(sendTierDowngradeEmail).toHaveBeenCalledWith(
+        'goingdown@example.com',
+        'starter',
+        'pro',
+        31_402,
+        PLAN_LIMITS.pro,
+      );
+    });
+
+    // The held ceiling is not always the previous plan's catalogue limit. A
+    // Scale subscriber who stepped down to Pro mid-period is labelled `pro`
+    // while still holding 200,000; stepping down again in the same period,
+    // PLAN_LIMITS[previousPlan] would say 50,000 and understate the customer's
+    // own quota by 150,000 renders. The email must print the column.
+    it('reports the real held ceiling on a second step-down inside one period', async () => {
+      const user = createUser('doublestep@example.com', 'scale');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_ds', 'sub_ds');
+      incrementUsage(user.id, 1_204);
+      const { sendTierDowngradeEmail } = await import('../../src/email/send');
+      vi.mocked(sendTierDowngradeEmail).mockClear();
+
+      const app = await importWebhooksRoute();
+
+      const toPro = await postWebhook(app, {
+        id: 'evt_ds_pro',
+        type: 'customer.subscription.updated',
+        created: 1_700_001_000,
+        data: {
+          object: { id: 'sub_ds', status: 'active', items: { data: [{ price: { id: 'price_pro_monthly' } }] } },
+        },
+      });
+      expect(toPro.status).toBe(200);
+      expect(findUserByEmail('doublestep@example.com')!.calls_limit).toBe(PLAN_LIMITS.scale);
+
+      const toStarter = await postWebhook(app, {
+        id: 'evt_ds_starter',
+        type: 'customer.subscription.updated',
+        created: 1_700_001_100,
+        data: {
+          object: { id: 'sub_ds', status: 'active', items: { data: [{ price: { id: 'price_starter_monthly' } }] } },
+        },
+      });
+      expect(toStarter.status).toBe(200);
+
+      const after = findUserByEmail('doublestep@example.com');
+      expect(after!.plan).toBe('starter');
+      expect(after!.calls_limit).toBe(PLAN_LIMITS.scale);
+      expect(sendTierDowngradeEmail).toHaveBeenLastCalledWith(
+        'doublestep@example.com',
+        'starter',
+        'pro',
+        1_204,
+        PLAN_LIMITS.scale,
+      );
+    });
+
+    // The one path where the "your current quota is not cut today" sentence
+    // would be false: invoice.paid has already opened the new period, so
+    // deferredCallsLimit applies the drop at once. The quota really did change,
+    // the renewal really has happened, and the email has nothing true to say —
+    // so it is not sent (ATY-332 §7, option 1).
+    it('sends no step-down email when the period is already billed at the new price', async () => {
+      const user = createUser('alreadybilled@example.com', 'pro');
+      createApiKey(user.id);
+      updateStripeInfo(user.id, 'cus_ab', 'sub_ab');
+      incrementUsage(user.id, 31_402);
+      const { sendDowngradeEmail, sendTierDowngradeEmail, sendUpgradeEmail } = await import('../../src/email/send');
+      vi.mocked(sendTierDowngradeEmail).mockClear();
+      vi.mocked(sendUpgradeEmail).mockClear();
+      vi.mocked(sendDowngradeEmail).mockClear();
+      const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+
+      const app = await importWebhooksRoute();
+
+      // The renewal invoice lands first and opens the new period.
+      const invoice = await postWebhook(app, {
+        id: 'evt_ab_invoice',
+        type: 'invoice.paid',
+        created: 1_700_002_000,
+        data: { object: { id: 'in_ab', parent: { subscription_details: { subscription: 'sub_ab' } } } },
+      });
+      expect(invoice.status).toBe(200);
+
+      // The plan switch arrives after it, generated earlier by Stripe's clock.
+      const switched = await postWebhook(app, {
+        id: 'evt_ab_down',
+        type: 'customer.subscription.updated',
+        created: 1_700_001_900,
+        data: {
+          object: { id: 'sub_ab', status: 'active', items: { data: [{ price: { id: 'price_starter_monthly' } }] } },
+        },
+      });
+      expect(switched.status).toBe(200);
+
+      const after = findUserByEmail('alreadybilled@example.com');
+      expect(after!.plan).toBe('starter');
+      expect(after!.calls_limit).toBe(PLAN_LIMITS.starter);
+      expect(after!.calls_used).toBe(0);
+      expect(sendTierDowngradeEmail).not.toHaveBeenCalled();
+      expect(sendUpgradeEmail).not.toHaveBeenCalled();
+      // Kept from `dev`: the cancellation email is not reused here either.
+      expect(sendDowngradeEmail).not.toHaveBeenCalled();
+      expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('already billed at the new price'));
+      infoSpy.mockRestore();
     });
 
     // The two fixes meet here. The event ledger and the ordering watermark
