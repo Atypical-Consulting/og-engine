@@ -379,6 +379,82 @@ export function isCuratedFont(name: string): boolean {
   return CURATED_NAMES.has(name);
 }
 
+/** A font registered for glyph fallback only — never selectable as `style.font`. */
+export interface FallbackFontEntry {
+  /** Family name the file is registered under */
+  name: string;
+  /** Google Fonts family to download */
+  family: string;
+  /** Directory name under /fonts/ */
+  slug: string;
+  /** Weights to download (emoji fonts ship a single weight) */
+  weights: number[];
+  /** Why this font is in the image at all */
+  reason: string;
+}
+
+/**
+ * Fonts present in the image purely as a glyph source for codepoints that no
+ * curated family covers.
+ *
+ * None of the 53 curated families carry the emoji planes, and the runtime image
+ * (`oven/bun:1`) ships no system fonts, so without this list a `📅` in a title
+ * — or in the built-in `event` template — has no glyph source anywhere and
+ * renders as `▯`. @napi-rs/canvas falls back across the whole registered
+ * collection, so registering these files is sufficient; they are deliberately
+ * kept out of CURATED_FONTS so they never appear in the picker, in
+ * `GET /health`'s `fonts` list, or as a valid `style.font` value.
+ */
+export const FALLBACK_FONTS: FallbackFontEntry[] = [
+  {
+    name: 'Noto Color Emoji',
+    family: 'Noto Color Emoji',
+    slug: 'noto-color-emoji',
+    weights: [400],
+    reason: 'Emoji planes (U+1F300–U+1FAFF, U+2600–U+27BF). No curated family covers them.',
+  },
+];
+
+/**
+ * Families appended, in order, after the caller's chosen family in every
+ * `ctx.font` family list.
+ *
+ * Registering a font is NOT enough. Measured inside the production image on
+ * 2026-12-14: with all 115 files registered, `ctx.font = '100px Outfit'` drew
+ * `★` U+2605 as a tofu box byte-identical to an unmapped control — even though
+ * 12 of the registered files cover it. @napi-rs/canvas does no implicit
+ * cross-family fallback there; only the *named* family's glyphs render. Naming
+ * the families explicitly is what makes them reachable.
+ *
+ * macOS hides this completely, because @napi-rs/canvas borrows the OS font
+ * stack on that platform. Do not "verify" a change to this list on a laptop.
+ *
+ * Deliberately short. Every entry widens the glyph surface of every render, so
+ * each one needs a reason:
+ *   - Noto Color Emoji — the emoji planes, which no curated family covers.
+ *   - Inter — symbols the geometric sans families lack, notably ★ U+2605 used
+ *     by the event and github-repo templates.
+ *
+ * The CJK/Arabic Noto families are NOT here: whether a Latin-default caller
+ * should silently get Japanese glyphs is a product question, and the claim that
+ * they currently render is unverified. See ATY-240.
+ */
+export const GLYPH_FALLBACK_CHAIN: string[] = ['Noto Color Emoji', 'Inter'];
+
+/** Quote a family name for a CSS font shorthand when it contains whitespace. */
+function quoteFamily(family: string): string {
+  return /\s/.test(family) ? `"${family}"` : family;
+}
+
+/**
+ * Build the CSS family list for a `ctx.font` shorthand: the caller's family
+ * first, then the fallback chain, with the caller's family never duplicated.
+ */
+export function fontFamilyStack(primary: string): string {
+  const families = [primary, ...GLYPH_FALLBACK_CHAIN.filter((f) => f !== primary)];
+  return families.map(quoteFamily).join(', ');
+}
+
 /**
  * A tighter, tasteful subset surfaced in the playground font picker.
  * The full CURATED_FONTS list remains accepted by the API; this is

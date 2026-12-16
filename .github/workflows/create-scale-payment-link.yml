@@ -1,0 +1,139 @@
+name: Create Scale Payment Link
+
+# Sequence step 2 of the ATY-411 sign-off. One parameterless write against live
+# Stripe: POST /admin/payment-links/scale creates the EUR 99 Payment Link against
+# the Price id that STRIPE_PRICE_SCALE already provisions as `scale`.
+#
+# The tier is hard-coded in the URL and there are no dispatch inputs. A job that
+# took a plan name would be a general Stripe-write channel for anyone with
+# dispatch rights on this repo; the sign-off covers one tier, once.
+#
+# This job exists so the token never lands in anyone's hands: ADMIN_CRON_SECRET
+# reaches curl through the environment, not through a command line the Actions
+# template engine wrote into the run script.
+#
+# The Stripe-defaults warning is a HARD STOP, not a report. A link created
+# without a reference tier to copy from collects no automatic tax, no tax id and
+# no billing address, which is the wrong invoice for a EUR 99/mo B2B
+# subscription. The next step publishes this URL to buyers, so the job fails
+# rather than handing back a URL that looks fine.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # Creating two links for one tier is the failure the route's idempotency
+  # check exists to prevent. Do not race it from two dispatches either.
+  group: create-scale-payment-link
+  cancel-in-progress: false
+
+jobs:
+  create:
+    name: POST /admin/payment-links/scale
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Create the Scale Payment Link
+        env:
+          ADMIN_CRON_SECRET: ${{ secrets.ADMIN_CRON_SECRET }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${ADMIN_CRON_SECRET:-}" ]; then
+            echo "::error::ADMIN_CRON_SECRET is not available to this job."
+            exit 1
+          fi
+
+          http_code=$(curl -sS -o response.json -w '%{http_code}' -X POST \
+            https://og-engine.com/admin/payment-links/scale \
+            -H "Authorization: Bearer $ADMIN_CRON_SECRET" \
+            -H 'Content-Type: application/json')
+
+          echo "Status: $http_code"
+          echo '--- response ---'
+          # `priceId` is dropped before anything is printed. This repo is public,
+          # so an Actions log is a published log, and ATY-402 requires
+          # `grep -cE 'price_[A-Za-z0-9]{8,}'` over every published log to be 0.
+          # The gate below reads response.json from disk, not this transcript,
+          # so nothing downstream loses information.
+          jq 'del(.priceId)' response.json || echo '(response is not JSON; withheld — it may carry a price id)'
+          echo '--- end response ---'
+
+          # 201 is the created-now path and 200 is the already-existed path
+          # (`created: false`). Both are successes and the gate tells them apart.
+          # Accepting only 200 would have failed this job on exactly the outcome
+          # it exists to produce.
+          if [ "$http_code" != "200" ] && [ "$http_code" != "201" ]; then
+            echo "::error::Create failed with status $http_code. Nothing was published; stop here."
+            exit 1
+          fi
+
+      - name: Gate on the response
+        run: |
+          set -euo pipefail
+
+          url=$(jq -r '.url // empty' response.json)
+          created=$(jq -r '.created' response.json)
+          env_var=$(jq -r '.envVar // empty' response.json)
+          mirrored=$(jq -r 'if .settingsMirroredFrom == null then "none" else .settingsMirroredFrom.plan end' response.json)
+          warning_count=$(jq -r '.warnings | length' response.json)
+
+          echo "created=$created  settingsMirroredFrom=$mirrored  envVar=$env_var"
+
+          # The route decides the price; this only confirms it answered about the
+          # tier we asked for and the variable the next step is authorised to set.
+          if [ "$(jq -r '.plan' response.json)" != "scale" ]; then
+            echo "::error::Response is not about the scale tier. Stop."
+            exit 1
+          fi
+
+          if [ "$env_var" != "STRIPE_PAYMENT_LINK_SCALE" ]; then
+            echo "::error::Response names envVar '$env_var', not STRIPE_PAYMENT_LINK_SCALE. Stop."
+            exit 1
+          fi
+
+          # Same regex the set-secret job enforces. Failing here is cheaper than
+          # failing there, because the URL is copied by hand between the two.
+          if ! printf '%s' "$url" | grep -Eq '^https://buy\.stripe\.com/[A-Za-z0-9]+$'; then
+            echo "::error::URL '$url' is not a buy.stripe.com checkout URL. Stop."
+            exit 1
+          fi
+
+          # ATY-411 section 2, condition 3. Any warning means a human looks before
+          # a buyer does: either Stripe defaults were used on a new link, or an
+          # existing link has drifted from the tier it should match.
+          if [ "$warning_count" != "0" ]; then
+            echo "::error::HARD STOP — the response carries $warning_count warning(s). Deactivate the link in the Stripe dashboard, do NOT set the secret, and report on ATY-402."
+            jq -r '.warnings[] | "  - " + .' response.json
+            exit 1
+          fi
+
+          if [ "$created" = "true" ] && [ "$mirrored" = "none" ]; then
+            echo "::error::HARD STOP — link created with Stripe defaults (no reference tier). Deactivate it and report on ATY-402."
+            exit 1
+          fi
+
+          {
+            echo "## Scale Payment Link"
+            echo
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| URL | \`$url\` |"
+            echo "| Created by this run | \`$created\` |"
+            echo "| Settings copied from | \`$mirrored\` |"
+            echo "| Price | the configured \`STRIPE_PRICE_SCALE\` (id withheld — ATY-402) |"
+            echo "| Payment Link id | \`$(jq -r '.paymentLinkId' response.json)\` |"
+            echo "| Warnings | none |"
+            echo
+            echo "### Settings"
+            echo
+            echo '```json'
+            jq '.settings' response.json
+            echo '```'
+            echo
+            echo "Next: load the URL and confirm **EUR 99.00 per month** plus a field diff against Pro"
+            echo "(ATY-402 step 3). An API 200 is not the proof. Only then dispatch"
+            echo "\`Set STRIPE_PAYMENT_LINK_SCALE\` with this URL."
+          } >> "$GITHUB_STEP_SUMMARY"

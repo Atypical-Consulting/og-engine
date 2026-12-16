@@ -176,6 +176,35 @@ a:hover {
   margin-top: 4px;
 }
 
+/* ─── Plan Options (billing upgrade control) ────────────────── */
+
+.plan-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 16px;
+}
+
+.plan-option {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+
+.plan-option .label {
+  font-size: 13px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 4px;
+}
+
+.plan-option .value {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.2;
+}
+
 /* ─── Progress Bar ──────────────────────────────────────────── */
 
 .progress {
