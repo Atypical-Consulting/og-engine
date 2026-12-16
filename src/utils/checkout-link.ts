@@ -41,6 +41,43 @@ const CLIENT_REFERENCE_ID = /^[A-Za-z0-9_-]{1,200}$/;
 export type CheckoutIdentity = Pick<UserRecord, 'id' | 'email'>;
 
 /**
+ * Prefix marking a `client_reference_id` as a checkout claim, not an account id
+ * (ATY-562).
+ *
+ * `client_reference_id` had exactly one meaning — `users.id`, resolved with
+ * `findUserById` in src/api/webhooks.ts. An anonymous buyer has no account id
+ * to put there, so the claim needs a second meaning in the same field, and the
+ * two must never be confused: feeding a claim id to `findUserById` would return
+ * null, fall through to the email join, and quietly undo ATY-59.
+ *
+ * A prefix rather than a second URL parameter because a Payment Link forwards
+ * only fields Stripe knows about, and `client_reference_id` is the one of those
+ * we control. `users.id` is a bare `crypto.randomUUID()` and cannot contain
+ * `_`, so the two namespaces cannot collide. `claim_` + 36 stays well inside
+ * Stripe's 200-character limit and its `[A-Za-z0-9_-]` charset.
+ */
+const CLAIM_REFERENCE_PREFIX = 'claim_';
+
+/** Encodes a claim's public id for `client_reference_id`. */
+export function claimReference(claimId: string): string {
+  return `${CLAIM_REFERENCE_PREFIX}${claimId}`;
+}
+
+/**
+ * The claim id inside a `client_reference_id`, or null when the value is an
+ * account id (or anything else).
+ *
+ * The only place a `client_reference_id` is classified. The webhook branches on
+ * this rather than on a string test of its own, so the two meanings of the field
+ * stay defined in one file.
+ */
+export function parseClaimReference(reference: string | null | undefined): string | null {
+  if (!reference?.startsWith(CLAIM_REFERENCE_PREFIX)) return null;
+  const claimId = reference.slice(CLAIM_REFERENCE_PREFIX.length);
+  return claimId.length > 0 ? claimId : null;
+}
+
+/**
  * Appends our account identity to a Stripe Payment Link.
  *
  * Throws on a URL that cannot be parsed — callers reading operator-supplied
@@ -146,10 +183,49 @@ function isUsableCheckoutUrl(value: string): boolean {
 }
 
 /**
- * Attaches a signed-in user's identity to a Payment Link, or returns the link
- * untouched, byte for byte, when there is no user: anonymous purchase keeps
- * working and falls back to the email join on the webhook side.
+ * Attaches whatever identity we have to a Payment Link.
+ *
+ * Three cases, in priority order:
+ *  1. A signed-in user — `client_reference_id` carries `users.id`, exactly as
+ *     before (ATY-59). Nothing about this path changed.
+ *  2. No user but a checkout claim — `client_reference_id` carries the claim's
+ *     public id so the webhook can hand the account back to the browser that
+ *     bought it (ATY-562). Still no email to prefill; we do not have one.
+ *  3. Neither — the link is returned untouched, byte for byte, and the webhook
+ *     falls back to the email join. Anonymous purchase keeps working even if
+ *     claim minting fails.
+ *
+ * A claim is never attached for a signed-in buyer: they already have a session,
+ * so a claim would be a second, redundant credential on the money path.
  */
-export function buildCheckoutUrl(paymentLink: string, user?: CheckoutIdentity | null): string {
-  return user ? withAccountIdentity(paymentLink, user) : paymentLink;
+export function buildCheckoutUrl(
+  paymentLink: string,
+  user?: CheckoutIdentity | null,
+  claimReferenceId?: string | null,
+): string {
+  if (user) return withAccountIdentity(paymentLink, user);
+  if (claimReferenceId) return withClaimReference(paymentLink, claimReferenceId);
+  return paymentLink;
+}
+
+/**
+ * Appends a claim reference, or gives up and returns the link untouched.
+ *
+ * Same trade as `checkoutLinkForPlan`: on the purchase path, losing the
+ * attribution is survivable and losing the sale is not. The caller has already
+ * validated the URL via `resolvePaymentLink`, so this only fires on a value
+ * that changed under us.
+ */
+function withClaimReference(paymentLink: string, claimId: string): string {
+  const reference = claimReference(claimId);
+  if (!CLIENT_REFERENCE_ID.test(reference)) return paymentLink;
+
+  try {
+    const url = new URL(paymentLink);
+    url.searchParams.set('client_reference_id', reference);
+    return url.toString();
+  } catch {
+    console.error('[checkout-link] payment link is not a valid URL; continuing without a checkout claim.');
+    return paymentLink;
+  }
 }
