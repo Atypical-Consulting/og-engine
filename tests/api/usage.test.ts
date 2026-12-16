@@ -1,7 +1,16 @@
 import { Hono } from 'hono';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { usageRoute } from '../../src/api/usage';
-import { closeDb, createApiKey, createUser, incrementUsage, logRender, PLAN_LIMITS } from '../../src/db';
+import {
+  closeDb,
+  createApiKey,
+  createUser,
+  getDb,
+  incrementUsage,
+  logRender,
+  PLAN_LIMITS,
+  type Plan,
+} from '../../src/db';
 import { authMiddleware } from '../../src/middleware/auth';
 
 beforeEach(() => {
@@ -99,5 +108,77 @@ describe('GET /usage', () => {
     expect(body.quota.used).toBe(540);
     // remaining floors at 0 rather than going negative.
     expect(body.quota.remaining).toBe(0);
+  });
+});
+
+/**
+ * ATY-536. After a mid-period step-down (ATY-337) `plan` and `quota.limit`
+ * legitimately disagree for a whole billing period, and nothing in the payload
+ * said so — alerting that reads `quota.limit` could not tell a held ceiling
+ * from a plan ceiling.
+ *
+ * The hold is written by the real webhook path; that path is already covered
+ * end to end by tests/api/plan-downgrade-quota.test.ts. What is under test here
+ * is only how `/usage` reports the resulting row, so the row is set directly.
+ */
+function setPlanAndLimit(userId: string, plan: Plan, callsLimit: number): void {
+  getDb().prepare('UPDATE users SET plan = ?, calls_limit = ? WHERE id = ?').run(plan, callsLimit, userId);
+}
+
+describe('GET /usage reports a held ceiling', () => {
+  it('reports planLimit and heldUntilInvoicePaid after a Pro → Starter step-down', async () => {
+    const user = createUser('held@example.com');
+    const record = createApiKey(user.id);
+    setPlanAndLimit(user.id, 'starter', PLAN_LIMITS.pro);
+    incrementUsage(user.id, 31_402);
+
+    const res = await createApp().request('/usage', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.plan).toBe('starter');
+    // The ceiling they can render against right now, not the catalogue limit.
+    expect(body.quota.limit).toBe(50_000);
+    expect(body.quota.used).toBe(31_402);
+    expect(body.quota.remaining).toBe(18_598);
+    expect(body.quota.planLimit).toBe(10_000);
+    expect(body.quota.heldUntilInvoicePaid).toBe(true);
+  });
+
+  // The regression risk on this change is telling every customer their quota is
+  // held. Absent means absent: the API reference promises the keys are missing,
+  // not that they are `false`, so `in` is the assertion and not `=== false`.
+  it('omits both keys for a Starter customer on Starter’s own limit', async () => {
+    const user = createUser('not-held@example.com');
+    const record = createApiKey(user.id);
+    setPlanAndLimit(user.id, 'starter', PLAN_LIMITS.starter);
+
+    const res = await createApp().request('/usage', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+
+    const body = await res.json();
+    expect(body.quota.limit).toBe(10_000);
+    expect('planLimit' in body.quota).toBe(false);
+    expect('heldUntilInvoicePaid' in body.quota).toBe(false);
+  });
+
+  // A cancellation applies immediately and has no paid period left to hold, so
+  // the Free default must not advertise a hold either.
+  it('omits both keys on the Free plan', async () => {
+    const user = createUser('free-plan@example.com');
+    const record = createApiKey(user.id);
+
+    const res = await createApp().request('/usage', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+
+    const body = await res.json();
+    expect(body.plan).toBe('free');
+    expect(body.quota.limit).toBe(PLAN_LIMITS.free);
+    expect('planLimit' in body.quota).toBe(false);
+    expect('heldUntilInvoicePaid' in body.quota).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import type { Plan, UserRecord } from '../../db/index';
+import { PLAN_LIMITS, type Plan, type UserRecord } from '../../db/index';
 import { escapeHtml } from '../../utils/html';
 
 const PLAN_PRICES: Record<Plan, string> = {
@@ -81,6 +81,24 @@ function subscriptionActions(user: UserRecord): string {
 export function billingView(user: UserRecord, portalAvailable: boolean): string {
   const pct = usagePercent(user);
 
+  // ATY-337 defers the quota drop on a mid-period step-down, so `plan` and
+  // `calls_limit` legitimately disagree for a whole billing period. Without the
+  // two fragments below, "Starter" next to "/ 50,000" reads as a billing error.
+  // Same boolean as `quotaHeld` in src/api/usage.ts — one rule, two surfaces.
+  const quotaHeld = user.calls_limit > PLAN_LIMITS[user.plan];
+
+  // Deliberately the number and not the previous plan name: `users` carries no
+  // previous-plan column, and a reverse lookup through PLAN_LIMITS understates
+  // a double step-down (Scale → Pro → Starter still holds 200,000). The same
+  // trap is documented at src/email/send.ts:96. The email names the plan and
+  // drops the number because it receives `previousPlan`; the view has neither.
+  const heldBadge = quotaHeld
+    ? `\n    <div style="margin-top:0.5rem"><span class="badge badge-green">Quota held until renewal</span></div>`
+    : '';
+  const heldCaption = quotaHeld
+    ? `\n    <div class="sub" style="margin-top:0.5rem">You are on ${escapeHtml(PLAN_NAMES[user.plan])}, but keep the ${user.calls_limit.toLocaleString()} renders you already paid for until your next invoice is paid. ${escapeHtml(PLAN_NAMES[user.plan])}&rsquo;s ${PLAN_LIMITS[user.plan].toLocaleString()} applies from then.</div>`
+    : '';
+
   const portalLink = portalAvailable
     ? `<a href="/billing/portal" class="btn btn-primary">Manage Subscription</a>`
     : subscriptionActions(user);
@@ -93,7 +111,7 @@ export function billingView(user: UserRecord, portalAvailable: boolean): string 
   <div class="stat-card">
     <div class="label">Current plan</div>
     <div class="value">${escapeHtml(PLAN_NAMES[user.plan])}</div>
-    <div class="sub">${PLAN_PRICES[user.plan]}</div>
+    <div class="sub">${PLAN_PRICES[user.plan]}</div>${heldBadge}
   </div>
 
   <div class="stat-card">
@@ -102,7 +120,7 @@ export function billingView(user: UserRecord, portalAvailable: boolean): string 
     <div class="progress">
       <div class="${progressClass(pct)}" style="width: ${pct}%"></div>
     </div>
-    <div class="sub">${pct}% used</div>
+    <div class="sub">${pct}% used</div>${heldCaption}
   </div>
 
   <div class="stat-card">
