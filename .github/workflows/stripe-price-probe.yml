@@ -396,7 +396,8 @@ jobs:
             .checks[]
             | "plan=\(.plan) envVar=\(.envVar) priceIdSet=\(.priceId != null) status=\(.status) "
               + "unitAmount=\(.stripe.unitAmount | shown) currency=\(.stripe.currency | shown) "
-              + "active=\(.stripe.active | shown) recurring=\(.stripe.recurring | shown)"
+              + "active=\(.stripe.active | shown) recurring=\(.stripe.recurring | shown) "
+              + "taxBehavior=\(.stripe.taxBehavior | shown)"
           ' response.json > printable.txt
 
           jq -r '.checks[] | select(.problems | length > 0) | "PROBLEM \(.envVar): \(.problems | join(" "))"' \
@@ -413,6 +414,9 @@ jobs:
               | "plan=\(.plan) paymentLinkFound=\(.paymentLinkFound) "
                 + "linkedPriceMatchesConfigured=\(.linkedPriceMatchesConfigured | shown) "
                 + "linkActive=\(.linkActive | shown) lineItems=\(.lineItemCount | shown) "
+                + "automaticTax=\(.taxSettings.automaticTax | shown) "
+                + "taxIdCollection=\(.taxSettings.taxIdCollection | shown) "
+                + "billingAddressCollection=\(.taxSettings.billingAddressCollection | shown) "
                 + "status=\(.status) url=\(.checkoutUrl | shown)"
             ' response.json >> printable.txt
             jq -r '.paymentLinks.checks[] | select(.problems | length > 0) | "PROBLEM \(.plan): \(.problems | join(" "))"' \
@@ -435,17 +439,21 @@ jobs:
             echo
             echo "\`GET /admin/stripe-price-check\` -> \`$http_code\`, price-config \`ok\` = \`$overall\`."
             echo
-            echo "| tier | env var | Price id set | status | unit_amount | currency | active | recurring |"
-            echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
+            echo "| tier | env var | Price id set | status | unit_amount | currency | active | recurring | tax_behavior |"
+            echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
             jq -r '
               def shown: if . == null then "n/a" else tostring end;
               .checks[]
               | "| \(.plan) | `\(.envVar)` | \(if .priceId != null then "yes" else "**no**" end) "
                 + "| \(.status) | \(.stripe.unitAmount | shown) | \(.stripe.currency | shown) "
-                + "| \(.stripe.active | shown) | \(.stripe.recurring | shown) |"
+                + "| \(.stripe.active | shown) | \(.stripe.recurring | shown) "
+                + "| \(.stripe.taxBehavior | shown) |"
             ' response.json
             echo
             echo "Price ids are deliberately omitted: this log is world-readable."
+            echo
+            echo "\`tax_behavior\` decides whether \`unit_amount\` is the total or a base VAT is added to."
+            echo "\`n/a\` means the deployed handler predates ATY-457 and does not report it yet."
             echo
           } > summary.md
 
@@ -465,6 +473,22 @@ jobs:
               ' response.json
               echo
               echo "\`linkedPriceMatchesConfigured = false\` is the ATY-40 failure mode: the card is charged and nothing is provisioned."
+              echo
+              echo "##### What each link invoices (ATY-456 / ATY-457)"
+              echo
+              echo "| tier | automatic_tax | tax_id_collection | billing_address_collection |"
+              echo "| --- | --- | --- | --- |"
+              jq -r '
+                def shown: if . == null then "n/a" else tostring end;
+                .paymentLinks.checks[]
+                | "| \(.plan) | \(.taxSettings.automaticTax | shown) "
+                  + "| \(.taxSettings.taxIdCollection | shown) "
+                  + "| \(.taxSettings.billingAddressCollection | shown) |"
+              ' response.json
+              echo
+              echo "Read off each live link directly. \`n/a\` means either no link was resolved for that tier,"
+              echo "or the deployed handler predates ATY-457. \`automatic_tax = false\` with"
+              echo "\`tax_id_collection = disabled\` on a EUR subscription is the ATY-456 question, not a fault this job rules on."
             } >> summary.md
           else
             {
