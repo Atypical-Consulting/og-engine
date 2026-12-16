@@ -69,13 +69,13 @@ export function authMiddleware() {
     // No-op for paid plans and inside the current period. See src/db/quota.ts.
     const user = stored ? ensureCurrentFreePeriod(stored) : null;
 
-    // Known limitation (ATY-247): this is an "any room left?" check, not a
-    // "room for N renders?" check. It cannot be, because the request body is not
-    // parsed here and a batch's billable count is only known once the renders
-    // settle. A user at 49,999/50,000 sending a 50-item batch is therefore
-    // admitted and metered to 50,049 — the period can overshoot its limit by at
-    // most batch_max - 1 = 49 renders, once, and the next request is rejected.
-    // A pre-flight reservation would close that; see ATY-250.
+    // This is an "any room left?" check, and that is all it can be: the request
+    // body is not parsed here, so the middleware cannot know a batch's item
+    // count. The "room for N renders?" check therefore lives in the batch route
+    // itself, after the envelope parse and before the first render — see the
+    // pre-flight block in src/api/batch.ts (ATY-250). Keep the two in step: this
+    // gate rejects a user with zero room, that one rejects a batch too large for
+    // the room that is left.
     if (user && user.calls_used >= user.calls_limit) {
       return c.json(
         {

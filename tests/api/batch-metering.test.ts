@@ -25,7 +25,9 @@ vi.mock('../../src/engine/renderer', () => ({
 const { batchRoute } = await import('../../src/api/batch');
 const { renderRoute } = await import('../../src/api/render');
 const { renderFromUrlRoute } = await import('../../src/api/render-from-url');
-const { closeDb, createApiKey, createUser, findUserById, incrementUsage, updatePlan } = await import('../../src/db');
+const { closeDb, createApiKey, createUser, findUserById, getRenderHistory, incrementUsage, updatePlan } = await import(
+  '../../src/db'
+);
 const { authMiddleware, usageTracking } = await import('../../src/middleware/auth');
 
 beforeEach(() => {
@@ -131,28 +133,62 @@ describe('POST /render/batch — quota is metered per render, not per request', 
     // The defect this guards: before ATY-247 this delta was 1, not 50.
     expect(callsUsed(user.id) - before).toBe(50);
   });
+});
 
-  // The quota gate is "any room left?", not "room for N?" — see the comment on
-  // authMiddleware. This pins the real behaviour so that changing it is a
-  // deliberate act: the batch is admitted whole and the period overshoots by at
-  // most batch_max - 1, once; the next request is then rejected.
-  it('admits a 50-item batch at 49,990/50,000, overshoots to 50,040, then 429s', async () => {
-    const { user, record } = proUser('batch-overshoot@example.com');
-    const app = batchApp();
+// The pre-flight gate (ATY-250). authMiddleware can only ask "any room left?",
+// so the batch route asks "room for N?" after the envelope parse. Before this,
+// a batch at 49,990/50,000 was admitted whole and metered to 50,040.
+describe('POST /render/batch — a batch that does not fit is rejected whole', () => {
+  it('429s a 3-item batch with 1 render left, and does not move the meter', async () => {
+    const { user, record } = proUser('batch-no-room@example.com');
+
+    incrementUsage(user.id, 49_999);
+    expect(callsUsed(user.id)).toBe(49_999);
+
+    const res = await postBatch(batchApp(), record.key, { items: items(3) });
+
+    expect(res.status).toBe(429);
+    const body = (await res.json()) as { error: string; details: Record<string, number> };
+    expect(body.error).toBe('quota_exceeded');
+    expect(body.details.requested).toBe(3);
+    expect(body.details.remaining).toBe(1);
+    expect(callsUsed(user.id)).toBe(49_999);
+  });
+
+  it('rejects before rendering: no X-Batch-Count, no render_history row', async () => {
+    const { user, record } = proUser('batch-no-render@example.com');
 
     incrementUsage(user.id, 49_990);
-    expect(callsUsed(user.id)).toBe(49_990);
+    const res = await postBatch(batchApp(), record.key, { items: items(50) });
 
-    const res = await postBatch(app, record.key, { items: items(50) });
+    expect(res.status).toBe(429);
+    expect(res.headers.get('X-Batch-Count')).toBeNull();
+    expect(res.headers.get('X-Batch-Errors')).toBeNull();
+    expect(getRenderHistory(user.id, { limit: 10, offset: 0 })).toHaveLength(0);
+    expect(callsUsed(user.id)).toBe(49_990);
+  });
+
+  it('admits the batch that exactly fills the quota', async () => {
+    const { user, record } = proUser('batch-exact-fit@example.com');
+
+    incrementUsage(user.id, 49_950);
+    const res = await postBatch(batchApp(), record.key, { items: items(50) });
+
     expect(res.status).toBe(200);
     expect(res.headers.get('X-Batch-Count')).toBe('50');
-    expect(callsUsed(user.id)).toBe(50_040);
+    // Lands exactly on the limit, never past it.
+    expect(callsUsed(user.id)).toBe(50_000);
+  });
 
-    const next = await postBatch(app, record.key, { items: items(1) });
-    expect(next.status).toBe(429);
-    expect((await next.json()).error).toBe('quota_exceeded');
-    // The rejected request is not billed.
-    expect(callsUsed(user.id)).toBe(50_040);
+  it('still 429s when the quota is already exhausted (authMiddleware gate)', async () => {
+    const { user, record } = proUser('batch-already-empty@example.com');
+
+    incrementUsage(user.id, 50_000);
+    const res = await postBatch(batchApp(), record.key, { items: items(1) });
+
+    expect(res.status).toBe(429);
+    expect(((await res.json()) as { error: string }).error).toBe('quota_exceeded');
+    expect(callsUsed(user.id)).toBe(50_000);
   });
 });
 
