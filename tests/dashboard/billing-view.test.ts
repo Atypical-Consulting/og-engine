@@ -74,3 +74,60 @@ describe('billingView upgrade control', () => {
     expect(html).not.toContain('/upgrade/');
   });
 });
+
+/**
+ * ATY-536. ATY-337 defers the quota drop on a mid-period step-down, so the two
+ * cards show "Starter" beside "/ 50,000" for a whole billing period. Without a
+ * sentence reconciling them a customer reads it as a billing error — the
+ * support ticket this caption exists to prevent.
+ */
+describe('billingView held-quota explanation', () => {
+  /** Pro → Starter, 31,402 renders into the month. The issue's own example. */
+  const steppedDown = { ...userOn('starter'), calls_limit: 50_000, calls_used: 31_402 };
+
+  it('names the held number and the incoming limit after a step-down', () => {
+    const html = billingView(steppedDown, false);
+
+    expect(html).toContain('keep the 50,000 renders you already paid for');
+    expect(html).toContain('until your next invoice is paid');
+    expect(html).toContain('Starter&rsquo;s 10,000 applies from then.');
+    expect(html).toContain('<span class="badge badge-green">Quota held until renewal</span>');
+  });
+
+  // The literal trigger is `invoice.paid`, not a calendar date: a failed first
+  // charge puts days between the renewal date and the reset, so "at renewal"
+  // would be a date the customer watches pass with nothing happening.
+  it('gives the precise trigger in the caption, not a renewal date', () => {
+    expect(billingView(steppedDown, false)).not.toContain('applies at renewal');
+  });
+
+  // `users` has no previous-plan column, and a reverse lookup through
+  // PLAN_LIMITS understates a double step-down. Scale → Pro → Starter still
+  // holds 200,000; naming "Pro" here would be off by 150,000 renders.
+  it('names the real held number on a double step-down, and no previous plan', () => {
+    const doubleStepDown = { ...userOn('starter'), calls_limit: 200_000, calls_used: 31_402 };
+    const html = billingView(doubleStepDown, false);
+
+    expect(html).toContain('keep the 200,000 renders you already paid for');
+    expect(html).not.toContain('keep the 50,000 renders');
+    expect(html).not.toContain('Pro&rsquo;s');
+    expect(html).not.toContain('Scale&rsquo;s');
+  });
+
+  // The regression risk is showing a reassurance to everyone.
+  it('renders nothing extra for a Starter customer on Starter’s own limit', () => {
+    const onPlan = { ...userOn('starter'), calls_limit: 10_000, calls_used: 3_140 };
+    const html = billingView(onPlan, false);
+
+    expect(html).not.toContain('Quota held until renewal');
+    expect(html).not.toContain('renders you already paid for');
+  });
+
+  // A cancellation applies immediately and has nothing to hold.
+  it('renders nothing extra on the Free plan', () => {
+    const html = billingView(userOn('free'), false);
+
+    expect(html).not.toContain('Quota held until renewal');
+    expect(html).not.toContain('renders you already paid for');
+  });
+});
