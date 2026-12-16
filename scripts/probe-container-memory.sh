@@ -178,6 +178,18 @@ if [ "$MEMORY_LIMIT_MB" != "0" ]; then
   say "=== $LABEL: capped at ${MEMORY_LIMIT_MB} MB, swap disabled"
 fi
 
+# The renderer under measurement, read out of the image itself rather than from
+# bun.lock — the lock says what should be installed, and the whole point is that
+# those two can disagree (ATY-504). Every MB below is a measurement of this
+# library's allocator behaviour: the 1.2.1 bump that ATY-397 rolled back moved
+# PNG payloads 3.2x, and payload size is resident memory here. Printed before
+# any number so the version and the figure are read together.
+canvas_v="$(docker run --rm "$IMAGE" sh -c \
+  'cat node_modules/@napi-rs/canvas/package.json 2>/dev/null | grep -m1 "\"version\"" | sed "s/.*: *\"//;s/\".*//"' \
+  2>/dev/null | tr -d ' \r')"
+[ -n "$canvas_v" ] || canvas_v="unknown"
+say "=== $LABEL: @napi-rs/canvas $canvas_v in $IMAGE — every MB below is of THIS version"
+
 say "=== $LABEL: starting $IMAGE"
 docker run -d --name "$CONTAINER" -p "$PORT:3000" \
   "${limit_args[@]+"${limit_args[@]}"}" \
@@ -305,6 +317,7 @@ jq -n \
   --arg image "$IMAGE" \
   --arg kernel "$uname_r" \
   --arg bun "$bun_v" \
+  --arg canvas "$canvas_v" \
   --arg oom "$oom" \
   --argjson machine_mb "$MACHINE_MB" \
   --argjson memory_limit_mb "$MEMORY_LIMIT_MB" \
@@ -334,7 +347,7 @@ jq -n \
   --argjson sustained_failures "$sustained_failures" \
   --argjson story_failures "$story_failures" \
   '{
-     label: $label, image: $image, kernel: $kernel, bun: $bun,
+     label: $label, image: $image, kernel: $kernel, bun: $bun, canvas: $canvas,
      oom_killed: ($oom == "true"),
      machine_mb: $machine_mb, memory_limit_mb: $memory_limit_mb,
      boot_grace_ms: $boot_grace_ms,

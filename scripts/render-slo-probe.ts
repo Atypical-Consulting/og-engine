@@ -76,6 +76,7 @@
  */
 
 import { hostname, arch as osArch, platform as osPlatform } from 'node:os';
+import { canvasVersion } from './lib/canvas-version';
 import {
   BASELINES,
   BYTES_TOLERANCE,
@@ -349,6 +350,31 @@ function floatArg(name: string, fallback: number): number {
   return value;
 }
 
+/**
+ * Which `@napi-rs/canvas` the reported numbers were produced by — stated with
+ * the one qualification that makes it honest (ATY-504).
+ *
+ * This probe renders nothing itself: it POSTs to a target and reads that
+ * target's `X-Render-Time-Ms` and body length. So the version resolved in *this*
+ * process is the authoritative answer only when the target is served by this
+ * same tree. Against a container or a Fly machine it describes the probe host,
+ * which is not the thing being measured, and the report must not let those read
+ * as the same claim.
+ *
+ * `/health` does not currently expose the renderer's own canvas version, so
+ * there is no way to read it off a remote target. Until it does, a remote run
+ * says so in as many words rather than printing a version that looks
+ * authoritative and is not.
+ */
+function canvasAttribution(target: string): string {
+  const version = canvasVersion();
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|$|\/)/.test(target);
+  return local
+    ? `${version} (resolved in this tree, which also serves the target — authoritative for the numbers below)`
+    : `${version} in the PROBE HOST only — the target renders with its own copy, which /health does not report. ` +
+        'Do not read this as the version that produced the numbers below.';
+}
+
 export async function main(): Promise<number> {
   const target = arg('target', 'http://localhost:3000').replace(/\/$/, '');
   const attributeTo = arg('attribute-to', 'https://og-engine.com').replace(/\/$/, '');
@@ -416,6 +442,7 @@ export async function main(): Promise<number> {
             target: { commit: targetHealth.commit, version: targetHealth.version },
             production: prodHealth && { commit: prodHealth.commit, version: prodHealth.version, url: attributeTo },
             attribution,
+            canvas: canvasAttribution(target),
           },
           thresholds: {
             latencyTripFactor,
@@ -449,6 +476,7 @@ export async function main(): Promise<number> {
       say(`production build  ${prodHealth.commit ?? 'unknown'} (v${prodHealth.version ?? '?'}) @ ${attributeTo}`);
     }
     say(`attribution       ${attribution}`);
+    say(`@napi-rs/canvas   ${canvasAttribution(target)}`);
     say('');
 
     for (const v of verdicts) {
