@@ -66,6 +66,21 @@ export interface MagicLinkRecord {
   created_at: string;
 }
 
+/**
+ * One anonymous checkout, waiting to be handed back its account (ATY-562).
+ *
+ * `user_id` is null until the paid webhook binds it, so the presence of a row
+ * means "someone started checkout", never "someone paid".
+ */
+export interface CheckoutClaimRecord {
+  id: string;
+  token_hash: string;
+  user_id: string | null;
+  expires_at: string;
+  used: number;
+  created_at: string;
+}
+
 export interface RenderHistoryRecord {
   id: string;
   user_id: string;
@@ -185,6 +200,29 @@ function createTables(d: SqliteDatabase): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    -- Checkout claims (ATY-562). A visitor who buys while logged out has no
+    -- session and no password, so the account the webhook provisions for them
+    -- is otherwise reachable only through the magic-link sender. One row is
+    -- minted per anonymous /upgrade/:plan hop and redeemed once, on return.
+    --
+    -- The split between the two columns is the whole security model:
+    --   * id is the PUBLIC half. It travels to Stripe as client_reference_id
+    --     and comes back in the webhook payload. It is not a credential and
+    --     grants nothing on its own.
+    --   * token_hash is sha256 of the SECRET half, which exists only in the
+    --     buyer's oge_claim cookie. Redemption needs both.
+    --
+    -- user_id stays NULL until a paid checkout.session.completed binds it, so an
+    -- unpaid claim can never mint a session. See src/api/checkout-claim.ts.
+    CREATE TABLE IF NOT EXISTS checkout_claims (
+      id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL,
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS error_log (
       id TEXT PRIMARY KEY,
       created_at TEXT NOT NULL,
@@ -213,6 +251,7 @@ function createIndexes(d: SqliteDatabase): void {
     CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_magic_links_token_hash ON magic_links(token_hash);
     CREATE INDEX IF NOT EXISTS idx_magic_links_email ON magic_links(email);
+    CREATE INDEX IF NOT EXISTS idx_checkout_claims_token_hash ON checkout_claims(token_hash);
     CREATE INDEX IF NOT EXISTS idx_error_log_created_at ON error_log(created_at DESC);
 
     -- Processed-event ledger for Stripe webhooks. Stripe retries deliveries, so
@@ -1849,6 +1888,108 @@ export function countRecentMagicLinks(email: string, windowMinutes = 10): number
 export function purgeExpiredMagicLinks(): number {
   const d = getDb();
   const result = d.prepare(`DELETE FROM magic_links WHERE expires_at <= datetime('now') OR used = 1`).run();
+  return result.changes;
+}
+
+// ─── Checkout claims (ATY-562) ───────────────────────────────
+//
+// The anonymous-buyer half of the money path. See the `checkout_claims` table
+// comment in createTables() for why `id` and `token_hash` are two different
+// halves, and src/api/checkout-claim.ts for the route that spends one.
+//
+// Deliberately modelled on magic_links above rather than on sessions: this is a
+// single-use, short-lived, hashed-at-rest credential, which is exactly what a
+// magic link is. The one structural difference is `user_id`, which a magic link
+// does not need because it carries an email it can resolve on its own — a claim
+// has no identity until a payment gives it one.
+
+/** Default claim lifetime. Long enough to read a card number, short enough to matter. */
+const CHECKOUT_CLAIM_TTL_MINUTES = 120;
+
+/**
+ * Mints an unbound claim. `token` is the secret that will live in the buyer's
+ * cookie and is stored hashed; the returned `id` is the public half that goes
+ * to Stripe.
+ */
+export function createCheckoutClaim(token: string, expiresInMinutes = CHECKOUT_CLAIM_TTL_MINUTES): CheckoutClaimRecord {
+  const d = getDb();
+  const record: CheckoutClaimRecord = {
+    id: crypto.randomUUID(),
+    token_hash: hashToken(token),
+    user_id: null,
+    expires_at: toSqliteDateTime(new Date(Date.now() + expiresInMinutes * 60 * 1000)),
+    used: 0,
+    created_at: toSqliteDateTime(new Date()),
+  };
+
+  d.prepare(`
+    INSERT INTO checkout_claims (id, token_hash, user_id, expires_at, used, created_at)
+    VALUES ($id, $token_hash, $user_id, $expires_at, $used, $created_at)
+  `).run(record);
+
+  return record;
+}
+
+/**
+ * The live claim matching this cookie secret, or null.
+ *
+ * Expired and already-spent rows are filtered in SQL for the same reason
+ * findMagicLinkByToken does it: a caller that has to remember to check two
+ * columns is a caller that will eventually forget one.
+ */
+export function findCheckoutClaimByToken(token: string): CheckoutClaimRecord | null {
+  const d = getDb();
+  return (
+    (d
+      .prepare(`SELECT * FROM checkout_claims WHERE token_hash = ? AND expires_at > datetime('now') AND used = 0`)
+      .get(hashToken(token)) as CheckoutClaimRecord) ?? null
+  );
+}
+
+/** The claim behind a `client_reference_id`, looked up by its public id. */
+export function findCheckoutClaimById(id: string): CheckoutClaimRecord | null {
+  const d = getDb();
+  return (d.prepare('SELECT * FROM checkout_claims WHERE id = ?').get(id) as CheckoutClaimRecord) ?? null;
+}
+
+/**
+ * Binds a paid claim to the account the webhook just provisioned.
+ *
+ * `user_id IS NULL` in the WHERE clause makes this safe under Stripe's retries
+ * (idempotency at the boundary): the first delivery binds, a replay changes no
+ * rows, and a claim can never be re-pointed at a second account.
+ *
+ * Returns whether this call was the one that bound it.
+ */
+export function bindCheckoutClaim(id: string, userId: string): boolean {
+  const d = getDb();
+  const result = d
+    .prepare(`UPDATE checkout_claims SET user_id = ? WHERE id = ? AND user_id IS NULL AND used = 0`)
+    .run(userId, id);
+  return result.changes > 0;
+}
+
+/**
+ * Spends a claim, returning the account id it was bound to — or null.
+ *
+ * The UPDATE is the gate, not a preceding SELECT: `used = 0` in the WHERE
+ * clause means two concurrent redemptions of the same cookie produce exactly
+ * one session, without a transaction around a read-then-write.
+ */
+export function redeemCheckoutClaim(token: string): string | null {
+  const d = getDb();
+  const claim = findCheckoutClaimByToken(token);
+  if (!claim?.user_id) return null;
+
+  const result = d
+    .prepare(`UPDATE checkout_claims SET used = 1 WHERE id = ? AND used = 0 AND user_id IS NOT NULL`)
+    .run(claim.id);
+  return result.changes > 0 ? claim.user_id : null;
+}
+
+export function purgeExpiredCheckoutClaims(): number {
+  const d = getDb();
+  const result = d.prepare(`DELETE FROM checkout_claims WHERE expires_at <= datetime('now') OR used = 1`).run();
   return result.changes;
 }
 

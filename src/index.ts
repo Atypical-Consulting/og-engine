@@ -7,6 +7,7 @@ import { adminRoute, reportAdminCronConfig } from './api/admin';
 import { analyticsRoute } from './api/analytics';
 import { batchRoute } from './api/batch';
 import { billingRoute } from './api/billing';
+import { checkoutClaimRedemption } from './api/checkout-claim';
 import { healthRoute } from './api/health';
 import { registerRoute } from './api/register';
 import { renderRoute } from './api/render';
@@ -168,6 +169,18 @@ app.route('/', analyticsRoute);
 // Must stay above the `serveStatic('*')` mount below: /upgrade/:plan is the
 // identity-carrying hop behind every purchase CTA on the static docs site.
 app.route('/', upgradeRoute);
+
+// The other half of that hop (ATY-562). /checkout-success/ is a static Astro
+// page served by the serveStatic('*') mount below, and where a Stripe Payment
+// Link returns the buyer is Dashboard configuration we cannot change from here
+// — so redemption has to happen on the URL Stripe already uses. Registering
+// above the static mount gives this first refusal on that URL; it `next()`s
+// through to the page itself whenever there is no claim to spend, which is
+// every request except an anonymous buyer's first return from Stripe.
+// Both spellings: Astro builds the trailing-slash form, and a buyer may arrive
+// at either.
+app.use('/checkout-success', checkoutClaimRedemption());
+app.use('/checkout-success/', checkoutClaimRedemption());
 
 // ─── API routes ──────────────────────────────────────────────
 app.route('/', validateRoute);
