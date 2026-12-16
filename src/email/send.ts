@@ -86,6 +86,21 @@ const ENFORCED_FEATURE_LABELS: Record<string, string> = {
 };
 
 /**
+ * Inline `<code>` styling for the step-down email.
+ *
+ * Deliberately not a copy of `sendWelcomeEmail`'s `<code>` style above: that one
+ * carries `display:inline-block;font-size:16px;margin:8px 0;` because it wraps a
+ * standalone API key on its own line. Applied to `429 quota_exceeded` mid-sentence
+ * those block-level parts break the line box. Same background, padding and radius
+ * — the family resemblance that matters — without the parts that do not transfer.
+ *
+ * Needed because a bare `<code>` is unstyled in the clients that do not supply a
+ * default for it, and the API strings in this email are printed precisely so a
+ * developer can match them against their own logs (ATY-332 revision 4, item 3).
+ */
+const INLINE_CODE = 'background:#f0f0f0;padding:2px 6px;border-radius:3px;font-family:monospace;';
+
+/**
  * Confirms a mid-period step-down from one paid tier to a cheaper one
  * (Pro → Starter, Scale → Pro, Scale → Starter).
  *
@@ -102,7 +117,7 @@ const ENFORCED_FEATURE_LABELS: Record<string, string> = {
  * in the same period, the lookup would say 50,000 and understate their own quota
  * by 150,000 renders. Read the column.
  *
- * Copy owned by ATY-332 (`downgrade-email` document, revision 3) — every
+ * Copy owned by ATY-332 (`downgrade-email` document, revision 4) — every
  * sentence below is theirs. Do not reword it here.
  */
 export async function sendTierDowngradeEmail(
@@ -130,7 +145,7 @@ export async function sendTierDowngradeEmail(
   // that they are out of quota.
   const overQuotaHtml =
     callsUsed >= heldLimit
-      ? `<p>You had already used all ${heldLimit.toLocaleString()} renders in this period before this change, so <code>/render</code> keeps returning <code>429 quota_exceeded</code> until the counter resets. <code>/validate</code> keeps working and never costs quota. Changing plan neither caused this nor shortens it.</p>`
+      ? `<p>You had already used all ${heldLimit.toLocaleString('en-US')} renders in this period before this change, so <code style="${INLINE_CODE}">/render</code> keeps returning <code style="${INLINE_CODE}">429 quota_exceeded</code> until the counter resets. <code style="${INLINE_CODE}">/validate</code> keeps working and never costs quota. Changing plan neither caused this nor shortens it.</p>`
       : '';
 
   const lost = Object.keys(ENFORCED_FEATURE_LABELS)
@@ -150,22 +165,23 @@ export async function sendTierDowngradeEmail(
   // contradict the held ceiling named in the next sentence, so when the two
   // disagree the clause names the plan and drops the number.
   const previousAllowance =
-    heldLimit === previousLimit ? `${previousLimit.toLocaleString()} on ${previousPlanName}` : previousPlanName;
+    heldLimit === previousLimit ? `${previousLimit.toLocaleString('en-US')} on ${previousPlanName}` : previousPlanName;
 
   await resend.emails.send({
     from: FROM,
     to: email,
     subject: `OG Engine plan changed to ${planName}`,
     html: `
-      <h2>Plan changed</h2>
-      <p>Your plan is now <strong>${planName}</strong> (€${price}/month) with <strong>${limit.toLocaleString()}</strong> renders/month — down from ${previousAllowance}.</p>
-      <p><strong>Your current quota is not cut today.</strong> You keep the <strong>${heldLimit.toLocaleString()}</strong> renders you already paid for until your next invoice is paid — you are at ${callsUsed.toLocaleString()} of them. When that invoice is paid, the counter resets to zero and the ${planName} limit of ${limit.toLocaleString()} takes over.</p>
-      ${overQuotaHtml}
-      ${lostFeaturesHtml}
-      <p>Your invoices, payment method and plan changes are in the billing portal:</p>
-      <pre style="background:#f0f0f0;padding:12px;border-radius:4px;overflow-x:auto;">curl https://og-engine.com/billing/portal \\
-  -H "Authorization: Bearer YOUR_API_KEY"</pre>
-      <p>Need the bigger quota again? <a href="https://og-engine.com/pricing">Switch back anytime →</a></p>
+      <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;">
+        <span style="display:none;max-height:0;overflow:hidden;mso-hide:all;">Your quota is not cut today: you keep the renders you already paid for until your next invoice.</span>
+        <h2>Plan changed</h2>
+        <p>Your plan is now ${planName} (€${price}/month) with ${limit.toLocaleString('en-US')} renders/month — down from ${previousAllowance}.</p>
+        <p><strong>Your current quota is not cut today.</strong> You keep the <strong>${heldLimit.toLocaleString('en-US')}</strong> renders you already paid for until your next invoice is paid — you are at ${callsUsed.toLocaleString('en-US')} of them. When that invoice is paid, the counter resets to zero and the ${planName} limit of ${limit.toLocaleString('en-US')} takes over.</p>
+        ${overQuotaHtml}
+        ${lostFeaturesHtml}
+        <p>Your invoices, payment method and plan changes are in the billing portal. Open it from <a href="https://og-engine.com/dashboard/billing">your billing page</a> — the "Manage Subscription" button goes straight to Stripe. If you would rather stay in the terminal, <code style="${INLINE_CODE}">GET /billing/portal</code> with your API key returns the portal URL as JSON.</p>
+        <p>Need the bigger quota again? <a href="https://og-engine.com/pricing">Switch back anytime →</a></p>
+      </div>
     `,
   });
 }
