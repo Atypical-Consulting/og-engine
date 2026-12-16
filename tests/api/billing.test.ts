@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { closeDb, createApiKey, createUser, updateStripeInfo } from '../../src/db';
+import { closeDb, createApiKey, createUser, incrementUsage, PLAN_LIMITS, updateStripeInfo } from '../../src/db';
 import { authMiddleware } from '../../src/middleware/auth';
 
 // Mock stripe — must use function() not arrow for new Stripe() to work
@@ -71,6 +71,23 @@ describe('GET /billing/portal', () => {
     const app = await createApp();
     const res = await app.request('/billing/portal');
     expect(res.status).toBe(401);
+  });
+
+  // ATY-298. /billing/* was mounted behind the same unconditional quota check
+  // as /usage, so the portal — the upgrade path a user at quota is being sent
+  // to — returned 429. It consumes no renders and must answer at quota.
+  it('returns the portal URL at quota, not 429', async () => {
+    const user = createUser('at-quota-portal@example.com', 'pro');
+    const record = createApiKey(user.id);
+    updateStripeInfo(user.id, 'cus_quota', 'sub_quota');
+    incrementUsage(user.id, PLAN_LIMITS.pro);
+
+    const app = await createApp();
+    const res = await app.request('/billing/portal', {
+      headers: { Authorization: `Bearer ${record.key}` },
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).url).toBe('https://billing.stripe.com/session/test_session');
   });
 
   it('returns 500 when Stripe is not configured', async () => {

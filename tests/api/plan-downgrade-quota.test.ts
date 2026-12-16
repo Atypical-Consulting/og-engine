@@ -7,8 +7,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
  * ATY-337 — a mid-period plan downgrade must not strand a paying customer.
  *
  * Everything between the webhook and the 429 is real here: the real
- * `webhooksRoute`, the real `users` writes, the real `authMiddleware` quota gate
- * and the real `/render` handler. Only Stripe's signature check and the email
+ * `webhooksRoute`, the real `users` writes, the real `quotaGate()` and the real
+ * `/render` handler. Only Stripe's signature check and the email
  * provider are doubled, because neither is on the path under test. Stubbing the
  * db or the middleware would delete the bug — it only exists in how they meet.
  */
@@ -37,7 +37,7 @@ const { registerFonts } = await import('../../src/engine/fonts');
 const { closeDb, createApiKey, createUser, findUserById, incrementUsage, PLAN_LIMITS, updateStripeInfo } = await import(
   '../../src/db'
 );
-const { authMiddleware, usageTracking } = await import('../../src/middleware/auth');
+const { authMiddleware, quotaGate, usageTracking } = await import('../../src/middleware/auth');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -75,7 +75,7 @@ afterAll(() => {
 /** Mirrors the `/render` stack in src/index.ts. */
 function renderApp() {
   const app = new Hono();
-  app.use('/render', authMiddleware(), usageTracking('/render'));
+  app.use('/render', authMiddleware(), quotaGate(), usageTracking('/render'));
   app.route('/', renderRoute);
   return app;
 }
