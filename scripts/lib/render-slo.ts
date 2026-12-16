@@ -126,7 +126,12 @@ export const BASELINES: Record<string, Record<string, Baseline>> = {
   // laundering the runbook forbids. The distinction is the evidence, not the
   // direction.
   'linux/amd64': {
-    'default-og-png': { p50Ms: 31.57, bytes: 80190 },
+    // ATY-545 DEMONSTRATION ONLY — reverted in the next commit on this branch.
+    // 1.0ms puts the trip at 2.0ms against a ~32ms reality, so the probe exits 1
+    // and the dispatch run reaches the rolling-issue filing step. Only this case
+    // is falsified; the other three still compare against the real baseline,
+    // which is itself part of what the run demonstrates.
+    'default-og-png': { p50Ms: 1.0, bytes: 80190 },
     'default-og-webp': { p50Ms: 42.55, bytes: 14084 },
     'github-repo-og-png': { p50Ms: 32.94, bytes: 89834 },
     'default-readme-png': { p50Ms: 33.35, bytes: 84034 },
