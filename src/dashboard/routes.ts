@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import Stripe from 'stripe';
 import type { SessionRecord, UserRecord } from '../db/index';
 import {
   createApiKey,
@@ -181,6 +182,59 @@ dashboardRoutes.get('/dashboard/billing', (c) => {
   const portalAvailable = !!user.stripe_customer_id && !!process.env.STRIPE_SECRET_KEY;
   const content = billingView(user, portalAvailable);
   return respond(c, 'Billing', '/dashboard/billing', content);
+});
+
+/**
+ * `GET /dashboard/billing/portal` — the browser's door into the Stripe portal.
+ *
+ * Same shape as `/upgrade/:plan` (src/api/upgrade.ts) and for the same reason: a
+ * top-level browser navigation carries `oge_session` and cannot carry an
+ * `Authorization` header, so a `<a href>` CTA has to land on a route that reads
+ * the session. *Manage Subscription* pointed at `GET /billing/portal`, which is
+ * mounted bearer-only (`src/index.ts`, `app.use('/billing/*', authMiddleware())`)
+ * and therefore answered the paying customer `401 {"error":"unauthorized"}` —
+ * the exact JSON dead end ATY-554 found on the post-purchase page.
+ *
+ * `src/api/billing.ts` is deliberately untouched: the COO ruled on ATY-381 that
+ * `GET /billing/portal` keeps its `{ "url": ... }` contract for programmatic
+ * callers. Two audiences, two doors — this one 302s instead of printing a URL
+ * the customer would have to copy out of a JSON body by hand.
+ *
+ * The two doors legitimately differ in `return_url`. The API door sends a
+ * programmatic caller to `/pricing`; this one returns the customer to the page
+ * they pressed the button on. That difference is why there is no shared helper.
+ *
+ * Every failure branch bounces back to `/dashboard/billing` rather than
+ * surfacing JSON or a 500. That page already renders the correct control for
+ * each of these states — `upgradeOptions` with no customer id, the
+ * unreachable-portal text with no `STRIPE_SECRET_KEY` — so the bounce lands the
+ * customer somewhere true. The Stripe failure is logged under its own greppable
+ * prefix because a bounce and a successful hop are indistinguishable from the
+ * customer's side; there is no counter on it yet.
+ */
+dashboardRoutes.get('/dashboard/billing/portal', async (c) => {
+  const user = c.get('user' as never) as UserRecord;
+
+  // Same gate as `portalAvailable` on the page above. Reached only by a typed
+  // URL or a stale tab — the button is not rendered when either half is false.
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+  if (!stripeSecretKey || !user.stripe_customer_id) {
+    return c.redirect('/dashboard/billing', 302);
+  }
+
+  try {
+    const stripe = new Stripe(stripeSecretKey);
+    const session = await stripe.billingPortal.sessions.create({
+      customer: user.stripe_customer_id,
+      return_url: 'https://og-engine.com/dashboard/billing',
+    });
+    // 302, not 301: a portal session URL is single-use and short-lived, so a
+    // cached permanent redirect would be unfixable from our side.
+    return c.redirect(session.url, 302);
+  } catch (err) {
+    console.error('[billing-portal-hop] Stripe portal session failed — bounced to /dashboard/billing', err);
+    return c.redirect('/dashboard/billing', 302);
+  }
 });
 
 // ─── Usage ────────────────────────────────────────────────────

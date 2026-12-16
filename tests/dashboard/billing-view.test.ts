@@ -57,11 +57,16 @@ describe('billingView upgrade control', () => {
     expect(html).toContain('href="/upgrade/scale"');
   });
 
-  it('leaves the portal branch untouched for a paying user', () => {
+  // ATY-559. The CTA must point at the session-reading dashboard hop, never at
+  // the bearer-only API route: a plain anchor is a top-level navigation with no
+  // `Authorization` header, and `/billing/*` 401s with JSON before the handler
+  // runs. `portalAvailable` is still the gate — only the destination changed.
+  it('points Manage Subscription at the browser door, not the JSON one', () => {
     const paying = { ...userOn('pro'), stripe_customer_id: 'cus_123' };
     const html = billingView(paying, true);
 
-    expect(html).toContain('<a href="/billing/portal" class="btn btn-primary">Manage Subscription</a>');
+    expect(html).toContain('<a href="/dashboard/billing/portal" class="btn btn-primary">Manage Subscription</a>');
+    expect(html).not.toContain('href="/billing/portal"');
     expect(html).not.toContain('/upgrade/');
   });
 
