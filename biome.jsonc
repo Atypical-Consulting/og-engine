@@ -1,0 +1,65 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
+  "assist": {
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "recommended": true,
+      "style": {
+        "noNonNullAssertion": "off"
+      },
+      "suspicious": {
+        "noExplicitAny": "off"
+      },
+      "complexity": {
+        "noForEach": "off"
+      }
+    }
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 120
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "semicolons": "always",
+      "trailingCommas": "all"
+    }
+  },
+  "files": {
+    // ATY-348: `files.includes` is a project-wide filter Biome applies BEFORE the
+    // paths on the command line, so widening the `lint`/`format` scripts in
+    // package.json without widening this list is inert — `biome check src/ tests/
+    // sdk/ scripts/ benchmarks/` checked 151 files (src/ + tests/ only) and exited
+    // 0. sdk/, scripts/ and benchmarks/ are listed here so `bun run lint` — one of
+    // the two commands the `check` job runs, and what every tier of the ATY-102
+    // deploy policy means by "CI fully green" — actually reads them. Do not remove
+    // a path without also narrowing the package.json scripts; the proof the paths
+    // are live is the "Checked N files" count, not the exit code.
+    "includes": [
+      "src/**",
+      "tests/**",
+      "sdk/**",
+      "scripts/**",
+      "benchmarks/**",
+      "!src/data/*.json",
+      "!src/static/*.min.js",
+      // sdk/dist is build output from publish-sdk's `build:types`; never lint it.
+      "!**/dist/**",
+      // Biome 2.6 formats Markdown. benchmarks/results/*.md are archived measurement
+      // reports emitted by benchmarks/report.ts, and benchmarks/README.md is prose;
+      // re-padding their tables is churn that would re-conflict on every `bun run
+      // bench`. ATY-348 is about lint/type-check reading *code*, so prose is out.
+      "!**/*.md"
+    ]
+  }
+}

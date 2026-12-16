@@ -20,7 +20,7 @@
  * Usage: bun benchmarks/startup-worker-puppeteer.ts <scenario-slug> <out.json>
  */
 
-import { writeFileSync } from 'fs';
+import { writeFileSync } from 'node:fs';
 import type { StartupWorkerResult } from './startup-protocol';
 
 /** Epoch milliseconds, at `performance.now()` resolution. */
