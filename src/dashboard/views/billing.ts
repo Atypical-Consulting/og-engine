@@ -99,8 +99,15 @@ export function billingView(user: UserRecord, portalAvailable: boolean): string 
     ? `\n    <div class="sub" style="margin-top:0.5rem">You are on ${escapeHtml(PLAN_NAMES[user.plan])}, but keep the ${user.calls_limit.toLocaleString()} renders you already paid for until your next invoice is paid. ${escapeHtml(PLAN_NAMES[user.plan])}&rsquo;s ${PLAN_LIMITS[user.plan].toLocaleString()} applies from then.</div>`
     : '';
 
+  // `/dashboard/billing/portal`, not `/billing/portal` (ATY-559). This is a plain
+  // anchor, i.e. a top-level browser navigation: it carries `oge_session` and no
+  // `Authorization` header, which `/billing/*` 401s before the handler runs. The
+  // dashboard hop reads the session and 302s to Stripe; the API route keeps its
+  // JSON contract for programmatic callers. No `hx-get`, for the same reason the
+  // `/upgrade/:plan` links above carry none — htmx would swap the redirect
+  // target into `#main-content` instead of sending the customer to Stripe.
   const portalLink = portalAvailable
-    ? `<a href="/billing/portal" class="btn btn-primary">Manage Subscription</a>`
+    ? `<a href="/dashboard/billing/portal" class="btn btn-primary">Manage Subscription</a>`
     : subscriptionActions(user);
 
   return `<div class="page-header">
