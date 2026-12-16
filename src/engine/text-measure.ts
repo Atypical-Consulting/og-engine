@@ -1,5 +1,6 @@
 import { createCanvas } from '@napi-rs/canvas';
 import { LRUCache } from './cache';
+import { breakTokens, needsScriptAwareBreaking, splitWithinToken } from './line-break';
 
 export interface MeasuredLine {
   text: string;
@@ -30,19 +31,37 @@ export function measureLines(text: string, font: string, maxWidth: number): Meas
     let cur = '';
     let curW = 0;
 
-    for (const word of para.split(/\s+/)) {
-      if (!word) continue;
-      const ww = measureCtx.measureText(word).width;
-      const sp = cur ? measureCtx.measureText(' ').width : 0;
+    const place = (text: string, sepBefore: string) => {
+      const ww = measureCtx.measureText(text).width;
+      const sep = cur ? sepBefore : '';
+      const sp = sep ? measureCtx.measureText(sep).width : 0;
 
       if (curW + sp + ww > maxWidth && cur) {
         lines.push({ text: cur, width: curW });
-        cur = word;
+        cur = text;
         curW = ww;
       } else {
-        cur += (cur ? ' ' : '') + word;
+        cur += sep + text;
         curW += sp + ww;
       }
+    };
+
+    for (const token of breakTokens(para)) {
+      // A token wider than the entire wrap width cannot start a line that fits,
+      // so greedy placement would emit it as one overflowing line. Korean is the
+      // common case: ICU returns a space-free Hangul run as a single word. Fall
+      // back to break opportunities inside the token, for space-free scripts
+      // only — mid-word breaking of Latin is not this change's business.
+      if (needsScriptAwareBreaking(token.text) && measureCtx.measureText(token.text).width > maxWidth) {
+        let sep = token.sepBefore;
+        for (const piece of splitWithinToken(token.text)) {
+          place(piece, sep);
+          sep = '';
+        }
+        continue;
+      }
+
+      place(token.text, token.sepBefore);
     }
 
     if (cur) lines.push({ text: cur, width: curW });

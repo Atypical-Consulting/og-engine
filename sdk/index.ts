@@ -17,8 +17,23 @@
 // Types
 // ---------------------------------------------------------------------------
 
-export type ImageFormat = 'og' | 'twitter' | 'square' | 'linkedin' | 'story';
-export type TemplateName = 'default' | 'social-card' | 'blog-hero' | 'email-banner';
+/** Keep in sync with FORMATS in src/engine/formats.ts. */
+export type ImageFormat = 'og' | 'twitter' | 'square' | 'linkedin' | 'story' | 'readme';
+/** Keep in sync with TEMPLATES in src/engine/templates/index.ts. */
+export type TemplateName =
+  | 'default'
+  | 'social-card'
+  | 'blog-hero'
+  | 'email-banner'
+  | 'event'
+  | 'github-repo'
+  | 'product-card'
+  | 'readme-banner'
+  | 'testimonial'
+  | 'news-article'
+  | 'pricing'
+  | 'profile-card'
+  | 'announcement';
 export type OutputFormat = 'png' | 'webp' | 'pdf';
 export type Layout = 'left' | 'center' | 'bottom';
 
@@ -81,7 +96,8 @@ export interface RenderMeta {
 }
 
 export interface ValidateRequest {
-  format: ImageFormat;
+  /** Optional — the server defaults to `og` when omitted. */
+  format?: ImageFormat;
   title: string;
   description?: string;
   font?: string;
@@ -94,6 +110,8 @@ export interface ValidateRequest {
 
 export interface ValidateResult {
   fits: boolean;
+  /** The format the measurement was taken against, including the `og` default. */
+  format: ImageFormat;
   title: { lines: number; maxLines: number; overflow: boolean };
   description: { lines: number; maxLines: number; overflow: boolean };
   computeTimeMs: number;
@@ -131,7 +149,10 @@ export class OGEngineError extends Error {
   status: number;
   details: Record<string, unknown> | null;
 
-  constructor(status: number, body: { error?: string; code?: string; message: string; details?: Record<string, unknown> }) {
+  constructor(
+    status: number,
+    body: { error?: string; code?: string; message: string; details?: Record<string, unknown> },
+  ) {
     super(body.message);
     this.name = 'OGEngineError';
     this.code = body.code ?? body.error ?? 'unknown';
@@ -169,9 +190,7 @@ export class OGEngine {
 
   constructor(apiKey: string, options?: OGEngineOptions) {
     if (!apiKey) {
-      throw new OGEngineConfigError(
-        'Missing API key. Pass your key as the first argument: new OGEngine("oge_sk_...")',
-      );
+      throw new OGEngineConfigError('Missing API key. Pass your key as the first argument: new OGEngine("oge_sk_...")');
     }
     this.apiKey = apiKey;
     this.baseUrl = (options?.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, '');

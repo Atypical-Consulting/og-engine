@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { Hono } from 'hono';
 import { serveStatic } from 'hono/bun';
 import { cors } from 'hono/cors';
-import { adminRoute } from './api/admin';
+import { adminRoute, reportAdminCronConfig } from './api/admin';
 import { analyticsRoute } from './api/analytics';
 import { batchRoute } from './api/batch';
 import { billingRoute } from './api/billing';
@@ -28,6 +28,7 @@ import { pageViewTracking } from './middleware/analytics';
 import { authMiddleware, optionalAuthMiddleware, planGate, usageTracking } from './middleware/auth';
 import { errorHandler } from './middleware/error-handler';
 import { rateLimit } from './middleware/rate-limit';
+import { permanentRedirects } from './middleware/redirects';
 import { openapiRoutes } from './openapi/swagger';
 
 const app = new Hono();
@@ -53,20 +54,34 @@ app.use(
   }),
 );
 
-// Rate limiting on render endpoints
-app.use('/render', rateLimit());
-app.use('/render/batch', rateLimit());
-app.use('/render/from-url', rateLimit());
-app.use('/validate', rateLimit());
+// Rate limiting on render endpoints. These four deliberately share the
+// 'public' bucket: the documented quota is one 100/minute budget per IP across
+// the public render+validate surface, not 100 per route.
+app.use('/render', rateLimit({ namespace: 'public' }));
+app.use('/render/batch', rateLimit({ namespace: 'public' }));
+app.use('/render/from-url', rateLimit({ namespace: 'public' }));
+app.use('/validate', rateLimit({ namespace: 'public' }));
 
-// Rate limiting on the unauthenticated auth endpoints. Keyed per IP (the
-// middleware reads x-forwarded-for / x-real-ip), deliberately loose at 20/hour:
-// signups can share a corporate NAT, so this bounds abuse without throttling
-// the activation path. /auth/send-link needs it too — its own limit is
-// per-email (3 per 10 min, src/auth/magic-link.ts) and so does not bound an
-// attacker walking a list of addresses.
-app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20 }));
-app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20 }));
+// Rate limiting on the unauthenticated auth endpoints. Keyed per IP — on a
+// proxy-attested header in production, falling back to x-forwarded-for /
+// x-real-ip only outside it (see src/middleware/client-ip.ts) — and
+// deliberately loose at 20/hour: signups can share a corporate NAT, so this
+// bounds abuse without throttling the activation path. /auth/send-link needs
+// it too — its own limit is per-email (3 per 10 min, src/auth/magic-link.ts)
+// and so does not bound an attacker walking a list of addresses.
+//
+// The 'auth' namespace keeps these two on one shared 20/hour signup budget and
+// — the point of ATY-220 — keeps them out of the 'public' bucket. Sharing a
+// bucket across different windows let one free /validate call re-window the
+// hour-long auth cap down to 60 seconds.
+//
+// Both halves are load-bearing and neither substitutes for the other: the
+// attested key decides *whose* bucket this is, the namespace decides *which*
+// bucket. Drop the namespace and a /validate call re-windows the signup cap;
+// drop the attestation and the caller picks a fresh bucket per request. See
+// tests/middleware/rate-limit.test.ts, 'attested key and namespace together'.
+app.use('/auth/register', rateLimit({ windowMs: 3_600_000, max: 20, namespace: 'auth' }));
+app.use('/auth/send-link', rateLimit({ windowMs: 3_600_000, max: 20, namespace: 'auth' }));
 
 // Auth middleware — conditionally applied based on AUTH_ENABLED env var
 // This allows running without a database in development
@@ -84,12 +99,11 @@ if (authEnabled) {
   // Usage endpoint — requires auth
   app.use('/usage', authMiddleware());
 
-  // Custom templates — auth is applied per-route in src/api/templates.ts
-  // so it doesn't shadow the /templates/gallery/ docs page. planGate stays
-  // path-wide: it no-ops when no apiKey is set in context, so docs requests
-  // fall through to the static handler.
-  app.use('/templates', planGate('custom_templates'));
-  app.use('/templates/*', planGate('custom_templates'));
+  // Custom templates — both authMiddleware() and planGate('custom_templates')
+  // are applied per-route in src/api/templates.ts, in that order. Neither may
+  // move back up here: a path-wide `app.use('/templates/*')` would shadow the
+  // /templates/gallery/ docs page, and a path-wide planGate runs *before* the
+  // per-route auth, so it reads no user and gates nothing (ATY-252).
 
   // Webhook triggers — requires auth
   app.use('/triggers', authMiddleware());
@@ -160,6 +174,11 @@ app.route('/', billingRoute);
 // ─── Static docs site (Astro build output) ─────────────────
 const DOCS_DIR = join(import.meta.dir, '..', 'docs-dist');
 
+// Retired docs URLs answer a real 301 here, above both the tracker and the
+// static handler — Astro's own `redirects` only emits a 200 meta-refresh stub,
+// and that stub is a file inside ./docs-dist.
+app.use('*', permanentRedirects());
+
 // Page-view tracking sits here on purpose: every API route above has already
 // claimed its requests, so this only ever wraps the docs handler. It records
 // successful HTML GETs only. ANALYTICS_ENABLED=false turns it off.
@@ -208,6 +227,7 @@ const FONTS_DIR = join(import.meta.dir, '..', 'fonts');
 async function start() {
   await registerFonts(FONTS_DIR);
   reportStripePriceConfig();
+  reportAdminCronConfig();
   warnIfBaseUrlUnset();
   console.log(`OG Engine listening on http://localhost:${PORT}`);
   if (authEnabled) {

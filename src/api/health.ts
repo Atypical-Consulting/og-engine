@@ -3,6 +3,7 @@ import pkg from '../../package.json' with { type: 'json' };
 import { FONTS } from '../engine/fonts';
 import { FORMAT_KEYS } from '../engine/formats';
 import { TEMPLATE_NAMES } from '../engine/templates';
+import { resolveClientIp } from '../middleware/client-ip';
 
 export const healthRoute = new Hono();
 
@@ -23,6 +24,25 @@ function buildInfo() {
   };
 }
 
+/**
+ * Echoes the rate limiter's own verdict on who the caller is.
+ *
+ * `resolveClientIp()` computes `{ key, source }` on every limited request and
+ * then discards the source. Without echoing it, "is the limiter keyed on a
+ * header the caller can set?" is only answerable by inferring from bucket
+ * arithmetic across several requests — and two of the three possible answers
+ * (proxy overwrote the forgery / proxy attests nothing at all) produce an
+ * identical reading while calling for opposite remedies. One read here
+ * separates all three.
+ *
+ * `/health` is not rate limited (see src/index.ts), so reading this cannot
+ * contaminate a bucket, and `rateLimitKey()` — not `resolveClientIp()` — owns
+ * the one-shot unattested warning, so reading this cannot consume that either.
+ *
+ * Disclosure is the caller's own address back to them, as any `ifconfig.me`
+ * does, plus one enum. That is cheap against the cost of mis-reading an
+ * unattested production topology.
+ */
 healthRoute.get('/health', (c) => {
   return c.json({
     status: 'ok',
@@ -31,5 +51,6 @@ healthRoute.get('/health', (c) => {
     templates: TEMPLATE_NAMES,
     version: pkg.version,
     build: buildInfo(),
+    clientIp: resolveClientIp(c),
   });
 });

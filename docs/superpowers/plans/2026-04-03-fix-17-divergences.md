@@ -1,5 +1,13 @@
 # Fix 17 Documentation Divergences — Implementation Plan
 
+> **Superseded in part (2026-12-14, ATY-188).** This dated record states WebP output as Starter+ —
+> here as **Decision 2: Feature Gating Model**, written as a ruling with a rationale rather than as a
+> doc-writing note — and twice more as an instruction to return `403` / `402 plan_required` for WebP
+> on Free. That is no longer true: `png`, `webp` and `pdf` are free on every plan, including Free,
+> each costs exactly one render, and asking for WebP never returns `plan_required`. The record is
+> preserved as written — see `docs/analysis/DECISIONS.md` for the current decision and
+> `tests/api/render-output-formats.test.ts` for the guard.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Reconcile all 17 divergences between docs/site and docs/analysis identified by the Legends Review, producing a single consistent documentation set aligned with canonical product decisions.

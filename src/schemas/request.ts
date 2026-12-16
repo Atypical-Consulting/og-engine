@@ -69,7 +69,12 @@ export const renderSchema = z.object({
 });
 
 export const validateSchema = z.object({
-  format: formatEnum,
+  // `/validate` is free, unauthenticated and unmetered — the first call a
+  // developer (or an SDK generator) makes. Defaulting keeps `{"title":"..."}`
+  // working, which is what the published spec has always promised. `/render`
+  // deliberately stays strict: it debits quota and returns a real asset, so a
+  // silent 1200x630 guess would be a wrong image the caller paid for.
+  format: formatEnum.default('og'),
   title: z.string().min(1, "The 'title' field is required."),
   description: z.string().default(''),
   font: z
@@ -85,6 +90,11 @@ export const validateSchema = z.object({
   autoFit: z.boolean().default(false),
 });
 
+/**
+ * Shape of a fully valid batch request. The route in src/api/batch.ts does not
+ * parse with this schema: it validates the envelope, then each item separately,
+ * so a single bad item lands in errors.json instead of rejecting the batch.
+ */
 export const batchSchema = z.object({
   items: z.array(renderSchema).min(1).max(50),
 });

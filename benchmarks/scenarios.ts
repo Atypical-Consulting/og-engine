@@ -16,6 +16,16 @@ const base: Omit<RenderOptions, 'title' | 'description' | 'format' | 'fontName'>
   gradient: 'void',
   bgImageBuffer: null,
   overlayOpacity: 0.65,
+  // ATY-348: these four were missing — `benchmarks/` was outside tsconfig's `include`,
+  // so `tsc --noEmit` never read this file and TS2739 went unreported. The values are
+  // the server's own defaults from renderSchema in src/schemas/request.ts, so the
+  // benchmark keeps measuring the same render path a default POST /render takes:
+  // `template` .default('default'), `style.autoFit` .default(false),
+  // `output.format` .default('png'), `output.quality` .default(90).
+  template: 'default',
+  autoFit: false,
+  outputFormat: 'png',
+  outputQuality: 90,
   timing: true,
 };
 
@@ -36,8 +46,10 @@ export const SCENARIOS: Scenario[] = [
     slug: 'long-text',
     options: {
       ...base,
-      title: 'Server-Side Text Layout Without a Browser Engine — How Pretext Measures Every Glyph to Compute Perfect Line Breaks in Under One Millisecond',
-      description: 'Pure JavaScript text measurement replaces Puppeteer and headless Chrome. Sub-millisecond layout for OG images, PDFs, and dynamic content. No DOM, no CSSOM, no paint cycle.',
+      title:
+        'Server-Side Text Layout Without a Browser Engine — How Pretext Measures Every Glyph to Compute Perfect Line Breaks in Under One Millisecond',
+      description:
+        'Pure JavaScript text measurement replaces Puppeteer and headless Chrome. Sub-millisecond layout for OG images, PDFs, and dynamic content. No DOM, no CSSOM, no paint cycle.',
       format: 'og',
       fontName: 'Outfit',
     },
@@ -47,8 +59,10 @@ export const SCENARIOS: Scenario[] = [
     slug: 'story',
     options: {
       ...base,
-      title: 'Server-Side Text Layout Without a Browser Engine — How Pretext Measures Every Glyph to Compute Perfect Line Breaks in Under One Millisecond',
-      description: 'Pure JavaScript text measurement replaces Puppeteer and headless Chrome. Sub-millisecond layout for OG images, PDFs, and dynamic content. No DOM, no CSSOM, no paint cycle.',
+      title:
+        'Server-Side Text Layout Without a Browser Engine — How Pretext Measures Every Glyph to Compute Perfect Line Breaks in Under One Millisecond',
+      description:
+        'Pure JavaScript text measurement replaces Puppeteer and headless Chrome. Sub-millisecond layout for OG images, PDFs, and dynamic content. No DOM, no CSSOM, no paint cycle.',
       format: 'story',
       fontName: 'Outfit',
     },
@@ -59,7 +73,8 @@ export const SCENARIOS: Scenario[] = [
     options: {
       ...base,
       title: 'ブラウザなしのサーバーサイドテキストレイアウト — Pretextがすべてのグリフを測定',
-      description: '純粋なJavaScriptテキスト測定がPuppeteerとヘッドレスChromeを置き換えます。OG画像の1ミリ秒未満のレイアウト。',
+      description:
+        '純粋なJavaScriptテキスト測定がPuppeteerとヘッドレスChromeを置き換えます。OG画像の1ミリ秒未満のレイアウト。',
       format: 'og',
       fontName: 'Noto Sans JP',
     },

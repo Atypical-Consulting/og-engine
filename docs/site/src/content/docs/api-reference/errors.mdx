@@ -9,22 +9,28 @@ All error responses from the OG Engine API share a consistent JSON structure. Th
 
 ```json
 {
-  "error": "invalid_font",
-  "message": "Font 'Roboto' is not available. See /health for supported fonts.",
+  "error": "invalid_request",
+  "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR",
   "details": {
-    "field": "style.font",
-    "provided": "Roboto",
-    "available": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans AR"]
+    "fields": [
+      {
+        "field": "style.font",
+        "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR"
+      }
+    ]
   },
-  "docs": "https://og-engine.com/api-reference/errors#invalid_font"
+  "docs": "https://og-engine.com/api-reference/errors#invalid_request"
 }
 ```
+
+The `…` above is a documentation truncation. The real `message` enumerates all
+**53** registered families in full — it is not an abbreviated list.
 
 | Field | Type | Always present | Description |
 |---|---|---|---|
 | `error` | string | Yes | Machine-readable error code |
-| `message` | string | Yes | Human-readable explanation |
-| `details` | object | No | Extra context: field name, provided value, allowed values, limits |
+| `message` | string | Yes | Human-readable explanation — the first failing field's message |
+| `details.fields` | array | On schema validation failures | One `{ field, message }` entry per failing field, `field` being the dotted path (e.g. `style.font`) |
 | `docs` | string | Yes | Link to this documentation page, anchored to the specific error |
 | `requestId` | string | Only on 500 | Unique ID for support escalation |
 
@@ -65,24 +71,34 @@ Required fields: `format` and `title` on `/render`; `format` and `title` on `/va
 
 ---
 
-#### `invalid_font`
+#### Unsupported font
 
-The value of `style.font` (or `font` on `/validate`) is not one of the supported fonts.
+The value of `style.font` (or `font` on `/validate`) is not one of the supported
+fonts. There is no dedicated `invalid_font` code — a rejected font is a schema
+validation failure, so it comes back under `invalid_request` with the offending
+path in `details.fields`.
+
+Verbatim response when `style.font` is `Noto Sans AR` rather than `Noto Sans Arabic`, with the font list abbreviated for print:
 
 ```json
 {
-  "error": "invalid_font",
-  "message": "Font 'Comic Sans' is not available.",
+  "error": "invalid_request",
+  "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR",
   "details": {
-    "field": "style.font",
-    "provided": "Comic Sans",
-    "available": ["Outfit", "Inter", "Playfair Display", "Sora", "Space Grotesk", "JetBrains Mono", "Noto Sans JP", "Noto Sans AR"]
+    "fields": [
+      {
+        "field": "style.font",
+        "message": "Font must be one of: Inter, Roboto, Open Sans, …, Noto Sans Arabic, Noto Sans SC, Noto Sans KR"
+      }
+    ]
   },
-  "docs": "https://og-engine.com/api-reference/errors#invalid_font"
+  "docs": "https://og-engine.com/api-reference/errors#invalid_request"
 }
 ```
 
 **Fix:** Use one of the font names returned by `GET /health`. Font names are case-sensitive.
+The Arabic family is named `Noto Sans Arabic` — `Noto Sans AR` is not a valid value
+and is rejected with a `400`.
 
 ---
 
@@ -148,27 +164,30 @@ All three `unauthorized` variants share the same error code but have distinct me
 
 The requested feature is not available on your current plan.
 
+Returned, for example, when a Free-plan key calls `POST /render/batch`:
+
 ```json
 {
   "error": "plan_required",
-  "message": "WebP output requires a Starter plan or above.",
+  "message": "This feature requires a higher plan. Your plan: free.",
   "details": {
-    "feature": "webp_output",
-    "requiredPlan": "starter",
+    "feature": "batch",
+    "currentPlan": "free",
+    "requiredPlans": ["pro", "scale"],
     "upgradeUrl": "https://og-engine.com/pricing"
   },
   "docs": "https://og-engine.com/api-reference/errors#plan_required"
 }
 ```
 
-Features gated by plan:
+Features gated by plan. `details.feature` carries the key in the left column verbatim.
 
-| Feature | Minimum Plan |
-|---|---|
-| WebP output | Starter |
-| Batch rendering | Pro |
-| CDN caching | Pro |
-| Dedicated infrastructure | Scale |
+| `details.feature` | Feature | Minimum Plan |
+|---|---|---|
+| `batch` | Batch rendering | Pro |
+| `custom_templates` | Custom JSON templates | Scale |
+
+Those two are the only features that can return `plan_required`. Output format is not one of them: `png`, `webp` and `pdf` all render on every plan, including Free — asking for WebP never returns `plan_required`. Response caching is not one of them either — the in-process image cache that sets `X-Cache: hit` runs on every plan, including Free, and OG Engine does not put a CDN in front of the API.
 
 ---
 
@@ -194,27 +213,52 @@ The response deliberately contains **no** `apiKey`, `plan`, or `limit`. `/auth/r
 
 ### 429 Too Many Requests
 
-Two distinct errors share this status. `rate_limited` is your monthly render quota; `rate_limit_exceeded` is a short-window per-IP request limit.
+Three distinct errors share this status, and they are not interchangeable. `quota_exceeded` is your monthly render quota. `rate_limit_exceeded` is a short-window per-IP request limit. `rate_limited` is the login-link throttle, and never appears on a render endpoint.
 
-#### `rate_limited`
+#### `quota_exceeded`
 
 Your plan's monthly render quota has been exhausted.
 
 ```json
 {
-  "error": "rate_limited",
-  "message": "Monthly render quota exceeded. Resets at next billing cycle.",
+  "error": "quota_exceeded",
+  "message": "Monthly render quota exceeded. Upgrade your plan or wait for reset.",
   "details": {
     "limit": 500,
     "used": 500,
-    "resetAt": "2026-05-15T00:00:00Z",
+    "plan": "free",
+    "periodStart": "2026-12-01T00:05:12.004Z",
     "upgradeUrl": "https://og-engine.com/pricing"
   },
-  "docs": "https://og-engine.com/api-reference/errors#rate_limited"
+  "docs": "https://og-engine.com/api-reference/errors#quota_exceeded"
 }
 ```
 
-**Fix:** Wait for the quota to reset at the timestamp in `details.resetAt`, or [upgrade your plan](/pricing/). Remember that `/validate` is always free and does not count toward your quota.
+| Field | Meaning |
+|---|---|
+| `details.limit` | Renders included in your plan for one monthly period |
+| `details.used` | Renders metered so far in the current period |
+| `details.plan` | Plan in force — `free`, `starter`, `pro` or `scale` |
+| `details.periodStart` | ISO 8601 timestamp of when the **current** period began — not when it resets |
+| `details.upgradeUrl` | Where to change plan |
+
+**Fix:** [Upgrade your plan](/pricing/), or wait for the period to roll over. The payload reports `periodStart`, the beginning of the current period — it carries **no** reset timestamp, so do not try to read one out of the response. Paid plans reset when Stripe settles the next invoice, on your subscription's billing anniversary; free plans reset on the 1st of each month at 00:05 UTC. Remember that `/validate` is always free and does not count toward your quota.
+
+Branch on `error`, never on the status code alone — all three 429s below would otherwise collapse into one case:
+
+```typescript
+if (res.status === 429) {
+  const body = await res.json()
+
+  if (body.error === 'quota_exceeded') {
+    // Out of renders for this period. Retrying will not help; upgrade or wait.
+    console.error(`${body.details.used}/${body.details.limit} used on the ${body.details.plan} plan`)
+  } else if (body.error === 'rate_limit_exceeded') {
+    // Sending too fast. Back off and retry.
+    await new Promise((r) => setTimeout(r, body.retryAfterMs))
+  }
+}
+```
 
 ---
 
@@ -240,6 +284,23 @@ Too many requests from your IP address inside the middleware's time window. This
 
 ---
 
+#### `rate_limited`
+
+The login-link throttle on `POST /auth/send-link`. This is **not** a render error — it never appears on `/render`, `/render/batch`, `/render/from-url` or `/validate`. If you are looking for the monthly render quota, you want [`quota_exceeded`](#quota_exceeded) above.
+
+```json
+{
+  "error": "rate_limited",
+  "message": "Too many login requests. Please wait a few minutes."
+}
+```
+
+The limit is 3 login links per email address per 10 minutes. Unlike every other error on this page, this payload has no `details` and no `docs` field. It is only returned when you send `Content-Type: application/json`; the browser form flow redirects back to the login page with the message in the query string instead.
+
+**Fix:** Wait a few minutes before requesting another link. Any link you were already sent remains valid, so check your inbox before asking for a new one.
+
+---
+
 ### 500 Internal Server Error
 
 #### `server_error`
@@ -260,15 +321,17 @@ An unexpected internal error occurred. This is always OG Engine's fault, not you
 
 ## Rate Limiting Headers
 
-Every response from authenticated endpoints includes these headers, even on successful responses:
+These headers describe the **request rate limit**, not your monthly render quota. They are returned by the rate-limited endpoints — `/render`, `/render/batch`, `/render/from-url`, `/validate`, `/auth/register` and `/auth/send-link` — on every response, including successful ones.
 
 | Header | Type | Description |
 |---|---|---|
-| `X-RateLimit-Limit` | integer | Your plan's total monthly render quota |
-| `X-RateLimit-Remaining` | integer | Renders remaining for the current month |
-| `X-RateLimit-Reset` | integer | Unix timestamp (seconds) of the next monthly quota reset |
+| `X-RateLimit-Limit` | integer | Requests allowed in the current window for your IP: `100` on the render endpoints and `/validate`, `20` on `/auth/register` and `/auth/send-link` |
+| `X-RateLimit-Remaining` | integer | Requests left in the current window |
+| `X-RateLimit-Reset` | integer | Unix timestamp (seconds) when the current window rolls over — 60 seconds out on the render endpoints and `/validate`, one hour on the auth endpoints |
 
-Monitor `X-RateLimit-Remaining` in your application and surface a warning when it drops below 10% of your limit. Paid plan quotas reset each billing cycle. Free plan quotas reset on the 1st of each month at 00:00 UTC.
+These are two separate limits. The headers above track how fast you are calling the API. Your monthly render quota is a different counter: it is keyed to your account, while these headers are keyed to your IP address. No response header reports quota, and no header value changes when you upgrade your plan.
+
+**Do not build quota alerting on `X-RateLimit-Remaining`.** It refills every 60 seconds, so it will never warn you that your month is running out. To warn on quota, poll [`GET /usage`](/api-reference/usage/) and compare `quota.remaining` against `quota.limit`. Paid plan quotas reset each billing cycle; Free plan quotas reset on the 1st of each month at 00:05 UTC.
 
 ## Next Steps
 

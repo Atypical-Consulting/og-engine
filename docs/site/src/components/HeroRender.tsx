@@ -14,12 +14,16 @@ const REQUEST_LINES = [
 const RESPONSE_LINES = [
   { text: 'HTTP/1.1 200 OK', cls: 'hr-resp' },
   { text: 'Content-Type: image/png', cls: 'hr-header' },
-  { text: 'X-Render-Time-Ms: 1.87', cls: 'hr-accent' },
+  { text: 'X-Render-Time-Ms: 21.57', cls: 'hr-accent' },
   { text: 'X-Layout-Overflow: false', cls: 'hr-header' },
 ];
 
 function useAnimatedNumber(target: number, duration: number, start: boolean) {
-  const [value, setValue] = useState(0);
+  // Seeded at the target, not at 0: this value is server-rendered under a
+  // "median, Apple M2 — reproduce it" benchmark attribution, so a crawler or a
+  // no-JS reader must never read 0.00ms there. The count-up still runs from 0
+  // once `start` flips on hydration, behind the .hr-stat opacity transition.
+  const [value, setValue] = useState(target);
   const raf = useRef<number>();
 
   useEffect(() => {
@@ -46,7 +50,7 @@ export default function HeroRender() {
   const [typedLines, setTypedLines] = useState(0);
   const [responseLines, setResponseLines] = useState(0);
   const [imageRevealed, setImageRevealed] = useState(false);
-  const renderTime = useAnimatedNumber(1.87, 600, phase === 'response' || phase === 'image' || phase === 'done');
+  const renderTime = useAnimatedNumber(21.57, 600, phase === 'response' || phase === 'image' || phase === 'done');
 
   // Start animation when element is visible in viewport
   useEffect(() => {
@@ -113,6 +117,7 @@ export default function HeroRender() {
           <span className="hr-stat-unit">ms</span>
         </div>
         <div className="hr-stat-label">render time</div>
+        <a className="hr-stat-source" href="/benchmarks/">median, Apple M2 &mdash; reproduce it &rarr;</a>
       </div>
 
       {/* ─── Split panel ─── */}
@@ -203,19 +208,19 @@ export default function HeroRender() {
         </div>
         <div className="hr-metric-sep" />
         <div className="hr-metric">
-          <span className="hr-metric-value">~10</span>
+          <span className="hr-metric-value">~4.3</span>
           <span className="hr-metric-unit">MB</span>
-          <span className="hr-metric-label">memory</span>
+          <span className="hr-metric-label">per OG render</span>
         </div>
         <div className="hr-metric-sep" />
         <div className="hr-metric">
-          <span className="hr-metric-value">500+</span>
-          <span className="hr-metric-label">concurrent</span>
+          <span className="hr-metric-value">53</span>
+          <span className="hr-metric-label">fonts bundled</span>
         </div>
         <div className="hr-metric-sep" />
         <div className="hr-metric">
-          <span className="hr-metric-value">30x</span>
-          <span className="hr-metric-label">vs Puppeteer</span>
+          <span className="hr-metric-value">6-30x</span>
+          <span className="hr-metric-label">vs Puppeteer, by browser reuse</span>
         </div>
       </div>
     </div>
