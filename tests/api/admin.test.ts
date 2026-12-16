@@ -697,8 +697,9 @@ function seedRender(
   renderHoursAgo: number,
   requestPayload: object = {},
   endpoint = '/render',
+  template?: string,
 ) {
-  logRender({ userId, apiKeyId, endpoint, requestPayload, format: 'og' });
+  logRender({ userId, apiKeyId, endpoint, requestPayload, format: 'og', template });
   const db = getDb();
   db.prepare(
     'UPDATE render_history SET created_at = ? WHERE id = (SELECT id FROM render_history ORDER BY rowid DESC LIMIT 1)',
@@ -1484,5 +1485,112 @@ describe('reportAdminCronConfig', () => {
     expect(error).not.toHaveBeenCalled();
 
     error.mockRestore();
+  });
+});
+
+function getTemplateUsageRes(app: Hono, secret?: string, query = '') {
+  const headers: Record<string, string> = {};
+  if (secret) headers.Authorization = `Bearer ${secret}`;
+  return app.request(`/admin/template-usage${query}`, { method: 'GET', headers });
+}
+
+describe('GET /admin/template-usage', () => {
+  it('counts renders per template company-wide, keeping the no-template bucket separate', async () => {
+    const alice = seedUser('alice@example.com', 'pro', 100);
+    const bob = seedUser('bob@example.com', 'free', 100);
+
+    // Two keys both rendering `event`, so `users` must be 2 while `renders` is 3.
+    seedRender(alice.user.id, alice.apiKey.id, 1, { template: 'event' }, '/render', 'event');
+    seedRender(alice.user.id, alice.apiKey.id, 2, { template: 'event' }, '/render', 'event');
+    seedRender(bob.user.id, bob.apiKey.id, 3, { template: 'event' }, '/render', 'event');
+    // An explicit `default` must not be folded into the no-template bucket.
+    seedRender(alice.user.id, alice.apiKey.id, 4, { template: 'default' }, '/render', 'default');
+    // A /render body that omitted `template` entirely.
+    seedRender(bob.user.id, bob.apiKey.id, 5, { title: 'x' }, '/render');
+    // Outside the default 30-day window.
+    seedRender(alice.user.id, alice.apiKey.id, 24 * 40, { template: 'event' }, '/render', 'event');
+
+    const app = await createApp();
+    const res = await getTemplateUsageRes(app, 'test_admin_secret');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+
+    expect(body.window_days).toBe(30);
+    expect(body.attribution.renders_in_window).toBe(5);
+
+    const byTemplate = Object.fromEntries(body.rows.map((r: { template: string }) => [r.template, r]));
+    expect(byTemplate.event).toMatchObject({ renders: 3, users: 2, share_pct: 60 });
+    expect(byTemplate.default).toMatchObject({ renders: 1, users: 1, share_pct: 20 });
+    expect(byTemplate['(none)']).toMatchObject({ renders: 1, users: 1, share_pct: 20 });
+
+    // Shares cover the window exactly — nothing was dropped.
+    const totalRenders = body.rows.reduce((sum: number, r: { renders: number }) => sum + r.renders, 0);
+    expect(totalRenders).toBe(body.attribution.renders_in_window);
+  });
+
+  it('separates batch rows from genuinely absent templates in the attribution', async () => {
+    const user = seedUser('batch@example.com', 'scale', 100);
+
+    // A batch names its template per item, so the row carries none at top level.
+    seedRender(user.user.id, user.apiKey.id, 1, { items: [{ template: 'event' }] }, '/render/batch');
+    // A plain /render that simply omitted `template`.
+    seedRender(user.user.id, user.apiKey.id, 2, { title: 'x' }, '/render');
+    seedRender(user.user.id, user.apiKey.id, 3, { template: 'pricing' }, '/render', 'pricing');
+
+    const app = await createApp();
+    const body = await (await getTemplateUsageRes(app, 'test_admin_secret')).json();
+
+    expect(body.attribution).toMatchObject({
+      renders_in_window: 3,
+      renders_with_explicit_template: 1,
+      no_template_key_renders: 1,
+      batch_payload_renders: 1,
+    });
+    // Both untemplated rows still land in one reported bucket.
+    const none = body.rows.find((r: { template: string }) => r.template === '(none)');
+    expect(none.renders).toBe(2);
+  });
+
+  it('honours the days window and clamps it to the documented maximum', async () => {
+    const user = seedUser('window@example.com', 'pro', 24 * 400);
+    seedRender(user.user.id, user.apiKey.id, 24 * 10, { template: 'event' }, '/render', 'event');
+    seedRender(user.user.id, user.apiKey.id, 24 * 200, { template: 'event' }, '/render', 'event');
+
+    const app = await createApp();
+
+    const week = await (await getTemplateUsageRes(app, 'test_admin_secret', '?days=7')).json();
+    expect(week.window_days).toBe(7);
+    expect(week.attribution.renders_in_window).toBe(0);
+    expect(week.rows).toEqual([]);
+
+    const year = await (await getTemplateUsageRes(app, 'test_admin_secret', '?days=9999')).json();
+    expect(year.window_days).toBe(365);
+    expect(year.max_window_days).toBe(365);
+    expect(year.attribution.renders_in_window).toBe(2);
+
+    // A junk or out-of-range value must not widen the window silently.
+    const junk = await (await getTemplateUsageRes(app, 'test_admin_secret', '?days=abc')).json();
+    expect(junk.window_days).toBe(30);
+    const zero = await (await getTemplateUsageRes(app, 'test_admin_secret', '?days=0')).json();
+    expect(zero.window_days).toBe(1);
+  });
+
+  it('reports an empty window without dividing by zero', async () => {
+    const app = await createApp();
+    const body = await (await getTemplateUsageRes(app, 'test_admin_secret')).json();
+    expect(body.rows).toEqual([]);
+    expect(body.attribution.renders_in_window).toBe(0);
+  });
+
+  it('requires an admin credential', async () => {
+    const app = await createApp();
+    expect((await getTemplateUsageRes(app)).status).toBe(401);
+    expect((await getTemplateUsageRes(app, 'wrong_secret')).status).toBe(401);
+  });
+
+  it('accepts the read-only stats token', async () => {
+    process.env.ADMIN_STATS_TOKEN = 'test_stats_token';
+    const app = await createApp();
+    expect((await getTemplateUsageRes(app, 'test_stats_token')).status).toBe(200);
   });
 });
